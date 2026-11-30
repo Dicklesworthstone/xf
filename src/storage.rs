@@ -2030,7 +2030,7 @@ impl Storage {
 
         if allows(DocType::Like) {
             let likes = if trimmed.is_empty() {
-                self.get_all_likes(Some(limit))?
+                self.list_likes(Some(limit), true)?
             } else {
                 self.search_likes(trimmed, limit).or_else(|_| {
                     if sanitized.is_empty() {
@@ -2129,7 +2129,7 @@ impl Storage {
 
         if allows(DocType::Bookmark) {
             let bookmarks = if trimmed.is_empty() {
-                self.get_all_bookmarks(Some(limit))?
+                self.list_bookmarks(Some(limit), true)?
             } else {
                 self.search_bookmarks(trimmed, limit).or_else(|_| {
                     if sanitized.is_empty() {
@@ -2439,10 +2439,18 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_all_likes(&self, limit: Option<usize>) -> Result<Vec<Like>> {
-        const QUERY: &str = "SELECT tweet_id, full_text, expanded_url FROM likes LIMIT ?";
+        self.list_likes(limit, false)
+    }
+
+    fn list_likes(&self, limit: Option<usize>, searchable_only: bool) -> Result<Vec<Like>> {
+        let query = if searchable_only {
+            "SELECT tweet_id, full_text, expanded_url FROM likes WHERE full_text <> '' LIMIT ?"
+        } else {
+            "SELECT tweet_id, full_text, expanded_url FROM likes LIMIT ?"
+        };
         let limit_param: i64 = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
 
-        let mut stmt = self.conn.prepare_cached(QUERY)?;
+        let mut stmt = self.conn.prepare_cached(query)?;
         let likes = stmt
             .query_map([limit_param], |row| {
                 Ok(Like {
@@ -2653,10 +2661,18 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_all_bookmarks(&self, limit: Option<usize>) -> Result<Vec<Bookmark>> {
-        const QUERY: &str = "SELECT tweet_id, full_text FROM bookmarks LIMIT ?";
+        self.list_bookmarks(limit, false)
+    }
+
+    fn list_bookmarks(&self, limit: Option<usize>, searchable_only: bool) -> Result<Vec<Bookmark>> {
+        let query = if searchable_only {
+            "SELECT tweet_id, full_text FROM bookmarks WHERE full_text <> '' LIMIT ?"
+        } else {
+            "SELECT tweet_id, full_text FROM bookmarks LIMIT ?"
+        };
         let limit_param: i64 = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
 
-        let mut stmt = self.conn.prepare_cached(QUERY)?;
+        let mut stmt = self.conn.prepare_cached(query)?;
         let bookmarks = stmt
             .query_map([limit_param], |row| {
                 Ok(Bookmark {
@@ -6036,6 +6052,35 @@ mod tests {
         let jobs = storage.get_job_status("/db1").unwrap();
         assert_eq!(jobs.len(), 2);
         assert!(jobs.iter().all(|j| j.db_path == "/db1"));
+    }
+
+    #[test]
+    fn fts_match_all_applies_limit_after_skipping_textless_records() {
+        use crate::search::DocType;
+
+        let mut storage = Storage::open_memory().unwrap();
+        for (id, text) in [("01", None), ("02", Some("")), ("03", Some("found"))] {
+            storage
+                .store_likes(&[Like {
+                    tweet_id: id.into(),
+                    full_text: text.map(str::to_string),
+                    expanded_url: None,
+                }])
+                .unwrap();
+            storage
+                .store_bookmarks(&[Bookmark {
+                    tweet_id: id.into(),
+                    full_text: text.map(str::to_string),
+                }])
+                .unwrap();
+        }
+        for (kind, expected) in [(DocType::Like, "03"), (DocType::Bookmark, "bm_03")] {
+            let results = storage.search_fts("", Some(&[kind]), 1).unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].id, expected);
+        }
+        assert_eq!(storage.get_all_likes(None).unwrap().len(), 3);
+        assert_eq!(storage.get_all_bookmarks(None).unwrap().len(), 3);
     }
 
     #[test]
