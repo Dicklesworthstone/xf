@@ -1,4 +1,4 @@
-//! Search-time resolution of the default query embedder.
+//! Search-time resolution of query embedders for each stored embedding pass.
 //!
 //! `xf index` records which embedder produced the stored document embeddings
 //! (meta key `embedding_model.<model_id>`). At search time, when the user has
@@ -17,10 +17,15 @@
 //! 1. The embedder recorded at index time (authoritative, written by every
 //!    indexing pass since this module was introduced).
 //! 2. For legacy databases without the recorded key: an xf-layout model
-//!    directory if one exists (preserves previous behavior), otherwise the
-//!    stored embeddings themselves are inspected — hash embeddings of short
-//!    texts are mostly exact zeros, transformer embeddings are fully dense.
+//!    directory for the default pass if one exists (preserves previous
+//!    behavior), otherwise that pass's stored embeddings are inspected —
+//!    hash embeddings of short texts are mostly exact zeros, transformer
+//!    embeddings are fully dense.
 //! 3. The hash embedder, as an explicit, *loud* last resort.
+//!
+//! The `default`, `fast`, and `quality` passes are independent vector spaces.
+//! A model recorded for one pass must never determine another pass's query
+//! embedder, even when their vectors have the same dimension.
 
 use crate::embedder::Embedder;
 use crate::fastembed_embedder::FastEmbedder;
@@ -41,7 +46,7 @@ pub const DEFAULT_MODEL_ID: &str = "default";
 /// dense — even after f16 quantization exact zeros are vanishingly rare.
 pub const HASH_ZERO_FRACTION_THRESHOLD: f32 = 0.25;
 
-/// How the default query embedder should be obtained.
+/// How a query embedder should be obtained.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryEmbedderPlan {
     /// Load this registry model — the same loader the index path uses.
@@ -69,7 +74,7 @@ pub enum PlanSource {
     InferredFromStoredEmbeddings,
 }
 
-/// Outcome of resolving the default query embedder.
+/// Outcome of resolving a query embedder.
 pub struct ResolvedQueryEmbedder {
     /// The embedder to use for query embedding.
     pub embedder: Box<dyn Embedder>,
@@ -135,13 +140,18 @@ pub fn looks_like_hash_embedding(embedding: &[f32]) -> bool {
 /// logic stays deterministic and testable.
 #[must_use]
 pub fn plan_query_embedder(storage: &Storage, legacy_xf_layout_present: bool) -> QueryEmbedderPlan {
-    plan_for_model(storage, DEFAULT_MODEL_ID, legacy_xf_layout_present)
+    plan_query_embedder_for_model(storage, DEFAULT_MODEL_ID, legacy_xf_layout_present)
 }
 
-/// Select a query model for a named vector index. Each pass records its own
-/// model and has its own samples in legacy databases.
+/// Decide how to obtain the query embedder for a specific stored model pass.
+///
+/// `model_id` identifies the storage slot (`default`, `fast`, or `quality`),
+/// not a registry model name. Only that slot's metadata and embedding sample
+/// are consulted. Legacy xf-directory probing and MiniLM dimension inference
+/// apply exclusively to the default pass: tier dimensions alone cannot
+/// distinguish different semantic models.
 #[must_use]
-fn plan_for_model(
+pub fn plan_query_embedder_for_model(
     storage: &Storage,
     model_id: &str,
     legacy_xf_layout_present: bool,
@@ -160,7 +170,7 @@ fn plan_for_model(
 
     // 2. Legacy xf-layout model directory (preserves pre-existing behavior
     //    for users who provisioned models manually).
-    if legacy_xf_layout_present {
+    if model_id == DEFAULT_MODEL_ID && legacy_xf_layout_present {
         return QueryEmbedderPlan::LegacyXfLayout;
     }
 
@@ -168,7 +178,7 @@ fn plan_for_model(
     //    themselves.
     if let Ok(Some(sample)) = storage.sample_embedding(model_id) {
         if !looks_like_hash_embedding(&sample) {
-            if sample.len() == 384 {
+            if model_id == DEFAULT_MODEL_ID && sample.len() == 384 {
                 // Dense 384-dim vectors from the default pipeline can only
                 // come from `xf index --semantic` (MiniLM).
                 return QueryEmbedderPlan::LoadModel {
@@ -187,6 +197,11 @@ fn plan_for_model(
 
 /// Load the query embedder for a particular tier, at the dimension actually
 /// stored in its vector file. Never score a tier with another model's vectors.
+///
+/// # Errors
+///
+/// Returns an error if the configured model differs from the recorded model,
+/// the tier's model cannot be determined or loaded, or the metadata query fails.
 pub fn tier_query_embedder(
     storage: &Storage,
     model_id: &str,
@@ -205,7 +220,7 @@ pub fn tier_query_embedder(
     let model = if let Some(model) = configured.or(recorded.as_deref()).or(shared_fallback) {
         model.to_owned()
     } else {
-        match plan_for_model(storage, model_id, false) {
+        match plan_query_embedder_for_model(storage, model_id, false) {
             QueryEmbedderPlan::HashIndex { .. } => EMBEDDER_HASH_FNV1A_384.to_owned(),
             QueryEmbedderPlan::LoadModel { model, .. } => model,
             _ => anyhow::bail!(
@@ -225,12 +240,29 @@ pub fn tier_query_embedder(
 /// set so callers can warn loudly instead of silently returning noise.
 #[must_use]
 pub fn resolve_query_embedder(storage: &Storage) -> ResolvedQueryEmbedder {
-    let legacy_present = FastEmbedder::is_available();
-    let plan = plan_query_embedder(storage, legacy_present);
-    resolve_plan(storage, plan)
+    resolve_query_embedder_for_model(storage, DEFAULT_MODEL_ID)
 }
 
-fn resolve_plan(storage: &Storage, plan: QueryEmbedderPlan) -> ResolvedQueryEmbedder {
+/// Resolve a query embedder from the model recorded for one storage slot.
+///
+/// Resolving `fast` or `quality` never consults the default slot or its legacy
+/// model directory. As with [`resolve_query_embedder`], a failed semantic
+/// model load returns a fallback marked `degraded` for the caller to surface.
+#[must_use]
+pub fn resolve_query_embedder_for_model(
+    storage: &Storage,
+    model_id: &str,
+) -> ResolvedQueryEmbedder {
+    let legacy_present = model_id == DEFAULT_MODEL_ID && FastEmbedder::is_available();
+    let plan = plan_query_embedder_for_model(storage, model_id, legacy_present);
+    resolve_plan(storage, model_id, plan)
+}
+
+fn resolve_plan(
+    storage: &Storage,
+    model_id: &str,
+    plan: QueryEmbedderPlan,
+) -> ResolvedQueryEmbedder {
     match plan {
         QueryEmbedderPlan::LoadModel { model, source } => {
             let registry = ModelRegistry::new();
@@ -265,7 +297,13 @@ fn resolve_plan(storage: &Storage, plan: QueryEmbedderPlan) -> ResolvedQueryEmbe
         QueryEmbedderPlan::LegacyXfLayout => FastEmbedder::try_load().map_or_else(
             // The directory probe passed but the actual load failed; fall
             // back to the remaining plan steps (meta was already absent).
-            |_| resolve_plan(storage, plan_query_embedder(storage, false)),
+            |_| {
+                resolve_plan(
+                    storage,
+                    model_id,
+                    plan_query_embedder_for_model(storage, model_id, false),
+                )
+            },
             |embedder| ResolvedQueryEmbedder {
                 embedder: Box::new(embedder),
                 detail: "using MiniLM from xf model directory".to_string(),
@@ -407,7 +445,11 @@ mod tests {
         let error = tier_query_embedder(&storage, "quality", Some("hash"), None, 384)
             .err()
             .unwrap();
-        assert!(error.to_string().contains("differs from the quality index model"));
+        assert!(
+            error
+                .to_string()
+                .contains("differs from the quality index model")
+        );
     }
 
     #[test]
@@ -492,6 +534,136 @@ mod tests {
     }
 
     #[test]
+    fn test_model_slots_use_their_own_recorded_models() {
+        let (_dir, storage) = temp_storage();
+        storage
+            .set_embedding_model(DEFAULT_MODEL_ID, EMBEDDER_HASH_FNV1A_384)
+            .unwrap();
+        storage
+            .set_embedding_model("fast", "potion-retrieval-32M")
+            .unwrap();
+        storage
+            .set_embedding_model("quality", EMBEDDER_MINILM_L6_V2)
+            .unwrap();
+
+        assert_eq!(
+            plan_query_embedder(&storage, true),
+            QueryEmbedderPlan::HashIndex { recorded: true }
+        );
+        for (model_id, model) in [
+            ("fast", "potion-retrieval-32M"),
+            ("quality", EMBEDDER_MINILM_L6_V2),
+        ] {
+            assert_eq!(
+                plan_query_embedder_for_model(&storage, model_id, true),
+                QueryEmbedderPlan::LoadModel {
+                    model: model.to_string(),
+                    source: PlanSource::RecordedMeta,
+                },
+                "the {model_id} pass must use its own recorded model"
+            );
+        }
+    }
+
+    #[test]
+    fn test_model_slots_sample_only_their_own_embeddings() {
+        let (_dir, storage) = temp_storage();
+        let mut default_embedding = vec![0.05f32; 384];
+        default_embedding[0] = -0.5;
+        let hash_embedding = HashEmbedder::default().embed("a short tweet").unwrap();
+        let mut quality_embedding = vec![0.05f32; 256];
+        quality_embedding[0] = -0.5;
+        for (model_id, embedding) in [
+            (DEFAULT_MODEL_ID, &default_embedding),
+            ("fast", &hash_embedding),
+            ("quality", &quality_embedding),
+        ] {
+            storage
+                .store_embedding_with_model("same-doc", "tweet", embedding, None, model_id)
+                .unwrap();
+        }
+
+        assert_eq!(
+            plan_query_embedder(&storage, false),
+            QueryEmbedderPlan::LoadModel {
+                model: EMBEDDER_MINILM_L6_V2.to_string(),
+                source: PlanSource::InferredFromStoredEmbeddings,
+            }
+        );
+        assert_eq!(
+            plan_query_embedder_for_model(&storage, "fast", false),
+            QueryEmbedderPlan::HashIndex { recorded: false }
+        );
+        assert_eq!(
+            plan_query_embedder_for_model(&storage, "quality", false),
+            QueryEmbedderPlan::UnknownSemanticIndex { dimension: 256 }
+        );
+    }
+
+    #[test]
+    fn test_default_metadata_and_legacy_layout_cannot_contaminate_tiers() {
+        let (_dir, storage) = temp_storage();
+        storage
+            .set_embedding_model(DEFAULT_MODEL_ID, EMBEDDER_MINILM_L6_V2)
+            .unwrap();
+        let hash_embedding = HashEmbedder::default().embed("a short tweet").unwrap();
+        let mut dense = vec![0.05f32; 384];
+        dense[0] = -0.5;
+        storage
+            .store_embedding_with_model("doc1", "tweet", &hash_embedding, None, "fast")
+            .unwrap();
+        storage
+            .store_embedding_with_model("doc1", "tweet", &dense, None, "quality")
+            .unwrap();
+
+        assert_eq!(
+            plan_query_embedder_for_model(&storage, "fast", true),
+            QueryEmbedderPlan::HashIndex { recorded: false }
+        );
+        assert_eq!(
+            plan_query_embedder_for_model(&storage, "quality", true),
+            QueryEmbedderPlan::UnknownSemanticIndex { dimension: 384 },
+            "matching dimensions do not establish matching semantic models"
+        );
+
+        // Both resolutions stay local. The unrelated default MiniLM model
+        // must never be loaded while resolving either tier.
+        let fast = resolve_query_embedder_for_model(&storage, "fast");
+        assert!(fast.hash_index);
+        assert!(!fast.degraded);
+        let quality = resolve_query_embedder_for_model(&storage, "quality");
+        assert!(quality.degraded);
+        assert!(!quality.hash_index);
+        assert!(quality.detail.contains("384"));
+    }
+
+    #[test]
+    fn test_resolve_tier_models_does_not_borrow_default_metadata() {
+        let (_dir, storage) = temp_storage();
+        storage
+            .set_embedding_model(DEFAULT_MODEL_ID, EMBEDDER_MINILM_L6_V2)
+            .unwrap();
+        storage
+            .set_embedding_model("fast", EMBEDDER_HASH_FNV1A_384)
+            .unwrap();
+        // Registered but unsupported: resolution fails without downloading.
+        storage
+            .set_embedding_model("quality", "embeddinggemma-300m")
+            .unwrap();
+
+        let fast = resolve_query_embedder_for_model(&storage, "fast");
+        assert!(!fast.degraded);
+        assert!(fast.hash_index);
+        assert_eq!(fast.embedder.id(), "fnv1a-384");
+        assert!(fast.detail.contains("recorded at index time"));
+
+        let quality = resolve_query_embedder_for_model(&storage, "quality");
+        assert!(quality.degraded);
+        assert!(!quality.hash_index);
+        assert!(quality.detail.contains("embeddinggemma-300m"));
+    }
+
+    #[test]
     fn test_resolve_unloadable_model_is_loud_degraded_hash_fallback() {
         // Regression test for issue #9 part 2: when a semantic model was
         // expected but cannot be loaded, the fallback must be flagged as
@@ -533,7 +705,11 @@ mod tests {
         storage
             .store_embedding("doc1", "tweet", &dense, None)
             .unwrap();
-        let resolved = resolve_plan(&storage, plan_query_embedder(&storage, false));
+        let resolved = resolve_plan(
+            &storage,
+            DEFAULT_MODEL_ID,
+            plan_query_embedder(&storage, false),
+        );
         assert!(resolved.degraded);
         assert!(resolved.detail.contains("768"));
     }
