@@ -2043,6 +2043,80 @@ impl Storage {
         Ok(results)
     }
 
+    /// Hydrate ranked document IDs from the archive when the Tantivy index is unavailable.
+    /// Results follow the requested order, including repeated IDs and missing rows.
+    pub fn get_search_results_by_ids(
+        &self,
+        lookups: &[crate::search::DocLookup<'_>],
+    ) -> Result<Vec<Option<crate::model::SearchResult>>> {
+        use crate::model::{SearchResult, SearchResultType};
+        use crate::search::DocType;
+
+        let mut ordered = vec![None; lookups.len()];
+        // The order also gives untyped lookups a stable preference when an ID is shared.
+        for (kind, result_type, query) in [
+            (DocType::Tweet, SearchResultType::Tweet, "SELECT id, full_text, created_at,
+                json_object('favorite_count', favorite_count, 'retweet_count', retweet_count,
+                    'in_reply_to', coalesce(in_reply_to_screen_name, in_reply_to_status_id, in_reply_to_user_id),
+                    'in_reply_to_status_id', in_reply_to_status_id, 'in_reply_to_user_id', in_reply_to_user_id,
+                    'hashtags', json(coalesce(hashtags_json, '[]')), 'source', source)
+                FROM tweets WHERE id IN (SELECT value FROM json_each(?))"),
+            (DocType::Like, SearchResultType::Like, "SELECT tweet_id, full_text, NULL,
+                json_object('expanded_url', expanded_url) FROM likes
+                WHERE tweet_id IN (SELECT value FROM json_each(?)) AND full_text <> ''"),
+            (DocType::DirectMessage, SearchResultType::DirectMessage, "SELECT id, text, created_at,
+                json_object('conversation_id', conversation_id, 'sender_id', sender_id, 'recipient_id', recipient_id)
+                FROM direct_messages WHERE id IN (SELECT value FROM json_each(?))"),
+            (DocType::Bookmark, SearchResultType::Bookmark, "SELECT 'bm_' || tweet_id, full_text, NULL,
+                json_object('tweet_id', tweet_id) FROM bookmarks
+                WHERE tweet_id IN (SELECT value FROM json_each(?)) AND full_text <> ''"),
+            (DocType::GrokMessage, SearchResultType::GrokMessage, "SELECT chat_id, message, created_at,
+                json_object('chat_id', chat_id, 'sender', sender, 'grok_mode', grok_mode)
+                FROM grok_messages WHERE chat_id IN (SELECT value FROM json_each(?))"),
+        ] {
+            let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (i, lookup) in lookups.iter().enumerate() {
+                if ordered[i].is_none() && lookup.doc_type.is_none_or(|dt| dt == kind.as_str()) {
+                    positions.entry(lookup.id).or_default().push(i);
+                }
+            }
+            if positions.is_empty() {
+                continue;
+            }
+            let keys: Vec<&str> = match kind {
+                DocType::Bookmark => positions.keys().filter_map(|id| id.strip_prefix("bm_")).collect(),
+                // Grok IDs combine chat ID, seconds, nanoseconds and sender. Both string
+                // fields can contain underscores. Probe candidate chat IDs through the
+                // chat_id index, then match the entire canonical ID after decoding the date.
+                DocType::GrokMessage => positions.keys().flat_map(|&id| {
+                    id.match_indices('_').map(move |(end, _)| &id[..end])
+                }).collect(),
+                _ => positions.keys().copied().collect(),
+            };
+            let mut stmt = self.conn.prepare_cached(query)?;
+            let mut rows = stmt.query([serde_json::to_string(&keys)?])?;
+            while let Some(row) = rows.next()? {
+                let mut id: String = row.get(0)?;
+                let created_at = parse_rfc3339_or_epoch(row.get(2)?);
+                let metadata: serde_json::Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
+                if kind == DocType::GrokMessage {
+                    let sender = metadata["sender"].as_str().context("Missing Grok sender")?;
+                    id = format!("{id}_{}_{}_{sender}", created_at.timestamp(), created_at.timestamp_subsec_nanos());
+                }
+                if let Some(indices) = positions.remove(id.as_str()) {
+                    let result = SearchResult {
+                        result_type, id, text: row.get(1)?, created_at, score: 0.0,
+                        highlights: Vec::new(), metadata, rerank_score: None,
+                    };
+                    for i in indices {
+                        ordered[i] = Some(result.clone());
+                    }
+                }
+            }
+        }
+        Ok(ordered)
+    }
+
     /// Get a tweet by ID.
     ///
     /// # Errors
@@ -3704,6 +3778,57 @@ mod tests {
         let storage = Storage::open_memory().unwrap();
         let stats = storage.get_stats().unwrap();
         assert_eq!(stats.tweets_count, 0);
+    }
+
+    #[test]
+    fn sqlite_document_lookups_preserve_typed_identity_and_payload() -> Result<()> {
+        use crate::search::DocLookup;
+
+        let mut storage = Storage::open_memory()?;
+        let mut tweet = create_test_tweet("shared", "tweet needle");
+        tweet.hashtags.push("tag".into());
+        tweet.in_reply_to_status_id = Some("parent".into());
+        storage.store_tweets(&[tweet])?;
+        storage.store_likes(&[
+            create_test_like("shared", Some("like needle")),
+            create_test_like("no-text", None),
+        ])?;
+        storage.store_bookmarks(&[Bookmark {
+            tweet_id: "shared".into(),
+            full_text: Some("bookmark needle".into()),
+        }])?;
+        storage.store_dm_conversations(&[DmConversation {
+            conversation_id: "test_conv".into(),
+            messages: vec![create_test_dm("dm1", "dm needle")],
+        }])?;
+        let mut grok = create_test_grok_message("chat_id", "grok needle");
+        grok.sender = "user_name".into();
+        storage.store_grok_messages(&[grok])?;
+
+        let expected = storage.search_fts("needle", None, 10)?;
+        assert_eq!(expected.len(), 5);
+        for hit in expected {
+            let kind = hit.result_type.to_string();
+            let lookup = DocLookup::with_type(&hit.id, &kind);
+            let actual = storage.get_search_results_by_ids(&[
+                DocLookup::with_type("absent", &kind),
+                lookup,
+                lookup,
+                DocLookup::with_type("no-text", "like"),
+                DocLookup::new("shared"),
+            ])?;
+            assert!(actual[0].is_none());
+            for hydrated in actual[1..3].iter().map(|r| r.as_ref().unwrap()) {
+                assert_eq!(hydrated.id, hit.id);
+                assert_eq!(hydrated.result_type, hit.result_type);
+                assert_eq!(hydrated.text, hit.text);
+                assert_eq!(hydrated.created_at, hit.created_at);
+                assert_eq!(hydrated.metadata, hit.metadata);
+            }
+            assert!(actual[3].is_none());
+            assert_eq!(actual[4].as_ref().unwrap().text, "tweet needle");
+        }
+        Ok(())
     }
 
     #[test]

@@ -1696,33 +1696,10 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
 
     let hydrate_lookups =
         |lookups: &[search::DocLookup<'_>]| -> Result<Vec<Option<xf::SearchResult>>> {
-            if lookups.is_empty() {
-                return Ok(Vec::new());
-            }
             if let Some(ref engine) = search_engine {
                 engine.get_by_ids(lookups)
             } else {
-                let all_fts =
-                    storage.search_fts("", doc_types.as_deref(), total_indexed_docs.max(1000))?;
-                let mut by_id_type: std::collections::HashMap<(String, String), xf::SearchResult> =
-                    std::collections::HashMap::with_capacity(all_fts.len());
-                for item in all_fts {
-                    by_id_type.insert((item.id.clone(), item.result_type.to_string()), item);
-                }
-                Ok(lookups
-                    .iter()
-                    .map(|l| {
-                        l.doc_type.map_or_else(
-                            || {
-                                by_id_type
-                                    .iter()
-                                    .find(|((id, _), _)| id == l.id)
-                                    .map(|(_, v)| v.clone())
-                            },
-                            |dt| by_id_type.get(&(l.id.to_string(), dt.to_string())).cloned(),
-                        )
-                    })
-                    .collect())
+                storage.get_search_results_by_ids(lookups)
             }
         };
 

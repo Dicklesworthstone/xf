@@ -1275,18 +1275,7 @@ impl ReplSession {
             let fetched = if let Some(ref engine) = self.search {
                 engine.get_by_ids(&lookups)?
             } else {
-                let all_fts = self.storage.search_fts("", doc_types_slice, 1000)?;
-                let by_id: HashMap<(String, String), SearchResult> = all_fts
-                    .into_iter()
-                    .map(|r| ((r.id.clone(), r.result_type.to_string()), r))
-                    .collect();
-                lookups
-                    .iter()
-                    .map(|l| {
-                        l.doc_type
-                            .and_then(|dt| by_id.get(&(l.id.to_string(), dt.to_string())).cloned())
-                    })
-                    .collect()
+                self.storage.get_search_results_by_ids(&lookups)?
             };
             let mut hydrated = Vec::with_capacity(semantic_hits.len());
             for (hit, item) in semantic_hits.into_iter().zip(fetched) {
@@ -1314,7 +1303,7 @@ impl ReplSession {
         } else if let Some(ref engine) = self.search {
             engine.get_by_ids(&missing_lookups)?
         } else {
-            Vec::new()
+            self.storage.get_search_results_by_ids(&missing_lookups)?
         };
         let mut fetched_map: HashMap<(String, String), SearchResult> = HashMap::new();
         for (lookup, res) in missing_lookups.iter().zip(fetched) {
@@ -3595,6 +3584,43 @@ mod tests {
         // Second search reuses the cached vector_index and embedder
         session.run_search("zero copy").unwrap();
         assert_eq!(session.last_results.len(), 1);
+    }
+
+    #[test]
+    fn sqlite_only_shell_returns_semantic_hits_outside_the_first_thousand_rows() -> Result<()> {
+        use crate::embedder::Embedder;
+
+        let mut storage = Storage::open_memory()?;
+        let target =
+            sample_stats_tweet("target", "2020-01-01T00:00:00Z", "old post", 0, 0, &[], &[]);
+        let filler = sample_stats_tweet(
+            "filler",
+            "2025-01-01T00:00:00Z",
+            "recent post",
+            0,
+            0,
+            &[],
+            &[],
+        );
+        storage.store_tweets(&[target])?;
+        let recent = (0..1001)
+            .map(|n| crate::model::Tweet {
+                id: format!("filler{n}"),
+                ..filler.clone()
+            })
+            .collect::<Vec<_>>();
+        storage.store_tweets(&recent)?;
+        let embedder = crate::hash_embedder::HashEmbedder::default();
+        storage.store_embedding("target", "tweet", &embedder.embed("query")?, None)?;
+        storage.set_embedding_model("default", embedder.model_name())?;
+        let mut session = make_stats_test_session(storage);
+        for mode in [SearchMode::Semantic, SearchMode::Hybrid] {
+            session.search_mode = mode;
+            session.run_search("query")?;
+            assert_eq!(session.last_results.len(), 1);
+            assert_eq!(session.last_results[0].id, "target");
+        }
+        Ok(())
     }
 
     #[test]
