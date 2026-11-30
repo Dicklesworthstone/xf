@@ -116,6 +116,23 @@ fn xf_cmd() -> Command {
     cargo_bin_cmd!("xf")
 }
 
+fn xf_cmd_with_isolated_models(db_path: &Path, index_path: &Path) -> Command {
+    let mut cmd = xf_cmd();
+    cmd.env("XDG_CONFIG_HOME", db_path.with_extension("config"))
+        .env_remove("XF_MODEL")
+        .env_remove("XF_DIMS")
+        .env_remove("XF_TWO_TIER_FAST_MODEL")
+        .env_remove("XF_TWO_TIER_QUALITY_MODEL")
+        .env("XF_TWO_TIER_BLEND", "0.7")
+        .env("XF_RERANKER", "none")
+        .env("XF_DAEMON", "0")
+        .arg("--db")
+        .arg(db_path)
+        .arg("--index")
+        .arg(index_path);
+    cmd
+}
+
 fn parse_search_results(output: &std::process::Output) -> Vec<SearchResult> {
     assert!(
         output.status.success(),
@@ -2045,6 +2062,200 @@ fn test_search_rerank_hash_reranker_and_date_sort() {
     for pair in asc_results.windows(2) {
         assert!(pair[0].created_at <= pair[1].created_at);
     }
+}
+
+#[test]
+fn test_two_tier_resolves_the_models_for_selected_vector_files() {
+    for has_tier_files in [true, false] {
+        let (_archive_dir, archive_path) =
+            create_test_archive(Some(SAMPLE_TWEETS), None, None, None, None);
+        let output_dir = TempDir::new().unwrap();
+        let db_path = output_dir.path().join("archive.db");
+        let index_path = output_dir.path().join("index");
+        let isolated_cmd = || xf_cmd_with_isolated_models(&db_path, &index_path);
+        isolated_cmd()
+            .arg("index")
+            .arg(&archive_path)
+            .arg("--no-embeddings")
+            .assert()
+            .success();
+        let query = "modelslotneedle";
+        assert!(
+            SearchEngine::open(&index_path)
+                .unwrap()
+                .search(query, None, 20)
+                .unwrap()
+                .is_empty()
+        );
+        let storage = Storage::open(&db_path).unwrap();
+        let embedder = HashEmbedder::default();
+        let embedding = embedder.embed(query).unwrap();
+        let opposite: Vec<f32> = embedding.iter().map(|value| -*value).collect();
+        for slot in ["default", "fast", "quality"] {
+            storage
+                .store_embedding_with_model("1234567890123456789", "tweet", &embedding, None, slot)
+                .unwrap();
+            storage
+                .store_embedding_with_model("1234567890123456790", "tweet", &opposite, None, slot)
+                .unwrap();
+            storage
+                .set_embedding_model(slot, embedder.model_name())
+                .unwrap();
+        }
+        // The unused slot must never determine the query's vector space.
+        storage
+            .set_embedding_model(
+                if has_tier_files { "default" } else { "fast" },
+                "xf-test-unknown-embedder",
+            )
+            .unwrap();
+        xf::vector::write_primary_vector_index(&index_path, &storage, "default").unwrap();
+        if has_tier_files {
+            for (filename, slot) in [
+                (xf::vector::VECTOR_INDEX_FAST_FILENAME, "fast"),
+                (xf::vector::VECTOR_INDEX_QUALITY_FILENAME, "quality"),
+            ] {
+                xf::vector::write_vector_index_named(&index_path, &storage, filename, Some(slot))
+                    .unwrap();
+            }
+        }
+        drop(storage);
+        for fast_only in [true, false] {
+            let mut cmd = isolated_cmd();
+            cmd.args([
+                "search",
+                query,
+                "--mode",
+                "two-tier",
+                "--no-daemon",
+                "--limit",
+                "1",
+                "--format",
+                "json",
+            ]);
+            if fast_only {
+                cmd.arg("--fast-only")
+                    .env("XF_TWO_TIER_QUALITY_MODEL", "xf-test-unknown-quality-model");
+            }
+            if fast_only && !has_tier_files {
+                cmd.assert()
+                    .failure()
+                    .stderr(predicate::str::contains("No fast vector index"));
+                continue;
+            }
+            let output = cmd.output().unwrap();
+            let results = parse_search_results(&output);
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].id, "1234567890123456789");
+            assert!(
+                !String::from_utf8_lossy(&output.stderr).contains("DEGRADED"),
+                "unexpected model fallback: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn test_primary_embedding_slot_controls_files_fallback_and_repair() {
+    use xf::vector::{VECTOR_INDEX_QUALITY_FILENAME, write_primary_vector_index};
+
+    let (_archive_dir, archive_path) =
+        create_test_archive(Some(SAMPLE_TWEETS), None, None, None, None);
+    let output_dir = TempDir::new().unwrap();
+    let db_path = output_dir.path().join("archive.db");
+    let index_path = output_dir.path().join("index");
+    let isolated_cmd = || xf_cmd_with_isolated_models(&db_path, &index_path);
+    isolated_cmd()
+        .arg("index")
+        .arg(&archive_path)
+        .arg("--no-embeddings")
+        .assert()
+        .success();
+
+    let query = "primaryslotneedle";
+    assert!(
+        SearchEngine::open(&index_path)
+            .unwrap()
+            .search(query, None, 20)
+            .unwrap()
+            .is_empty()
+    );
+    let storage = Storage::open(&db_path).unwrap();
+    let embedder = HashEmbedder::default();
+    let embedding = embedder.embed(query).unwrap();
+    assert_eq!(embedding.len(), 384);
+    for (slot, id) in [
+        ("default", "1234567890123456789"),
+        ("fast", "1234567890123456790"),
+        ("quality", "1234567890123456791"),
+    ] {
+        storage
+            .store_embedding_with_model(id, "tweet", &embedding, None, slot)
+            .unwrap();
+        storage
+            .set_embedding_model(slot, embedder.model_name())
+            .unwrap();
+        write_primary_vector_index(&index_path, &storage, slot).unwrap();
+    }
+    // The default file remains present, but quality is the selected primary slot.
+    storage
+        .set_embedding_model("default", "xf-test-unknown-default-model")
+        .unwrap();
+    let assert_selected = |expected: &str| {
+        for mode in ["semantic", "hybrid"] {
+            let output = isolated_cmd()
+                .args([
+                    "search",
+                    query,
+                    "--mode",
+                    mode,
+                    "--no-daemon",
+                    "--limit",
+                    "10",
+                    "--format",
+                    "json",
+                ])
+                .output()
+                .unwrap();
+            let results = parse_search_results(&output);
+            assert_eq!(results.len(), 1, "{mode} should use only the selected slot");
+            assert_eq!(results[0].id, expected, "{mode}");
+            assert!(
+                !String::from_utf8_lossy(&output.stderr).contains("DEGRADED"),
+                "unexpected model fallback: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    };
+
+    assert_selected("1234567890123456791");
+    let quality_file = index_path.join(VECTOR_INDEX_QUALITY_FILENAME);
+    fs::rename(&quality_file, output_dir.path().join("quality.backup")).unwrap();
+    assert_selected("1234567890123456791");
+
+    let repair = isolated_cmd()
+        .args(["doctor", "--fix", "--format", "json", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(
+        repair.status.success(),
+        "doctor --fix failed: {} {}",
+        String::from_utf8_lossy(&repair.stdout),
+        String::from_utf8_lossy(&repair.stderr)
+    );
+    assert!(
+        quality_file.exists(),
+        "doctor must rebuild the selected file"
+    );
+    assert_eq!(storage.primary_embedding_model_id().unwrap(), "quality");
+    assert_selected("1234567890123456791");
+
+    storage
+        .set_embedding_model("default", embedder.model_name())
+        .unwrap();
+    write_primary_vector_index(&index_path, &storage, "default").unwrap();
+    assert_selected("1234567890123456789");
 }
 
 #[test]

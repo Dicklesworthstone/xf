@@ -260,15 +260,34 @@ pub const VECTOR_INDEX_FAST_FILENAME: &str = "vector.fast.idx";
 /// Filename for the quality-tier vector index (two-tier search).
 pub const VECTOR_INDEX_QUALITY_FILENAME: &str = "vector.quality.idx";
 
-/// Write a vector index file from embeddings.
+/// Return the canonical filename for one supported embedding storage slot.
+///
+/// A filename always belongs to the same slot, independently of which slot
+/// is currently selected for primary search.
+///
+/// # Errors
+///
+/// Returns an error for unsupported model slots.
+pub fn vector_index_filename(model_id: &str) -> Result<&'static str> {
+    match model_id {
+        "default" => Ok(VECTOR_INDEX_FILENAME),
+        "fast" => Ok(VECTOR_INDEX_FAST_FILENAME),
+        "quality" => Ok(VECTOR_INDEX_QUALITY_FILENAME),
+        _ => anyhow::bail!(
+            "unsupported embedding model slot '{model_id}'; expected default, fast, or quality"
+        ),
+    }
+}
+
+/// Write the selected primary vector index from one embedding storage slot.
 ///
 /// This creates a compact binary file that can be memory-mapped for fast
 /// semantic search without scanning `SQLite`.
 ///
 /// # Arguments
 ///
-/// * `index_path` - Directory where the vector index file will be written.
-/// * `storage` - Storage instance to load embeddings from.
+/// * `index_path` - Directory where the slot's canonical file will be written.
+/// * `storage` - Storage instance containing the primary slot selection.
 ///
 /// # File Format
 ///
@@ -286,151 +305,34 @@ pub fn write_vector_index(
     index_path: &std::path::Path,
     storage: &Storage,
 ) -> Result<WriteVectorIndexStats> {
-    use std::fs::File;
-    use std::io::{BufWriter, Write};
+    let model_id = storage.primary_embedding_model_id()?;
+    write_primary_vector_index(index_path, storage, &model_id)
+}
 
-    // Load all embeddings from storage as raw F16 bytes
-    let mut embeddings = storage.load_all_embeddings_raw()?;
-    if embeddings.is_empty() {
-        return Ok(WriteVectorIndexStats {
-            record_count: 0,
-            file_size: 0,
-        });
-    }
-
-    // If multiple models with different dimensions exist in `embeddings` (e.g. two-tier
-    // 256d "fast" + 384d "quality"), select the primary model tier rather than failing.
-    let first_len = embeddings[0].2.len();
-    if embeddings.iter().any(|(_, _, emb)| emb.len() != first_len) {
-        for candidate_model in ["default", "quality", "fast"] {
-            let filtered = storage.load_all_embeddings_raw_filtered(Some(candidate_model))?;
-            if !filtered.is_empty()
-                && filtered
-                    .iter()
-                    .all(|(_, _, emb)| emb.len() == filtered[0].2.len())
-            {
-                embeddings = filtered;
-                break;
-            }
-        }
-    }
-
-    // Determine dimension from first embedding (bytes / 2 since F16)
-    let embedding_bytes = embeddings[0].2.len();
-    ensure!(
-        embedding_bytes > 0 && embedding_bytes % 2 == 0,
-        "invalid embedding byte length: {embedding_bytes}"
-    );
-
-    // Validate embeddings before writing to avoid silent mislabeling.
-    for (doc_id, doc_type, embedding_f16) in &embeddings {
-        if encode_doc_type(doc_type).is_none() {
-            return Err(anyhow::anyhow!(
-                "unknown embedding doc_type '{doc_type}' for doc_id '{doc_id}'"
-            ));
-        }
-        if embedding_f16.len() != embedding_bytes {
-            return Err(anyhow::anyhow!(
-                "embedding byte length mismatch for doc_id '{doc_id}' (type '{doc_type}'): expected {embedding_bytes}, got {}",
-                embedding_f16.len()
-            ));
-        }
-    }
-
-    // Sort deterministically: by doc_type code, then by doc_id
-    embeddings.sort_by(|a, b| {
-        let type_a = encode_doc_type(&a.1).unwrap_or(255);
-        let type_b = encode_doc_type(&b.1).unwrap_or(255);
-        type_a.cmp(&type_b).then_with(|| a.0.cmp(&b.0))
-    });
-
-    let dimension = embedding_bytes / 2; // F16 = 2 bytes per float
-    let record_count = embeddings.len() as u64;
-
-    // Calculate layout
-    let offsets_start = VECTOR_INDEX_HEADER_LEN as u64;
-    let offsets_bytes = record_count * 8;
-    let records_start = offsets_start + offsets_bytes;
-
-    // Build offset table and record bytes
-    let mut offsets: Vec<u64> = Vec::with_capacity(embeddings.len());
-    let mut record_data: Vec<u8> = Vec::new();
-    let mut current_offset = records_start;
-
-    for (doc_id, doc_type, embedding_f16) in &embeddings {
-        offsets.push(current_offset);
-
-        let doc_type_code = encode_doc_type(doc_type).ok_or_else(|| {
-            anyhow::anyhow!("unknown embedding doc_type '{doc_type}' for doc_id '{doc_id}'")
-        })?;
-        let doc_id_bytes = doc_id.as_bytes();
-        let doc_id_len = u16::try_from(doc_id_bytes.len())
-            .map_err(|_| anyhow::anyhow!("doc_id exceeds maximum length of 65535 bytes"))?;
-
-        // Record: [doc_type(1), reserved(1), doc_id_len(2), doc_id, embedding]
-        record_data.push(doc_type_code);
-        record_data.push(0); // reserved
-        record_data.extend_from_slice(&doc_id_len.to_le_bytes());
-        record_data.extend_from_slice(doc_id_bytes);
-
-        // Embedding is already F16 bytes from load_all_embeddings_raw
-        record_data.extend_from_slice(embedding_f16);
-
-        let record_len = 4 + doc_id_bytes.len() + embedding_bytes;
-        current_offset += record_len as u64;
-    }
-
-    // Write to temp file, then rename atomically
-    let final_path = index_path.join(VECTOR_INDEX_FILENAME);
-    let temp_path = index_path.join(format!("{VECTOR_INDEX_FILENAME}.tmp"));
-
-    let file = File::create(&temp_path)?;
-    let mut writer = BufWriter::new(file);
-
-    // Write header (32 bytes)
-    let dimension_u32 = u32::try_from(dimension)
-        .map_err(|_| anyhow::anyhow!("embedding dimension exceeds u32 maximum"))?;
-    writer.write_all(&VECTOR_INDEX_MAGIC)?;
-    writer.write_all(&VECTOR_INDEX_VERSION.to_le_bytes())?;
-    writer.write_all(&[VECTOR_INDEX_DOC_TYPE_ENCODING])?; // doc_type_encoding
-    writer.write_all(&[0u8])?; // padding
-    writer.write_all(&dimension_u32.to_le_bytes())?;
-    writer.write_all(&record_count.to_le_bytes())?;
-    writer.write_all(&offsets_start.to_le_bytes())?;
-    writer.write_all(&[0u8; 4])?; // reserved
-
-    // Write offset table
-    for offset in &offsets {
-        writer.write_all(&offset.to_le_bytes())?;
-    }
-
-    // Write record data
-    writer.write_all(&record_data)?;
-
-    // Flush and sync
-    writer.flush()?;
-    let file = writer.into_inner()?;
-    file.sync_all()?;
-    drop(file);
-
-    // Get file size before rename
-    let file_size = std::fs::metadata(&temp_path)?.len();
-
-    // Atomic rename
-    std::fs::rename(&temp_path, &final_path)?;
-
-    #[allow(clippy::cast_possible_truncation)]
-    Ok(WriteVectorIndexStats {
-        // Safe: record_count comes from embeddings.len() which is already usize
-        record_count: record_count as usize,
-        file_size,
-    })
+/// Publish a slot's canonical vector file and select it for primary search.
+///
+/// The primary pointer is updated only after a successful write. An empty
+/// slot is still selected; readers ignore any old cache file for an empty slot.
+///
+/// # Errors
+///
+/// Returns an error for unsupported slots, failed writes, or failed metadata updates.
+pub fn write_primary_vector_index(
+    index_path: &std::path::Path,
+    storage: &Storage,
+    model_id: &str,
+) -> Result<WriteVectorIndexStats> {
+    let filename = vector_index_filename(model_id)?;
+    let stats = write_vector_index_named(index_path, storage, filename, Some(model_id))?;
+    storage.set_primary_embedding_model_id(model_id)?;
+    Ok(stats)
 }
 
 /// Write a named vector index file from embeddings filtered by model ID.
 ///
-/// Generalized form of `write_vector_index` that writes to a specific filename
-/// and optionally filters embeddings by `model_id`.
+/// `None` selects the primary slot; it never combines different model slots.
+/// Canonical filenames must match their slot. An explicit slot may also be
+/// written to a custom filename without changing the primary selection.
 ///
 /// # Errors
 ///
@@ -444,7 +346,31 @@ pub fn write_vector_index_named(
     use std::fs::File;
     use std::io::{BufWriter, Write};
 
-    let mut embeddings = storage.load_all_embeddings_raw_filtered(model_id_filter)?;
+    ensure!(
+        std::path::Path::new(filename)
+            .file_name()
+            .and_then(|name| name.to_str())
+            == Some(filename),
+        "vector index filename must be a plain filename: '{filename}'"
+    );
+    let model_id = match model_id_filter {
+        Some(model_id) => model_id.to_string(),
+        None => storage.primary_embedding_model_id()?,
+    };
+    let canonical_model = match filename {
+        VECTOR_INDEX_FILENAME => Some("default"),
+        VECTOR_INDEX_FAST_FILENAME => Some("fast"),
+        VECTOR_INDEX_QUALITY_FILENAME => Some("quality"),
+        _ => None,
+    };
+    if let Some(expected_model) = canonical_model {
+        ensure!(
+            model_id == expected_model,
+            "vector filename '{filename}' belongs to slot '{expected_model}', not '{model_id}'"
+        );
+    }
+
+    let mut embeddings = storage.load_all_embeddings_raw_filtered(Some(&model_id))?;
     if embeddings.is_empty() {
         return Ok(WriteVectorIndexStats {
             record_count: 0,
@@ -900,17 +826,27 @@ impl VectorIndex {
         InMemoryVectorIndex::load_from_file(index_path).map(|opt| opt.map(Self::InMemory))
     }
 
-    /// Load embeddings directly from storage into memory.
+    /// Load the selected primary slot directly from storage into memory.
     ///
     /// # Errors
     ///
     /// Returns an error if loading from storage fails.
     pub fn load_from_storage(storage: &Storage) -> Result<Self> {
-        let index = InMemoryVectorIndex::load_from_storage(storage)?;
+        let model_id = storage.primary_embedding_model_id()?;
+        Self::load_from_storage_for_model(storage, &model_id)
+    }
+
+    /// Load one explicit model slot directly from storage into memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if loading or validating that slot's embeddings fails.
+    pub fn load_from_storage_for_model(storage: &Storage, model_id: &str) -> Result<Self> {
+        let index = InMemoryVectorIndex::load_from_storage_for_model(storage, model_id)?;
         Ok(Self::InMemory(index))
     }
 
-    /// Try to load from file first (Mmap), fall back to storage (InMemory) if unavailable.
+    /// Load the primary slot's canonical file, falling back to the same SQLite slot.
     ///
     /// # Errors
     ///
@@ -919,20 +855,38 @@ impl VectorIndex {
         index_path: &std::path::Path,
         storage: &Storage,
     ) -> Result<Self> {
+        let model_id = storage.primary_embedding_model_id()?;
+        Self::load_from_file_or_storage_for_model(index_path, storage, &model_id)
+    }
+
+    /// Load one slot's canonical file, falling back only to that slot in SQLite.
+    ///
+    /// An empty slot ignores any cache file left over from an earlier index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported slots or failed storage reads.
+    pub fn load_from_file_or_storage_for_model(
+        index_path: &std::path::Path,
+        storage: &Storage,
+        model_id: &str,
+    ) -> Result<Self> {
+        let filename = vector_index_filename(model_id)?;
         // Try mmap first (fast path)
-        let file_path = index_path.join(VECTOR_INDEX_FILENAME);
-        if file_path.exists() {
+        let file_path = index_path.join(filename);
+        if storage.embedding_count_for_model(model_id)? > 0 && file_path.exists() {
             match MmapVectorIndex::open(&file_path) {
                 Ok(index) => return Ok(Self::Mmap(index)),
                 Err(e) => {
-                    tracing::warn!("Failed to mmap vector index, falling back to DB: {}", e);
+                    tracing::warn!(
+                        "Failed to mmap {filename}, falling back to SQLite slot '{model_id}': {e}"
+                    );
                 }
             }
         }
 
         // Fall back to storage (slow path, loads into memory)
-        let index = InMemoryVectorIndex::load_from_storage(storage)?;
-        Ok(Self::InMemory(index))
+        Self::load_from_storage_for_model(storage, model_id)
     }
 
     /// Try to load a named index file via mmap.
@@ -1047,15 +1001,33 @@ impl InMemoryVectorIndex {
         }
     }
 
-    /// Load all embeddings from storage.
+    /// Load the selected primary slot's embeddings from storage.
     ///
     /// # Errors
     ///
     /// Returns an error if loading from storage fails.
     pub fn load_from_storage(storage: &Storage) -> Result<Self> {
-        let embeddings = storage.load_all_embeddings()?;
+        let model_id = storage.primary_embedding_model_id()?;
+        Self::load_from_storage_for_model(storage, &model_id)
+    }
+
+    /// Load only the embeddings belonging to one model slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if storage fails or the slot contains invalid dimensions.
+    pub fn load_from_storage_for_model(storage: &Storage, model_id: &str) -> Result<Self> {
+        let embeddings = storage.load_all_embeddings_filtered(Some(model_id))?;
 
         let dimension = embeddings.first().map_or(384, |(_, _, v)| v.len());
+        ensure!(dimension > 0, "embedding dimension must be non-zero");
+        for (doc_id, doc_type, embedding) in &embeddings {
+            ensure!(
+                embedding.len() == dimension,
+                "embedding dimension mismatch in slot '{model_id}' for '{doc_type}:{doc_id}': expected {dimension}, got {}",
+                embedding.len()
+            );
+        }
 
         // Intern doc_type strings to avoid allocations
         let vectors = embeddings
@@ -2422,6 +2394,8 @@ mod tests {
             .store_embedding_with_model("doc2", "tweet", &fast_emb, None, "fast")
             .unwrap();
 
+        storage.set_primary_embedding_model_id("default").unwrap();
+
         // Write both
         let default_stats = write_vector_index(temp_dir.path(), &storage).unwrap();
         let fast_stats = write_vector_index_named(
@@ -2432,8 +2406,8 @@ mod tests {
         )
         .unwrap();
 
-        // Default includes all embeddings (default + fast)
-        assert_eq!(default_stats.record_count, 3);
+        // Equal dimensions do not make different model slots interchangeable.
+        assert_eq!(default_stats.record_count, 1);
         // Fast only includes fast embeddings
         assert_eq!(fast_stats.record_count, 2);
 
@@ -2449,8 +2423,216 @@ mod tests {
             .unwrap()
             .expect("fast index should exist");
 
-        assert_eq!(default_idx.len(), 3);
+        assert_eq!(default_idx.len(), 1);
         assert_eq!(fast_idx.len(), 2);
+    }
+
+    #[test]
+    fn test_primary_slot_matches_file_and_sqlite_fallback() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        let temp_dir = tempfile::tempdir()?;
+        for (slot, id, embedding) in [
+            ("default", "shared", [1.0, 0.0]),
+            ("default", "default-only", [0.0, 1.0]),
+            ("fast", "shared", [0.0, 1.0]),
+            ("fast", "fast-only", [1.0, 0.0]),
+            ("quality", "shared", [-1.0, 0.0]),
+            ("quality", "quality-only", [0.0, 1.0]),
+        ] {
+            storage.store_embedding_with_model(id, "tweet", &embedding, None, slot)?;
+        }
+        write_primary_vector_index(temp_dir.path(), &storage, "default")?;
+        write_vector_index_named(
+            temp_dir.path(),
+            &storage,
+            VECTOR_INDEX_FAST_FILENAME,
+            Some("fast"),
+        )?;
+        let stats = write_primary_vector_index(temp_dir.path(), &storage, "quality")?;
+        assert_eq!(stats.record_count, 2);
+
+        let signature = |index: VectorIndex| {
+            assert_eq!(index.len(), 2, "other slots must not contribute records");
+            index
+                .search_top_k(&[1.0, 0.0], 10, None)
+                .into_iter()
+                .map(|hit| (hit.doc_id, hit.score.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        let from_file = signature(VectorIndex::load_from_file_or_storage(
+            temp_dir.path(),
+            &storage,
+        )?);
+        assert_eq!(
+            from_file,
+            vec![
+                ("quality-only".to_string(), 0.0f32.to_bits()),
+                ("shared".to_string(), (-1.0f32).to_bits()),
+            ]
+        );
+        assert_eq!(
+            from_file,
+            signature(VectorIndex::load_from_storage(&storage)?)
+        );
+
+        // The default file still exists, but must never shadow a missing quality file.
+        let quality_path = temp_dir.path().join(VECTOR_INDEX_QUALITY_FILENAME);
+        std::fs::rename(&quality_path, temp_dir.path().join("quality.saved"))?;
+        assert_eq!(
+            from_file,
+            signature(VectorIndex::load_from_file_or_storage(
+                temp_dir.path(),
+                &storage
+            )?)
+        );
+        std::fs::write(&quality_path, b"corrupt")?;
+        assert_eq!(
+            from_file,
+            signature(VectorIndex::load_from_file_or_storage(
+                temp_dir.path(),
+                &storage
+            )?)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_primary_switches_preserve_slot_files_and_model_metadata() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        let temp_dir = tempfile::tempdir()?;
+        storage.store_embedding("shared", "tweet", &[1.0, 0.0], None)?;
+        storage.store_embedding_with_model("shared", "tweet", &[-1.0, 0.0], None, "quality")?;
+        storage.set_embedding_model("default", "hash-fnv1a-384")?;
+        storage.set_embedding_model("quality", "all-MiniLM-L6-v2")?;
+
+        write_primary_vector_index(temp_dir.path(), &storage, "default")?;
+        let default_bytes = std::fs::read(temp_dir.path().join(VECTOR_INDEX_FILENAME))?;
+        write_primary_vector_index(temp_dir.path(), &storage, "quality")?;
+        assert_eq!(
+            default_bytes,
+            std::fs::read(temp_dir.path().join(VECTOR_INDEX_FILENAME))?,
+            "selecting quality must not replace the default slot's file"
+        );
+
+        for (slot, expected_score) in [("quality", -1.0f32), ("default", 1.0f32)] {
+            write_primary_vector_index(temp_dir.path(), &storage, slot)?;
+            assert_eq!(storage.primary_embedding_model_id()?, slot);
+            let index = VectorIndex::load_from_file_or_storage(temp_dir.path(), &storage)?;
+            let hits = index.search_top_k(&[1.0, 0.0], 10, None);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].score.to_bits(), expected_score.to_bits());
+        }
+        // A caller that already selected quality can keep that snapshot even
+        // after another operation switches the primary pointer to default.
+        let quality =
+            VectorIndex::load_from_file_or_storage_for_model(temp_dir.path(), &storage, "quality")?;
+        assert_eq!(
+            quality.search_top_k(&[1.0, 0.0], 1, None)[0]
+                .score
+                .to_bits(),
+            (-1.0f32).to_bits()
+        );
+        assert_eq!(
+            storage.get_embedding_model("default")?.as_deref(),
+            Some("hash-fnv1a-384")
+        );
+        assert_eq!(
+            storage.get_embedding_model("quality")?.as_deref(),
+            Some("all-MiniLM-L6-v2")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_empty_primary_slot_ignores_stale_canonical_file() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        let temp_dir = tempfile::tempdir()?;
+        storage.store_embedding("old-default", "tweet", &[1.0, 0.0], None)?;
+        write_primary_vector_index(temp_dir.path(), &storage, "default")?;
+        storage.clear_embeddings()?;
+        storage.store_embedding_with_model(
+            "quality-only",
+            "tweet",
+            &[0.0, 1.0],
+            None,
+            "quality",
+        )?;
+        write_primary_vector_index(temp_dir.path(), &storage, "quality")?;
+
+        let stats = write_primary_vector_index(temp_dir.path(), &storage, "default")?;
+        assert_eq!(stats.record_count, 0);
+        assert_eq!(storage.primary_embedding_model_id()?, "default");
+        assert!(temp_dir.path().join(VECTOR_INDEX_FILENAME).exists());
+        assert!(VectorIndex::load_from_file_or_storage(temp_dir.path(), &storage)?.is_empty());
+        assert!(VectorIndex::load_from_storage(&storage)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_failed_primary_publication_preserves_selection() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        let temp_dir = tempfile::tempdir()?;
+        storage.store_embedding("default-doc", "tweet", &[1.0, 0.0], None)?;
+        storage.store_embedding_with_model("quality-doc", "tweet", &[0.0, 1.0], None, "quality")?;
+        write_primary_vector_index(temp_dir.path(), &storage, "default")?;
+
+        let missing_directory = temp_dir.path().join("not-created");
+        assert!(write_primary_vector_index(&missing_directory, &storage, "quality").is_err());
+        assert_eq!(storage.primary_embedding_model_id()?, "default");
+        assert!(write_primary_vector_index(temp_dir.path(), &storage, "unsupported").is_err());
+        assert_eq!(storage.primary_embedding_model_id()?, "default");
+        Ok(())
+    }
+
+    #[test]
+    fn test_named_writer_enforces_canonical_slots_and_scopes_none() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        let temp_dir = tempfile::tempdir()?;
+        storage.store_embedding("default-doc", "tweet", &[1.0, 0.0], None)?;
+        storage.store_embedding_with_model("quality-doc", "tweet", &[0.0, 1.0], None, "quality")?;
+        write_primary_vector_index(temp_dir.path(), &storage, "default")?;
+        let default_path = temp_dir.path().join(VECTOR_INDEX_FILENAME);
+        let default_bytes = std::fs::read(&default_path)?;
+
+        for (filename, slot) in [
+            (VECTOR_INDEX_FILENAME, "quality"),
+            (VECTOR_INDEX_FAST_FILENAME, "default"),
+            (VECTOR_INDEX_QUALITY_FILENAME, "fast"),
+            ("./vector.idx", "quality"),
+        ] {
+            assert!(
+                write_vector_index_named(temp_dir.path(), &storage, filename, Some(slot)).is_err()
+            );
+        }
+        assert_eq!(default_bytes, std::fs::read(&default_path)?);
+        storage.set_primary_embedding_model_id("quality")?;
+        let stats = write_vector_index_named(temp_dir.path(), &storage, "snapshot.idx", None)?;
+        assert_eq!(stats.record_count, 1);
+        let snapshot = VectorIndex::load_named(temp_dir.path(), "snapshot.idx")?.unwrap();
+        assert_eq!(
+            snapshot.search_top_k(&[0.0, 1.0], 10, None)[0].doc_id,
+            "quality-doc"
+        );
+        assert!(
+            write_vector_index_named(temp_dir.path(), &storage, VECTOR_INDEX_FILENAME, None)
+                .is_err()
+        );
+
+        storage.store_embedding_with_model("custom-doc", "tweet", &[1.0, 0.0], None, "custom")?;
+        let custom =
+            write_vector_index_named(temp_dir.path(), &storage, "custom.idx", Some("custom"))?;
+        assert_eq!(custom.record_count, 1);
+        assert_eq!(storage.primary_embedding_model_id()?, "quality");
+        Ok(())
+    }
+
+    #[test]
+    fn test_storage_reader_rejects_mixed_dimensions_within_one_slot() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        storage.store_embedding_with_model("short", "tweet", &[1.0, 0.0], None, "quality")?;
+        storage.store_embedding_with_model("long", "tweet", &[1.0, 0.0, 0.0], None, "quality")?;
+        assert!(InMemoryVectorIndex::load_from_storage_for_model(&storage, "quality").is_err());
+        Ok(())
     }
 
     #[test]

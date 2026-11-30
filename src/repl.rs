@@ -1198,30 +1198,28 @@ impl ReplSession {
     }
 
     fn ensure_semantic_resources(&mut self) -> Result<()> {
-        if self.vector_index.is_none() {
+        if self.vector_index.is_none() || self.embedder.is_none() {
+            let model_id = self.storage.primary_embedding_model_id()?;
             let loaded = if let Some(ref index_path) = self.index_path {
-                crate::vector::VectorIndex::load_from_file_or_storage(index_path, &self.storage)?
+                crate::vector::VectorIndex::load_from_file_or_storage_for_model(
+                    index_path,
+                    &self.storage,
+                    &model_id,
+                )?
             } else {
-                crate::vector::VectorIndex::load_from_storage(&self.storage)?
+                crate::vector::VectorIndex::load_from_storage_for_model(&self.storage, &model_id)?
             };
+            let embedder = crate::embedder_resolution::tier_query_embedder(
+                &self.storage,
+                &model_id,
+                None,
+                None,
+                loaded.dimension(),
+            )?;
+            debug!(model_id, embedder = %embedder.id(), "Resolved REPL query embedder");
+            // Publish the cached vectors and their query model as one pair.
             self.vector_index = Some(loaded);
-        }
-
-        if self.embedder.is_none() {
-            let resolved = crate::embedder_resolution::resolve_query_embedder(&self.storage);
-            if resolved.degraded {
-                warn!(
-                    detail = %resolved.detail,
-                    "Semantic query embedder degraded to hash fallback in REPL"
-                );
-            } else {
-                debug!(
-                    embedder = %resolved.embedder.id(),
-                    detail = %resolved.detail,
-                    "Resolved REPL query embedder"
-                );
-            }
-            self.embedder = Some(resolved.embedder);
+            self.embedder = Some(embedder);
         }
 
         Ok(())
@@ -1233,7 +1231,12 @@ impl ReplSession {
         doc_types_slice: Option<&[crate::search::DocType]>,
         lexical_results: Vec<SearchResult>,
     ) -> Result<Vec<SearchResult>> {
-        let has_embeddings = self.storage.embedding_count().unwrap_or(0) > 0;
+        let has_embeddings = if let Some(index) = self.vector_index.as_ref() {
+            !index.is_empty()
+        } else {
+            let model_id = self.storage.primary_embedding_model_id()?;
+            self.storage.embedding_count_for_model(&model_id)? > 0
+        };
         if !has_embeddings {
             if matches!(self.search_mode, SearchMode::Semantic) {
                 anyhow::bail!(
@@ -3620,6 +3623,56 @@ mod tests {
             assert_eq!(session.last_results.len(), 1);
             assert_eq!(session.last_results[0].id, "target");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_only_shell_uses_and_caches_the_selected_primary_slot() -> Result<()> {
+        use crate::embedder::Embedder;
+
+        let mut storage = Storage::open_memory()?;
+        storage.store_tweets(&[
+            sample_stats_tweet(
+                "quality-doc",
+                "2025-01-01T00:00:00Z",
+                "quality post",
+                0,
+                0,
+                &[],
+                &[],
+            ),
+            sample_stats_tweet(
+                "default-doc",
+                "2025-01-01T00:00:00Z",
+                "default post",
+                0,
+                0,
+                &[],
+                &[],
+            ),
+        ])?;
+        let embedder = crate::hash_embedder::HashEmbedder::default();
+        let query = "unmatchedslotquery";
+        let vector = embedder.embed(query)?;
+        storage.store_embedding("default-doc", "tweet", &vector, None)?;
+        storage.store_embedding_with_model("quality-doc", "tweet", &vector, None, "quality")?;
+        storage.set_embedding_model("default", "invalid-unused-default-model")?;
+        storage.set_embedding_model("quality", embedder.model_name())?;
+        storage.set_primary_embedding_model_id("quality")?;
+        let mut session = make_stats_test_session(storage);
+        for mode in [SearchMode::Semantic, SearchMode::Hybrid] {
+            session.search_mode = mode;
+            session.run_search(query)?;
+            assert_eq!(session.last_results.len(), 1);
+            assert_eq!(session.last_results[0].id, "quality-doc");
+        }
+        session.storage.set_primary_embedding_model_id("default")?;
+        session
+            .storage
+            .set_embedding_model("default", embedder.model_name())?;
+        session.run_search(query)?;
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(session.last_results[0].id, "quality-doc");
         Ok(())
     }
 

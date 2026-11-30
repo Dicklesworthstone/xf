@@ -307,6 +307,69 @@ impl Storage {
         self.get_meta(&Self::embedding_model_meta_key(model_id))
     }
 
+    /// Record which embedding slot the primary vector index represents.
+    ///
+    /// This pointer is independent of the embedder name recorded for each slot.
+    /// It remains authoritative when the selected slot has no stored vectors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unsupported slot or if the database write fails.
+    pub fn set_primary_embedding_model_id(&self, model_id: &str) -> Result<()> {
+        anyhow::ensure!(
+            matches!(model_id, "default" | "fast" | "quality"),
+            "Invalid primary embedding model slot {model_id:?}; expected default, fast, or quality"
+        );
+        self.set_meta("primary_embedding_model_id", model_id)
+    }
+
+    /// Resolve the embedding slot represented by the primary vector index.
+    ///
+    /// An explicit pointer takes precedence. For older databases, a sole populated
+    /// slot is unambiguous, and a fast/quality pair uses quality. Legacy rows with
+    /// an empty slot name are ignored. A mixture of default and tier slots requires
+    /// an explicit selection so that vectors from different models are never mixed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid or ambiguous slot metadata, or if a database
+    /// query fails.
+    pub fn primary_embedding_model_id(&self) -> Result<String> {
+        if let Some(model_id) = self.get_meta("primary_embedding_model_id")? {
+            anyhow::ensure!(
+                matches!(model_id.as_str(), "default" | "fast" | "quality"),
+                "Invalid primary_embedding_model_id metadata {model_id:?}; reindex with a selected model or --two-tier"
+            );
+            return Ok(model_id);
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT DISTINCT model_id FROM embeddings ORDER BY model_id")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut populated_slots = Vec::new();
+        for row in rows {
+            let model_id = row?;
+            match model_id.as_str() {
+                "" => {}
+                "default" | "fast" | "quality" => populated_slots.push(model_id),
+                _ => anyhow::bail!(
+                    "Unknown embedding model slot {model_id:?}; reindex with a selected model or --two-tier"
+                ),
+            }
+        }
+
+        match populated_slots.as_slice() {
+            [] => Ok("default".to_string()),
+            [model_id] => Ok(model_id.clone()),
+            [fast, quality] if fast == "fast" && quality == "quality" => Ok("quality".to_string()),
+            _ => anyhow::bail!(
+                "Ambiguous primary embedding model slot: {} are populated; reindex with a selected model or --two-tier",
+                populated_slots.join(", ")
+            ),
+        }
+    }
+
     /// Load a single stored embedding for the given `model_id` pass, decoded
     /// to f32. Used to infer the embedder family for databases created before
     /// the embedder model was recorded in `meta`.
@@ -3415,6 +3478,20 @@ impl Storage {
         Ok(count)
     }
 
+    /// Get the count of stored vector rows for a single embedding slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database query fails.
+    pub fn embedding_count_for_model(&self, model_id: &str) -> Result<i64> {
+        let count = self.conn.query_row(
+            "SELECT COUNT(*) FROM embeddings WHERE model_id = ?",
+            params![model_id],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    }
+
     /// Delete all embeddings.
     ///
     /// # Errors
@@ -5466,6 +5543,166 @@ mod tests {
             doc1_count, 3,
             "should have 3 embeddings for doc1 (default, fast, quality)"
         );
+    }
+
+    #[test]
+    fn test_primary_embedding_model_infers_only_unambiguous_slots() -> Result<()> {
+        let cases: &[(&[&str], &str)] = &[
+            (&[], "default"),
+            (&[""], "default"),
+            (&["default"], "default"),
+            (&["", "default"], "default"),
+            (&["fast"], "fast"),
+            (&["", "fast"], "fast"),
+            (&["quality"], "quality"),
+            (&["", "quality"], "quality"),
+            (&["fast", "quality"], "quality"),
+            (&["", "fast", "quality"], "quality"),
+        ];
+        for &(slots, expected) in cases {
+            let storage = Storage::open_memory()?;
+            for slot in slots {
+                storage.store_embedding_with_model("doc", "tweet", &[0.5; 4], None, slot)?;
+            }
+            assert_eq!(storage.primary_embedding_model_id()?, expected, "{slots:?}");
+            assert_eq!(storage.get_meta("primary_embedding_model_id")?, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_primary_embedding_model_rejects_ambiguous_and_unknown_slots() -> Result<()> {
+        let ambiguous: &[&[&str]] = &[
+            &["default", "fast"],
+            &["default", "quality"],
+            &["default", "fast", "quality"],
+        ];
+        for slots in ambiguous {
+            let storage = Storage::open_memory()?;
+            for slot in *slots {
+                storage.store_embedding_with_model("doc", "tweet", &[0.5; 4], None, slot)?;
+            }
+            let error = storage
+                .primary_embedding_model_id()
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Ambiguous"), "{error}");
+            assert!(error.contains("reindex"), "{error}");
+            assert!(error.contains("--two-tier"), "{error}");
+        }
+
+        for unknown in ["custom", " fast", "FAST"] {
+            let storage = Storage::open_memory()?;
+            storage.store_embedding_with_model("doc", "tweet", &[0.5; 4], None, unknown)?;
+            let error = storage
+                .primary_embedding_model_id()
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Unknown"), "{error}");
+            assert!(error.contains(unknown), "{error}");
+            assert!(error.contains("reindex"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_primary_embedding_model_pointer_wins_without_changing_model_metadata() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        for slot in ["default", "quality", "custom", ""] {
+            storage.store_embedding_with_model("doc", "tweet", &[0.5; 4], None, slot)?;
+        }
+        let model_names = [
+            ("default", "original-default-model"),
+            ("fast", "original-fast-model"),
+            ("quality", "original-quality-model"),
+        ];
+        for (slot, model_name) in model_names {
+            storage.set_embedding_model(slot, model_name)?;
+        }
+
+        for slot in ["default", "quality", "fast"] {
+            storage.set_primary_embedding_model_id(slot)?;
+            assert_eq!(storage.primary_embedding_model_id()?, slot);
+            assert_eq!(
+                storage.get_meta("primary_embedding_model_id")?.as_deref(),
+                Some(slot)
+            );
+        }
+        assert_eq!(storage.embedding_count_for_model("fast")?, 0);
+        for (slot, model_name) in model_names {
+            assert_eq!(
+                storage.get_embedding_model(slot)?.as_deref(),
+                Some(model_name)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_primary_embedding_model_rejects_invalid_pointer_metadata() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        storage.store_embedding("doc", "tweet", &[0.5; 4], None)?;
+        storage.set_primary_embedding_model_id("quality")?;
+        for invalid in ["", "custom", " default", "QUALITY"] {
+            assert!(storage.set_primary_embedding_model_id(invalid).is_err());
+            assert_eq!(storage.primary_embedding_model_id()?, "quality");
+
+            storage.set_meta("primary_embedding_model_id", invalid)?;
+            let error = storage
+                .primary_embedding_model_id()
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("primary_embedding_model_id"), "{error}");
+            assert!(error.contains("reindex"), "{error}");
+            storage.set_primary_embedding_model_id("quality")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_primary_embedding_model_propagates_database_errors() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        storage.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?)",
+            params!["primary_embedding_model_id", vec![0_u8]],
+        )?;
+        assert!(storage.primary_embedding_model_id().is_err());
+
+        storage
+            .conn
+            .execute_batch("ALTER TABLE meta RENAME TO unavailable_meta")?;
+        assert!(storage.primary_embedding_model_id().is_err());
+        assert!(storage.set_primary_embedding_model_id("fast").is_err());
+
+        let missing_embeddings = Storage::open_memory()?;
+        missing_embeddings
+            .conn
+            .execute_batch("ALTER TABLE embeddings RENAME TO unavailable_embeddings")?;
+        assert!(missing_embeddings.primary_embedding_model_id().is_err());
+        assert!(
+            missing_embeddings
+                .embedding_count_for_model("fast")
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_embedding_count_for_model_isolates_slots() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        assert_eq!(storage.embedding_count_for_model("default")?, 0);
+        for slot in ["default", "fast", "quality", ""] {
+            storage.store_embedding_with_model("doc", "tweet", &[0.5; 4], None, slot)?;
+        }
+        storage.store_embedding_with_model("doc", "like", &[0.5; 4], None, "fast")?;
+
+        assert_eq!(storage.embedding_count()?, 5);
+        assert_eq!(storage.embedding_count_for_model("default")?, 1);
+        assert_eq!(storage.embedding_count_for_model("fast")?, 2);
+        assert_eq!(storage.embedding_count_for_model("quality")?, 1);
+        assert_eq!(storage.embedding_count_for_model("")?, 1);
+        assert_eq!(storage.embedding_count_for_model("missing")?, 0);
+        Ok(())
     }
 
     #[test]

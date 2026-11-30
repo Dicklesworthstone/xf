@@ -533,9 +533,6 @@ impl EmbeddingWorker {
         // Final progress update
         storage.update_job_progress(job_id, completed_docs)?;
         storage.set_embedding_model(model_id, &target_model_name)?;
-        if model_id == "quality" {
-            storage.set_embedding_model("", &target_model_name)?;
-        }
 
         Ok(())
     }
@@ -544,15 +541,15 @@ impl EmbeddingWorker {
     #[allow(clippy::unused_self)]
     fn write_vector_indices_sync(&self, config: &EmbeddingJobConfig) -> anyhow::Result<()> {
         use crate::vector::{
-            VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_FILENAME, VECTOR_INDEX_QUALITY_FILENAME,
-            write_vector_index_named,
+            VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_QUALITY_FILENAME, vector_index_filename,
+            write_primary_vector_index, write_vector_index_named,
         };
 
         let index_path = &config.index_path;
         let storage = Storage::open(&config.db_path)?;
 
         if config.two_tier {
-            let fast_stats = write_vector_index_named(
+            write_vector_index_named(
                 index_path,
                 &storage,
                 VECTOR_INDEX_FAST_FILENAME,
@@ -576,21 +573,20 @@ impl EmbeddingWorker {
 
             let primary_model_id = if quality_stats.record_count > 0 {
                 "quality"
-            } else if fast_stats.record_count > 0 {
-                "fast"
             } else {
-                "default"
+                "fast"
             };
-            write_vector_index_named(
-                index_path,
-                &storage,
-                VECTOR_INDEX_FILENAME,
-                Some(primary_model_id),
-            )?;
-            info!("Wrote vector index to {}", index_path.display());
+            // The selected canonical file was published above.
+            storage.set_primary_embedding_model_id(primary_model_id)?;
+            info!(
+                "Selected primary vector index {}",
+                index_path
+                    .join(vector_index_filename(primary_model_id)?)
+                    .display()
+            );
         } else {
-            write_vector_index_named(index_path, &storage, VECTOR_INDEX_FILENAME, Some("default"))?;
-            info!("Wrote vector index to {}", index_path.display());
+            write_primary_vector_index(index_path, &storage, "default")?;
+            info!("Selected default vector index in {}", index_path.display());
         }
 
         Ok(())
@@ -624,5 +620,85 @@ mod tests {
         };
         assert!(config.two_tier);
         assert_eq!(config.fast_model, Some("hash".to_string()));
+    }
+
+    #[test]
+    fn test_worker_publishes_quality_without_overwriting_default() -> anyhow::Result<()> {
+        use crate::vector::{VECTOR_INDEX_FILENAME, VectorIndex, write_primary_vector_index};
+
+        let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("archive.db");
+        let index_path = directory.path().join("index");
+        std::fs::create_dir_all(&index_path)?;
+        let storage = Storage::open(&db_path)?;
+        storage.store_embedding("shared", "tweet", &[1.0, 0.0], None)?;
+        storage.store_embedding_with_model("shared", "tweet", &[0.0, 1.0], None, "fast")?;
+        storage.store_embedding_with_model("shared", "tweet", &[-1.0, 0.0], None, "quality")?;
+        storage.set_embedding_model("default", "hash-fnv1a-384")?;
+        storage.set_embedding_model("quality", "all-MiniLM-L6-v2")?;
+        write_primary_vector_index(&index_path, &storage, "default")?;
+        let default_bytes = std::fs::read(index_path.join(VECTOR_INDEX_FILENAME))?;
+
+        let (worker, _handle) = EmbeddingWorker::new();
+        let mut config = EmbeddingJobConfig {
+            db_path,
+            index_path,
+            two_tier: true,
+            fast_model: None,
+            quality_model: None,
+        };
+        worker.write_vector_indices_sync(&config)?;
+        assert_eq!(storage.primary_embedding_model_id()?, "quality");
+        assert_eq!(
+            default_bytes,
+            std::fs::read(config.index_path.join(VECTOR_INDEX_FILENAME))?
+        );
+        assert_eq!(
+            storage.get_embedding_model("default")?.as_deref(),
+            Some("hash-fnv1a-384")
+        );
+        let quality = VectorIndex::load_from_file_or_storage(&config.index_path, &storage)?;
+        let hits = quality.search_top_k(&[1.0, 0.0], 10, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].score.to_bits(), (-1.0f32).to_bits());
+        drop(quality);
+
+        config.two_tier = false;
+        worker.write_vector_indices_sync(&config)?;
+        assert_eq!(storage.primary_embedding_model_id()?, "default");
+        let default = VectorIndex::load_from_file_or_storage(&config.index_path, &storage)?;
+        let hits = default.search_top_k(&[1.0, 0.0], 10, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].score.to_bits(), 1.0f32.to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn test_worker_selects_fast_when_quality_is_empty() -> anyhow::Result<()> {
+        use crate::vector::{VectorIndex, write_primary_vector_index};
+
+        let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("archive.db");
+        let index_path = directory.path().join("index");
+        std::fs::create_dir_all(&index_path)?;
+        let storage = Storage::open(&db_path)?;
+        storage.store_embedding("default-doc", "tweet", &[-1.0, 0.0], None)?;
+        storage.store_embedding_with_model("fast-doc", "tweet", &[1.0, 0.0], None, "fast")?;
+        write_primary_vector_index(&index_path, &storage, "default")?;
+        let (worker, _handle) = EmbeddingWorker::new();
+        let config = EmbeddingJobConfig {
+            db_path,
+            index_path,
+            two_tier: true,
+            fast_model: None,
+            quality_model: None,
+        };
+        worker.write_vector_indices_sync(&config)?;
+        assert_eq!(storage.primary_embedding_model_id()?, "fast");
+        let index = VectorIndex::load_from_file_or_storage(&config.index_path, &storage)?;
+        let hits = index.search_top_k(&[1.0, 0.0], 10, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_id, "fast-doc");
+        Ok(())
     }
 }
