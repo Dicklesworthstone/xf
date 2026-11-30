@@ -424,3 +424,100 @@ fn index_zip_reads_current_contents_and_preserves_sibling_directories() {
         assert!(!sibling.join("like-part1.js").exists());
     }
 }
+
+#[test]
+fn import_publishes_wrapped_archives_and_preserves_previous_files_on_failure() {
+    use std::fs;
+    use std::io::Write;
+    use std::process::Command;
+
+    let root = TempDir::new().unwrap();
+    let zip_path = root.path().join("archive.zip");
+    let output = root.path().join("extracted");
+    let make_zip = |files: &[(&str, &str)]| {
+        let mut zip = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for &(name, data) in files {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(data.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    };
+    let import = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xf"))
+            .arg("--db")
+            .arg(root.path().join("archive.db"))
+            .arg("--index")
+            .arg(root.path().join("index"))
+            .arg("import")
+            .arg(&zip_path)
+            .arg("-o")
+            .arg(&output)
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let manifest = r#"window.YTD.manifest = {"userInfo":{"accountId":"1","userName":"test"}};"#;
+    make_zip(&[
+        ("export/data/manifest.js", manifest),
+        (
+            "export/data/like.js",
+            r#"window.YTD.like.part0 = [{"like":{"tweetId":"901","fullText":"wrapped import"}}];"#,
+        ),
+        ("export/media/photo.jpg", "photo"),
+        ("outside.txt", "outside"),
+    ]);
+    let result = import(&[]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read(output.join("media/photo.jpg")).unwrap(), b"photo");
+    assert!(!output.join("outside.txt").exists());
+    let conn = rusqlite::Connection::open(root.path().join("archive.db")).unwrap();
+    let liked_text: String = conn
+        .query_row(
+            "SELECT full_text FROM likes WHERE tweet_id = '901'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(liked_text, "wrapped import");
+    drop(conn);
+
+    for entries in [
+        vec![("data/manifest.js", "malformed")],
+        vec![("data/like.js", "window.YTD.like.part0 = [];")],
+        vec![
+            ("a/data/manifest.js", manifest),
+            ("b/data/manifest.js", manifest),
+        ],
+    ] {
+        make_zip(&entries);
+        assert!(!import(&["--force", "--no-index"]).status.success());
+        assert_eq!(fs::read(output.join("media/photo.jpg")).unwrap(), b"photo");
+        assert_eq!(
+            fs::read_to_string(output.join("data/manifest.js")).unwrap(),
+            manifest
+        );
+    }
+    make_zip(&[
+        ("data/manifest.js", manifest),
+        ("data/tweets.js", "bad data"),
+    ]);
+    assert!(!import(&["--force"]).status.success());
+    assert_eq!(fs::read(output.join("media/photo.jpg")).unwrap(), b"photo");
+
+    make_zip(&[("data/manifest.js", manifest), ("replacement.txt", "new")]);
+    assert!(import(&["--force", "--no-index"]).status.success());
+    assert!(!output.join("media/photo.jpg").exists());
+    assert_eq!(fs::read(output.join("replacement.txt")).unwrap(), b"new");
+
+    fs::rename(&output, root.path().join("saved")).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(output.join("notes"), "personal files").unwrap();
+    assert!(!import(&["--force", "--no-index"]).status.success());
+    assert_eq!(fs::read(output.join("notes")).unwrap(), b"personal files");
+}

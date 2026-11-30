@@ -585,20 +585,7 @@ fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> 
             .join("my_x_history")
     });
 
-    // Check if output already exists
-    if output_dir.exists() && !args.force {
-        anyhow::bail!(
-            "{}",
-            format_error(
-                "Directory already exists",
-                &format!("'{}' already exists.", output_dir.display()),
-                &[
-                    "Use --force to overwrite",
-                    "Choose a different output with -o <path>",
-                ],
-            )
-        );
-    }
+    check_import_destination(&output_dir, args)?;
 
     output.print("");
     output.print("[bold bright_cyan]Importing X data archive...[/]");
@@ -621,34 +608,52 @@ fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> 
     let mut archive = zip::ZipArchive::new(reader)
         .with_context(|| format!("Failed to read zip file '{}'", args.zip_file.display()))?;
 
-    // Create output directory
-    if args.force && output_dir.exists() {
-        fs::remove_dir_all(&output_dir)?;
-    }
-    fs::create_dir_all(&output_dir)?;
+    let archive_data = zip_data_directory(&archive, &args.zip_file)?;
+    let root = archive_data.parent().context("Missing archive root")?;
+    let parent = output_dir
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".xf-import-")
+        .tempdir_in(parent)?;
+    let extracted = staging.path().join("archive");
+    fs::create_dir(&extracted)?;
 
     // Extract files
     let total_files = archive.len();
     let mut extracted_size: u64 = 0;
+    let mut extracted_files = 0;
 
     for i in 0..total_files {
-        let mut file = archive.by_index(i)?;
-        let outpath = match file.enclosed_name() {
-            Some(path) => output_dir.join(path),
-            None => continue,
+        let entry = archive.by_index_data(i)?;
+        let path = entry.enclosed_name().context("Invalid path in ZIP")?;
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
         };
-
-        if file.is_dir() {
+        if relative
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            anyhow::bail!("Invalid path inside the archive root");
+        }
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        let outpath = extracted.join(relative);
+        if entry.is_dir() {
             fs::create_dir_all(&outpath)?;
-        } else {
+        } else if entry.is_file() {
             if let Some(parent) = outpath.parent() {
-                if !parent.exists() {
-                    fs::create_dir_all(parent)?;
-                }
+                fs::create_dir_all(parent)?;
             }
-            let mut outfile = File::create(&outpath)?;
-            io::copy(&mut file, &mut outfile)?;
-            extracted_size += file.size();
+            let mut outfile = File::create_new(&outpath)?;
+            extracted_size += io::copy(&mut archive.by_index(i)?, &mut outfile)
+                .with_context(|| format!("Failed to extract '{}'", path.display()))?;
+            extracted_files += 1;
+        } else {
+            anyhow::bail!("Unsupported ZIP entry '{}'", path.display());
         }
 
         if i % 100 == 0 {
@@ -658,28 +663,38 @@ fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> 
 
     pb.finish_and_clear();
 
-    // Format extracted size
-    let size_str = format_bytes(extracted_size);
+    ArchiveParser::new(&extracted).parse_manifest()?;
 
+    // Publish on the same filesystem, keeping the original available for rollback.
+    let previous = staging.path().join("previous");
+    let replacing = check_import_destination(&output_dir, args)?;
+    if replacing {
+        fs::rename(&output_dir, &previous)?;
+    }
+    if let Err(err) = fs::rename(&extracted, &output_dir) {
+        if replacing && let Err(restore) = fs::rename(&previous, &output_dir) {
+            let recovery = staging.keep().join("previous");
+            anyhow::bail!(
+                "Failed to publish extraction: {err}. Restore failed: {restore}. Previous archive retained at '{}'",
+                recovery.display()
+            );
+        }
+        return Err(err).context("Failed to publish extracted archive");
+    }
     output.print(&format!(
         "  [bold green]✓[/] Extracted to [cyan]{}[/]",
         output_dir.display()
     ));
     output.print(&format!(
-        "    [dim]→[/] [bold]{size_str}[/] in {total_files} files"
+        "    [dim]→[/] [bold]{}[/] in {extracted_files} files",
+        format_bytes(extracted_size)
     ));
-    output.print("");
-
-    // Index unless --no-index
     if args.no_index {
-        output.print("[dim]  · Skipping indexing (--no-index)[/]");
-        output.print("");
         output.print(&format!(
             "  Run [bright_green]xf index {}[/] to index later.",
             output_dir.display()
         ));
     } else {
-        // Create index args and call cmd_index
         let index_args = cli::IndexArgs {
             archive_path: Some(output_dir.clone()),
             force: false, // --force on import only authorizes replacing the extraction.
@@ -693,15 +708,60 @@ fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> 
             model: None,
             dimensions: None,
         };
-
-        cmd_index(cli, &index_args, output)?;
-
-        // Print welcome box with stats
+        if let Err(err) = cmd_index(cli, &index_args, output) {
+            if replacing {
+                let restore = fs::rename(&output_dir, &extracted)
+                    .and_then(|()| fs::rename(&previous, &output_dir));
+                if let Err(restore) = restore {
+                    let recovery = staging.keep().join("previous");
+                    anyhow::bail!(
+                        "Indexing failed: {err:#}. Restore failed: {restore}. Previous archive retained at '{}'",
+                        recovery.display()
+                    );
+                }
+            }
+            return Err(err);
+        }
         print_import_welcome(&output_dir, cli, output)?;
     }
 
     output.print("");
     Ok(())
+}
+
+/// Only a previous archive or an empty directory can be replaced by --force.
+fn check_import_destination(output: &Path, args: &cli::ImportArgs) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(output) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if !args.force {
+        anyhow::bail!(
+            "Directory already exists: '{}'. Use --force to replace an existing extraction or choose another output.",
+            output.display()
+        );
+    }
+    if !metadata.is_dir()
+        || (fs::read_dir(output)?.next().transpose()?.is_some()
+            && ArchiveParser::new(output).parse_manifest().is_err())
+    {
+        anyhow::bail!(
+            "Refusing to replace '{}': choose an empty directory or an existing X archive.",
+            output.display()
+        );
+    }
+    if args
+        .zip_file
+        .canonicalize()?
+        .starts_with(output.canonicalize()?)
+    {
+        anyhow::bail!(
+            "The source ZIP is inside '{}'. Choose another output directory.",
+            output.display()
+        );
+    }
+    Ok(true)
 }
 
 /// Print a beautiful welcome box after successful import.
@@ -911,41 +971,49 @@ fn generate_embeddings_sync(
     Ok(())
 }
 
-/// Stage the parser's JS inputs in a private directory for this invocation.
-/// The manifest locates the archive root inside ZIPs with a wrapper directory.
-fn unpack_index_data(zip_path: &Path) -> Result<tempfile::TempDir> {
-    let file = File::open(zip_path)
-        .with_context(|| format!("Failed to open ZIP '{}'", zip_path.display()))?;
-    let mut zip = zip::ZipArchive::new(BufReader::new(file))
-        .with_context(|| format!("Failed to read ZIP '{}'", zip_path.display()))?;
-    let mut files = Vec::new();
+/// The unique manifest locates the archive root, including in wrapped exports.
+fn zip_data_directory(zip: &zip::ZipArchive<BufReader<File>>, zip_path: &Path) -> Result<PathBuf> {
     let mut data_dir = None;
     for i in 0..zip.len() {
         let entry = zip.by_index_data(i)?;
+        if entry.name()?.split(['/', '\\']).any(|part| part == "..") {
+            anyhow::bail!("Parent directory components are not allowed in archive paths");
+        }
         let Some(path) = entry.enclosed_name() else {
             continue;
         };
         let Some(parent) = path.parent() else {
             continue;
         };
-        if !entry.is_file()
-            || !parent.ends_with("data")
-            || path.extension().is_none_or(|ext| ext != "js")
+        if entry.is_file()
+            && path.ends_with("data/manifest.js")
+            && data_dir.replace(parent.to_owned()).is_some()
         {
-            continue;
-        }
-        if path.ends_with("data/manifest.js") && data_dir.replace(parent.to_owned()).is_some() {
             anyhow::bail!("Multiple archive manifests in '{}'", zip_path.display());
         }
-        files.push((i, path));
     }
-    let data_dir = data_dir
-        .with_context(|| format!("Missing data/manifest.js in '{}'", zip_path.display()))?;
+    data_dir.with_context(|| format!("Missing data/manifest.js in '{}'", zip_path.display()))
+}
+
+/// Stage the parser's JS inputs in a private directory for this invocation.
+fn unpack_index_data(zip_path: &Path) -> Result<tempfile::TempDir> {
+    let file = File::open(zip_path)
+        .with_context(|| format!("Failed to open ZIP '{}'", zip_path.display()))?;
+    let mut zip = zip::ZipArchive::new(BufReader::new(file))
+        .with_context(|| format!("Failed to read ZIP '{}'", zip_path.display()))?;
+    let data_dir = zip_data_directory(&zip, zip_path)?;
     let staging = tempfile::Builder::new().prefix("xf-index-").tempdir()?;
     let dest = staging.path().join("data");
     fs::create_dir(&dest)?;
-    for (i, path) in files {
-        if path.parent() == Some(data_dir.as_path()) {
+    for i in 0..zip.len() {
+        let entry = zip.by_index_data(i)?;
+        let Some(path) = entry.enclosed_name() else {
+            continue;
+        };
+        if entry.is_file()
+            && path.parent() == Some(data_dir.as_path())
+            && path.extension().is_some_and(|ext| ext == "js")
+        {
             let filename = path.file_name().context("Missing archive filename")?;
             let mut entry = zip.by_index(i)?;
             let mut output = File::create_new(dest.join(filename))?;
