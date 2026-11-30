@@ -9,7 +9,7 @@ use crate::storage::Storage;
 use anyhow::{Result, ensure};
 use fmmap::{MmapFile, MmapFileExt};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::str;
 
 const VECTOR_INDEX_MAGIC: [u8; 4] = *b"XFVI";
@@ -569,74 +569,94 @@ pub struct VectorSearchResult {
     pub score: f32,
 }
 
-/// Entry in the min-heap for top-k selection (allocation-free).
-///
-/// Stores only the offset into the mmap buffer, deferring String allocation
-/// until after the heap is finalized. This reduces allocations from O(n) to O(k).
 #[derive(Debug, Clone, Copy)]
-struct HeapEntry {
+struct RankedDocument<'a> {
     score: f32,
-    /// Offset into the mmap buffer where this record starts.
-    offset: usize,
+    id: &'a str,
+    doc_type: &'static str,
 }
 
-impl PartialEq for HeapEntry {
+impl PartialEq for RankedDocument<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.score == other.score && self.offset == other.offset
+        self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Eq for HeapEntry {}
+impl Eq for RankedDocument<'_> {}
 
-impl PartialOrd for HeapEntry {
+impl PartialOrd for RankedDocument<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for HeapEntry {
+impl Ord for RankedDocument<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap: lower score is "greater" (gets popped first)
-        // This way we keep the highest scores in the heap
         other
             .score
             .total_cmp(&self.score)
-            .then_with(|| self.offset.cmp(&other.offset))
+            .then_with(|| self.id.cmp(other.id))
+            .then_with(|| self.doc_type.cmp(other.doc_type))
     }
 }
 
-/// Entry in the min-heap for in-memory `VectorIndex` (allocation-free).
-///
-/// Stores only the index into the vectors Vec, deferring String access
-/// until after the heap is finalized.
-#[derive(Debug, Clone, Copy)]
-struct IndexHeapEntry {
-    score: f32,
-    /// Index into the vectors Vec.
-    idx: usize,
+/// The best chunk score of each current winner. The cutoff can only improve,
+/// so an evicted document need only be reconsidered when a later chunk beats it.
+struct TopDocuments<'a> {
+    limit: usize,
+    ranked: BTreeSet<RankedDocument<'a>>,
+    scores: HashMap<(&'a str, &'static str), f32>,
 }
 
-impl PartialEq for IndexHeapEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.score == other.score && self.idx == other.idx
+impl<'a> TopDocuments<'a> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            ranked: BTreeSet::new(),
+            scores: HashMap::new(),
+        }
     }
-}
 
-impl Eq for IndexHeapEntry {}
+    fn consider(&mut self, hit: RankedDocument<'a>) {
+        if self.ranked.len() == self.limit && self.ranked.last().is_none_or(|worst| hit >= *worst) {
+            return;
+        }
 
-impl PartialOrd for IndexHeapEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+        let key = (hit.id, hit.doc_type);
+        if let Some(&previous) = self.scores.get(&key) {
+            if !hit.score.total_cmp(&previous).is_gt() {
+                return;
+            }
+            self.ranked.remove(&RankedDocument {
+                score: previous,
+                ..hit
+            });
+        } else if self.ranked.len() == self.limit
+            && let Some(evicted) = self.ranked.pop_last()
+        {
+            self.scores.remove(&(evicted.id, evicted.doc_type));
+        }
+        self.scores.insert(key, hit.score);
+        self.ranked.insert(hit);
     }
-}
 
-impl Ord for IndexHeapEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap: lower score is "greater" (gets popped first)
-        other
-            .score
-            .total_cmp(&self.score)
-            .then_with(|| self.idx.cmp(&other.idx))
+    #[cfg(feature = "parallel-search")]
+    fn merge(mut self, other: Self) -> Self {
+        for hit in other.ranked {
+            self.consider(hit);
+        }
+        self
+    }
+
+    fn into_results(self) -> Vec<VectorSearchResult> {
+        self.ranked
+            .into_iter()
+            .map(|hit| VectorSearchResult {
+                doc_id: hit.id.to_owned(),
+                doc_type: hit.doc_type,
+                score: hit.score,
+            })
+            .collect()
     }
 }
 
@@ -726,118 +746,20 @@ impl MmapVectorIndex {
             return Vec::new();
         };
 
-        let mut best: HashMap<(u8, &[u8]), HeapEntry> = HashMap::new();
-
-        // Phase 1: Scan all records, keeping only offsets in heap (no UTF-8 decoding or String allocations)
-        for chunk in offsets_bytes.chunks_exact(8) {
-            let offset = usize::try_from(u64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]))
-            .unwrap_or(usize::MAX);
-            let Some(record) = bytes.get(offset..) else {
-                continue;
-            };
-            if record.len() < 4 {
-                continue;
-            }
-
-            let doc_type_code = record[0];
-            if let Some(filter) = &filter {
-                if !filter.allows(doc_type_code) {
-                    continue;
-                }
-            }
-            if decode_doc_type(doc_type_code).is_none() {
-                continue;
-            }
-
-            let doc_id_len = u16::from_le_bytes([record[2], record[3]]) as usize;
-            let doc_id_start = 4usize;
-            let doc_id_end = doc_id_start.saturating_add(doc_id_len);
-            let embedding_end = doc_id_end.saturating_add(self.embedding_len);
-            if record.len() < embedding_end {
-                continue;
-            }
-
-            // Validate UTF-8 without allocating. The borrowed id is the max-pool key.
-            let doc_id_bytes = &record[doc_id_start..doc_id_end];
-            if str::from_utf8(doc_id_bytes).is_err() {
-                continue;
-            }
-
-            let embedding_bytes = &record[doc_id_end..embedding_end];
-            let Some(score) = dot_product_f16_simd(query, embedding_bytes) else {
-                continue;
-            };
-
-            // Max-pool all chunks before top-k, so a long post cannot crowd
-            // other posts out of the candidate set or receive extra RRF votes.
-            let entry = best
-                .entry((doc_type_code, doc_id_bytes))
-                .or_insert(HeapEntry { score, offset });
-            if score > entry.score {
-                *entry = HeapEntry { score, offset };
-            }
-        }
-        Self::collect_top_k_results(bytes, best, k)
+        self.scan_offset_block(bytes, offsets_bytes, query, filter.as_ref(), k)
+            .into_results()
     }
 
-    /// Extract and deterministically sort the top-k documents from per-document best offsets.
-    fn collect_top_k_results(
-        bytes: &[u8],
-        best: HashMap<(u8, &[u8]), HeapEntry>,
-        k: usize,
-    ) -> Vec<VectorSearchResult> {
-        let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(k + 1);
-        for entry in best.into_values() {
-            heap.push(entry);
-            if heap.len() > k {
-                heap.pop();
-            }
-        }
-
-        // Phase 2: Extract top-k and parse Strings only for final results
-        let mut results: Vec<VectorSearchResult> = Vec::with_capacity(heap.len());
-        for entry in heap {
-            let Some(record) = bytes.get(entry.offset..) else {
-                continue;
-            };
-            let doc_type_code = record[0];
-            let Some(doc_type) = decode_doc_type(doc_type_code) else {
-                continue;
-            };
-            let doc_id_len = u16::from_le_bytes([record[2], record[3]]) as usize;
-            let doc_id_bytes = &record[4..4 + doc_id_len];
-            let Ok(doc_id) = str::from_utf8(doc_id_bytes) else {
-                continue;
-            };
-            results.push(VectorSearchResult {
-                doc_id: doc_id.to_string(),
-                doc_type, // Already &'static str from decode_doc_type
-                score: entry.score,
-            });
-        }
-
-        results.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.doc_id.cmp(&b.doc_id))
-                .then_with(|| a.doc_type.cmp(b.doc_type))
-        });
-
-        results
-    }
-
-    /// Scan a slice of 8-byte record offsets and max-pool per borrowed document ID.
-    #[cfg(feature = "parallel-search")]
+    /// Scan a slice of 8-byte record offsets, retaining at most k distinct documents.
     fn scan_offset_block<'a>(
         &self,
         bytes: &'a [u8],
         offset_block: &[u8],
         query: &[f32],
         filter: Option<&DocTypeFilter>,
-    ) -> HashMap<(u8, &'a [u8]), HeapEntry> {
-        let mut local_best: HashMap<(u8, &'a [u8]), HeapEntry> = HashMap::new();
+        k: usize,
+    ) -> TopDocuments<'a> {
+        let mut local_best = TopDocuments::new(k);
 
         for chunk in offset_block.chunks_exact(8) {
             let offset = usize::try_from(u64::from_le_bytes([
@@ -855,9 +777,9 @@ impl MmapVectorIndex {
             if filter.is_some_and(|f| !f.allows(doc_type_code)) {
                 continue;
             }
-            if decode_doc_type(doc_type_code).is_none() {
+            let Some(doc_type) = decode_doc_type(doc_type_code) else {
                 continue;
-            }
+            };
 
             let doc_id_len = u16::from_le_bytes([record[2], record[3]]) as usize;
             let doc_id_start = 4usize;
@@ -868,21 +790,20 @@ impl MmapVectorIndex {
             }
 
             let doc_id_bytes = &record[doc_id_start..doc_id_end];
-            if str::from_utf8(doc_id_bytes).is_err() {
+            let Ok(id) = str::from_utf8(doc_id_bytes) else {
                 continue;
-            }
+            };
 
             let embedding_bytes = &record[doc_id_end..embedding_end];
             let Some(score) = dot_product_f16_simd(query, embedding_bytes) else {
                 continue;
             };
 
-            let entry = local_best
-                .entry((doc_type_code, doc_id_bytes))
-                .or_insert(HeapEntry { score, offset });
-            if score > entry.score {
-                *entry = HeapEntry { score, offset };
-            }
+            local_best.consider(RankedDocument {
+                id,
+                doc_type,
+                score,
+            });
         }
 
         local_best
@@ -924,26 +845,13 @@ impl MmapVectorIndex {
             return Vec::new();
         };
 
-        // Max-pool per document inside each chunk, then across chunks. A heap of
-        // the k best vectors would let one long post crowd every other post out.
-        let partial_best: Vec<HashMap<(u8, &[u8]), HeapEntry>> = offsets_bytes
+        // A local loser already has k distinct documents ahead of it in that
+        // block alone. Only local winners can contribute to the global top k.
+        offsets_bytes
             .par_chunks(CHUNK_BYTES)
-            .map(|offset_block| self.scan_offset_block(bytes, offset_block, query, filter.as_ref()))
-            .collect();
-
-        let mut best: HashMap<(u8, &[u8]), HeapEntry> = HashMap::new();
-        for part in partial_best {
-            for (key, entry) in part {
-                match best.get(&key) {
-                    Some(existing) if existing.score >= entry.score => {}
-                    _ => {
-                        best.insert(key, entry);
-                    }
-                }
-            }
-        }
-
-        Self::collect_top_k_results(bytes, best, k)
+            .map(|block| self.scan_offset_block(bytes, block, query, filter.as_ref(), k))
+            .reduce(|| TopDocuments::new(k), TopDocuments::merge)
+            .into_results()
     }
 
     /// Get counts of embeddings by document type.
@@ -1319,69 +1227,27 @@ impl InMemoryVectorIndex {
             }
         }
 
-        let scores =
-            self.vectors
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, (_, doc_type, embedding))| {
-                    if let Some(f) = &filter {
-                        if !f.allows_str(doc_type) {
-                            return None;
-                        }
-                    }
-                    Some(IndexHeapEntry {
-                        score: dot_product_simd(query, embedding),
-                        idx,
-                    })
-                });
-        self.rank_document_scores(scores, k)
+        Self::score_block(&self.vectors, query, filter.as_ref(), k).into_results()
     }
 
-    /// Keep the best chunk of each document, then the top-k documents.
-    ///
-    /// A post is stored as many overlapping vectors. Truncating to k vectors
-    /// before this reduction lets one long post occupy every result slot.
-    fn rank_document_scores(
-        &self,
-        scores: impl IntoIterator<Item = IndexHeapEntry>,
+    fn score_block<'a>(
+        vectors: &'a [(String, &'static str, Vec<f32>)],
+        query: &[f32],
+        filter: Option<&DocTypeFilter>,
         k: usize,
-    ) -> Vec<VectorSearchResult> {
-        let mut best: HashMap<(&str, &str), IndexHeapEntry> = HashMap::new();
-        for candidate in scores {
-            let (id, doc_type, _) = &self.vectors[candidate.idx];
-            let entry = best.entry((id.as_str(), doc_type)).or_insert(candidate);
-            if candidate.score > entry.score {
-                *entry = candidate;
+    ) -> TopDocuments<'a> {
+        let mut best = TopDocuments::new(k);
+        for (id, doc_type, embedding) in vectors {
+            if filter.is_some_and(|f| !f.allows_str(doc_type)) {
+                continue;
             }
-        }
-        let mut heap: BinaryHeap<IndexHeapEntry> = BinaryHeap::with_capacity(k + 1);
-        for entry in best.into_values() {
-            heap.push(entry);
-            if heap.len() > k {
-                heap.pop();
-            }
-        }
-
-        // Phase 2: Extract top-k results (doc_type is Copy since it's &'static str)
-        let mut results: Vec<VectorSearchResult> = Vec::with_capacity(heap.len());
-        for entry in heap {
-            let (doc_id, doc_type, _) = &self.vectors[entry.idx];
-            results.push(VectorSearchResult {
-                doc_id: doc_id.clone(),
+            best.consider(RankedDocument {
+                id,
                 doc_type,
-                score: entry.score,
+                score: dot_product_simd(query, embedding),
             });
         }
-
-        // Sort by score descending, then doc_id + doc_type ascending for determinism
-        results.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.doc_id.cmp(&b.doc_id))
-                .then_with(|| a.doc_type.cmp(b.doc_type))
-        });
-
-        results
+        best
     }
 
     /// Search with parallel processing for large indices.
@@ -1415,23 +1281,11 @@ impl InMemoryVectorIndex {
             }
         }
 
-        let scores: Vec<_> = self
-            .vectors
-            .par_iter()
-            .enumerate()
-            .filter_map(|(idx, (_, doc_type, embedding))| {
-                if let Some(f) = &filter {
-                    if !f.allows_str(doc_type) {
-                        return None;
-                    }
-                }
-                Some(IndexHeapEntry {
-                    score: dot_product_simd(query, embedding),
-                    idx,
-                })
-            })
-            .collect();
-        self.rank_document_scores(scores, k)
+        self.vectors
+            .par_chunks(1024)
+            .map(|block| Self::score_block(block, query, filter.as_ref(), k))
+            .reduce(|| TopDocuments::new(k), TopDocuments::merge)
+            .into_results()
     }
 }
 
@@ -1439,6 +1293,93 @@ impl InMemoryVectorIndex {
 mod tests {
     use super::*;
     use crate::embedder::l2_normalize;
+
+    #[test]
+    fn tied_cutoff_uses_document_identity_in_all_backends() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        let mut memory = InMemoryVectorIndex::new(2);
+        for (id, kind) in [("z", "tweet"), ("a", "tweet"), ("a", "like")] {
+            storage.store_embedding(id, kind, &[1.0, 0.0], None)?;
+            memory.add(id.to_string(), kind, vec![1.0, 0.0]);
+        }
+        let dir = tempfile::tempdir()?;
+        write_vector_index(dir.path(), &storage)?;
+        let mmap = MmapVectorIndex::open(&dir.path().join(VECTOR_INDEX_FILENAME))?;
+        for k in [1, 2, usize::MAX] {
+            let expected = [("a", "like"), ("a", "tweet"), ("z", "tweet")];
+            for hits in [
+                memory.search_top_k(&[1.0, 0.0], k, None),
+                mmap.search_top_k(&[1.0, 0.0], k, None),
+            ] {
+                let actual: Vec<_> = hits
+                    .iter()
+                    .map(|h| (h.doc_id.as_str(), h.doc_type))
+                    .collect();
+                assert_eq!(actual, &expected[..k.min(expected.len())]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn later_chunks_can_return_an_evicted_document_to_top_k() {
+        let mut memory = InMemoryVectorIndex::new(1);
+        for (id, score) in [
+            ("a", 0.5),
+            ("b", 0.6),
+            ("c", 0.7),
+            ("a", 0.8),
+            ("a", 0.4),
+            ("b", 0.3),
+            ("c", 0.9),
+        ] {
+            memory.add(id.to_owned(), "tweet", vec![score]);
+        }
+        let winners = memory.search_top_k(&[1.0], 2, None);
+        let scores: Vec<_> = winners
+            .iter()
+            .map(|hit| (hit.doc_id.as_str(), hit.score))
+            .collect();
+        assert_eq!(scores, [("c", 0.9), ("a", 0.8)]);
+    }
+
+    #[cfg(feature = "parallel-search")]
+    #[test]
+    fn partition_winners_match_exhaustive_chunk_ranking() {
+        // Many noncontiguous chunks per document, tied positive/negative scores,
+        // and the same document ID in multiple types on either side of a cutoff.
+        let ids: Vec<_> = (0..151).map(|n| format!("doc-{n}")).collect();
+        let mut records: Vec<_> = (0_u32..20_000)
+            .map(|i| RankedDocument {
+                id: ids[i as usize % ids.len()].as_str(),
+                doc_type: if i % 2 == 0 { "tweet" } else { "like" },
+                score: f32::from(i16::try_from((i * 19 / 5) % 37).unwrap()) - 18.0,
+            })
+            .collect();
+        let k = 23;
+        let mut combined = TopDocuments::new(k);
+        for block in records.chunks(317) {
+            let mut local = TopDocuments::new(k);
+            for &hit in block {
+                local.consider(hit);
+                assert!(local.ranked.len() <= k && local.scores.len() <= k);
+            }
+            combined = combined.merge(local);
+        }
+        records.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then(a.id.cmp(b.id))
+                .then(a.doc_type.cmp(b.doc_type))
+        });
+        let mut seen = std::collections::HashSet::new();
+        let expected: Vec<_> = records
+            .into_iter()
+            .filter(|r| seen.insert((r.id, r.doc_type)))
+            .take(k)
+            .collect();
+        assert_eq!(combined.ranked.into_iter().collect::<Vec<_>>(), expected);
+    }
 
     #[test]
     fn chunks_rank_unique_documents_before_top_k_in_all_backends() -> Result<()> {
