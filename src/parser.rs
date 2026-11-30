@@ -119,7 +119,7 @@ impl ArchiveParser {
         })
     }
 
-    /// Parse all tweets from tweets.js.
+    /// Parse all tweets from tweets.js / tweet.js and their numbered parts.
     ///
     /// # Errors
     ///
@@ -127,7 +127,7 @@ impl ArchiveParser {
     pub fn parse_tweets(&self) -> Result<Vec<Tweet>> {
         info!("Parsing tweets...");
 
-        let mut tweets = self.parse_records(&["tweets"], |item| {
+        let mut tweets = self.parse_records(&["tweets", "tweet"], |item| {
             let tweet = &item["tweet"];
             Some(Tweet {
                 id: tweet["id_str"].as_str()?.to_string(),
@@ -495,7 +495,7 @@ impl ArchiveParser {
     /// Returns an error if the Grok messages file cannot be read or parsed.
     pub fn parse_grok_messages(&self) -> Result<Vec<GrokMessage>> {
         info!("Parsing grok-chat-item.js...");
-        let messages = self.parse_records(&["grok-chat-item"], |item| {
+        let mut messages = self.parse_records(&["grok-chat-item"], |item| {
             let g = &item["grokChatItem"];
             Some(GrokMessage {
                 chat_id: g["chatId"].as_str()?.to_string(),
@@ -505,6 +505,16 @@ impl ArchiveParser {
                 grok_mode: g["grokMode"].as_str().map(String::from),
             })
         })?;
+        // Match the search index's document identity so overlapping export
+        // parts do not create duplicate messages.
+        let mut seen_messages = HashSet::new();
+        messages.retain(|message| {
+            seen_messages.insert((
+                message.chat_id.clone(),
+                message.created_at,
+                message.sender.clone(),
+            ))
+        });
 
         info!("Parsed {} Grok messages", messages.len());
         Ok(messages)
@@ -603,7 +613,13 @@ impl ArchiveParser {
                     };
                     Some(number)
                 };
-                parts.push((order, part, path));
+                if path
+                    .metadata()
+                    .with_context(|| format!("Failed to inspect {}", path.display()))?
+                    .is_file()
+                {
+                    parts.push((order, part, path));
+                }
                 break;
             }
         }
@@ -775,6 +791,335 @@ mod tests {
             .parse_likes()
             .unwrap_err();
         assert!(error.to_string().contains("like-part9.js"));
+    }
+
+    fn write_data_part(data_dir: &Path, filename: &str, data: &Value) {
+        std::fs::write(
+            data_dir.join(filename),
+            format!("window.YTD.fixture.part0 = {data};"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_multipart_discovery_is_numeric_and_excludes_unrelated_files() {
+        let temp_dir = TempDir::new().unwrap();
+        let archive_path = temp_dir.path().join("archive [2025] é");
+        let data_dir = archive_path.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        for filename in [
+            "tweets-part10.js",
+            "tweet.js",
+            "tweets-part2.js",
+            "tweets.js",
+            "tweets-part0.js",
+            "tweets-part-notes.js",
+            "tweets-part.js",
+            "tweets-part1.js.backup",
+            "tweets-media.js",
+            "direct-messages-group-headers.js",
+        ] {
+            write_data_part(&data_dir, filename, &serde_json::json!([filename]));
+        }
+        std::fs::create_dir(data_dir.join("tweets-part3.js")).unwrap();
+
+        let parser = ArchiveParser::new(&archive_path);
+        let mut names = Vec::new();
+        parser
+            .visit_parts(&["tweets", "tweet"], |items| {
+                names.extend(items.iter().map(|item| item.as_str().unwrap().to_string()));
+            })
+            .unwrap();
+        assert_eq!(
+            names,
+            [
+                "tweets.js",
+                "tweets-part0.js",
+                "tweets-part2.js",
+                "tweets-part10.js",
+                "tweet.js"
+            ]
+        );
+        let mut group_records = 0;
+        parser
+            .visit_parts(&["direct-messages", "direct-messages-group"], |items| {
+                group_records += items.len();
+            })
+            .unwrap();
+        assert_eq!(group_records, 0);
+    }
+
+    #[test]
+    fn test_multipart_tweet_aliases_preserve_first_record_and_metadata() {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        for (filename, id, text) in [
+            ("tweets-part10.js", "shared", "Later part"),
+            ("tweet-part1.js", "alias", "Singular export"),
+            ("tweets-part2.js", "shared", "Earlier part é 🦀"),
+        ] {
+            write_data_part(
+                &data_dir,
+                filename,
+                &serde_json::json!([{"tweet": {
+                    "id_str": id,
+                    "created_at": "Fri Jan 10 12:00:00 +0000 2025",
+                    "full_text": text,
+                    "favorite_count": "42",
+                    "entities": {"hashtags": [{"text": "archive"}]}
+                }}]),
+            );
+        }
+        let parser = ArchiveParser::new(temp_dir.path());
+        let tweets = parser.parse_tweets().unwrap();
+        assert_eq!(tweets.len(), 2);
+        assert_eq!(tweets[0].id, "shared");
+        assert_eq!(tweets[0].full_text, "Earlier part é 🦀");
+        assert_eq!(tweets[0].favorite_count, 42);
+        assert_eq!(tweets[0].hashtags, ["archive"]);
+        assert_eq!(tweets[1].id, "alias");
+    }
+
+    #[test]
+    fn test_multipart_likes_merge_base_parts_and_alias_without_duplicates() {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        write_data_part(
+            &data_dir,
+            "like.js",
+            &serde_json::json!([
+                {"like": {"tweetId": "one", "fullText": "Original", "expandedUrl": "https://x.com/u/status/one"}}
+            ]),
+        );
+        write_data_part(
+            &data_dir,
+            "like-part1.js",
+            &serde_json::json!([
+                {"like": {"tweetId": "one", "fullText": "Duplicate"}},
+                {"like": {"tweetId": "two", "fullText": "From part"}}
+            ]),
+        );
+        write_data_part(
+            &data_dir,
+            "likes-part2.js",
+            &serde_json::json!([
+                {"like": {"tweetId": "three"}}
+            ]),
+        );
+
+        let parser = ArchiveParser::new(temp_dir.path());
+        let likes = parser.parse_likes().unwrap();
+        assert_eq!(likes.len(), 3);
+        assert_eq!(likes[0].full_text.as_deref(), Some("Original"));
+        assert_eq!(
+            likes[0].expanded_url.as_deref(),
+            Some("https://x.com/u/status/one")
+        );
+        assert_eq!(likes[1].tweet_id, "two");
+        assert_eq!(likes[2].tweet_id, "three");
+        assert_eq!(likes[2].full_text, None);
+    }
+
+    #[test]
+    fn test_multipart_direct_and_group_messages_merge_and_deduplicate() {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        write_data_part(
+            &data_dir,
+            "direct-messages.js",
+            &serde_json::json!([
+                {"dmConversation": {"conversationId": "direct", "messages": [
+                    {"messageCreate": {"id": "recovered", "text": "Incomplete copy"}},
+                    {"messageCreate": {"id": "late", "senderId": "a", "recipientId": "b", "text": "Second", "createdAt": "2025-01-10T13:00:00Z"}}
+                ]}}
+            ]),
+        );
+        write_data_part(
+            &data_dir,
+            "direct-messages-part1.js",
+            &serde_json::json!([
+                {"dmConversation": {"conversationId": "direct", "messages": [
+                    {"messageCreate": {"id": "recovered", "senderId": "b", "recipientId": "a", "text": "First 🦀", "createdAt": "2025-01-10T12:00:00Z"}},
+                    {"messageCreate": {"id": "late", "senderId": "a", "recipientId": "b", "text": "Duplicate", "createdAt": "2025-01-10T13:00:00Z"}}
+                ]}}
+            ]),
+        );
+        write_data_part(
+            &data_dir,
+            "direct-messages-group-part2.js",
+            &serde_json::json!([
+                {"dmConversation": {"conversationId": "group", "messages": [
+                    {"messageCreate": {"id": "group-message", "senderId": "c", "text": "Group message", "createdAt": "2025-01-10T14:00:00Z", "mediaUrls": ["https://example.com/photo.jpg"]}}
+                ]}}
+            ]),
+        );
+
+        let parser = ArchiveParser::new(temp_dir.path());
+        let conversations = parser.parse_direct_messages().unwrap();
+        assert_eq!(conversations.len(), 2);
+        assert_eq!(conversations[0].conversation_id, "direct");
+        assert_eq!(conversations[0].messages.len(), 2);
+        assert_eq!(conversations[0].messages[0].id, "recovered");
+        assert_eq!(conversations[0].messages[0].text, "First 🦀");
+        assert_eq!(conversations[0].messages[1].text, "Second");
+        assert_eq!(conversations[1].messages[0].recipient_id, "group");
+        assert_eq!(
+            conversations[1].messages[0].media_urls,
+            ["https://example.com/photo.jpg"]
+        );
+    }
+
+    #[test]
+    fn test_multipart_social_graph_merges_parts_without_base_files() {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        for (stem, wrapper) in [
+            ("follower", "follower"),
+            ("following", "following"),
+            ("block", "blocking"),
+            ("mute", "muting"),
+        ] {
+            write_data_part(
+                &data_dir,
+                &format!("{stem}-part0.js"),
+                &serde_json::json!([
+                    {wrapper: {"accountId": "first", "userLink": "https://x.com/first"}}
+                ]),
+            );
+            write_data_part(
+                &data_dir,
+                &format!("{stem}-part1.js"),
+                &serde_json::json!([
+                    {wrapper: {"accountId": "first", "userLink": "duplicate"}},
+                    {wrapper: {"accountId": "second"}}
+                ]),
+            );
+        }
+
+        let parser = ArchiveParser::new(temp_dir.path());
+        let followers = parser.parse_followers().unwrap();
+        let following = parser.parse_following().unwrap();
+        let blocks = parser.parse_blocks().unwrap();
+        let mutes = parser.parse_mutes().unwrap();
+        assert_eq!(followers.len(), 2);
+        assert_eq!(following.len(), 2);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(mutes.len(), 2);
+        assert_eq!(
+            followers[0].user_link.as_deref(),
+            Some("https://x.com/first")
+        );
+        assert_eq!(following[1].account_id, "second");
+        assert_eq!(blocks[1].account_id, "second");
+        assert_eq!(mutes[1].account_id, "second");
+    }
+
+    #[test]
+    fn test_multipart_grok_preserves_distinct_messages_and_deduplicates_copies() {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let question = serde_json::json!({"grokChatItem": {
+            "chatId": "chat", "message": "Question?", "sender": "user",
+            "createdAt": "2025-01-10T12:00:00.123Z", "grokMode": "normal"
+        }});
+        let answer = serde_json::json!({"grokChatItem": {
+            "chatId": "chat", "message": "Answer", "sender": "grok",
+            "createdAt": "2025-01-10T12:00:00.123Z", "grokMode": "normal"
+        }});
+        let duplicate_question = serde_json::json!({"grokChatItem": {
+            "chatId": "chat", "message": "Later duplicate", "sender": "user",
+            "createdAt": "2025-01-10T12:00:00.123Z", "grokMode": "other"
+        }});
+        let next_question = serde_json::json!({"grokChatItem": {
+            "chatId": "chat", "message": "Another question?", "sender": "user",
+            "createdAt": "2025-01-10T12:00:00.124Z", "grokMode": "normal"
+        }});
+        write_data_part(
+            &data_dir,
+            "grok-chat-item.js",
+            &serde_json::json!([question]),
+        );
+        write_data_part(
+            &data_dir,
+            "grok-chat-item-part1.js",
+            &serde_json::json!([duplicate_question, answer, next_question]),
+        );
+
+        let parser = ArchiveParser::new(temp_dir.path());
+        let messages = parser.parse_grok_messages().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].message, "Question?");
+        assert_eq!(messages[1].message, "Answer");
+        assert_eq!(messages[2].message, "Another question?");
+        assert_eq!(messages[0].created_at.timestamp_subsec_millis(), 123);
+        assert_eq!(messages[2].created_at.timestamp_subsec_millis(), 124);
+        assert_eq!(messages[0].grok_mode.as_deref(), Some("normal"));
+        assert_eq!(messages[1].grok_mode.as_deref(), Some("normal"));
+    }
+
+    #[test]
+    fn test_multipart_bookmarks_merge_aliases_and_hydrate_text() {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        write_data_part(
+            &data_dir,
+            "bookmarks-part0.js",
+            &serde_json::json!([
+                {"bookmark": {"tweetId": "known"}}
+            ]),
+        );
+        write_data_part(
+            &data_dir,
+            "bookmark-part1.js",
+            &serde_json::json!([
+                {"bookmark": {"tweetId": "known"}}, {"bookmark": {"tweetId": "unknown"}}
+            ]),
+        );
+        let lookup = HashMap::from([("known".to_string(), "Full text 🦀".to_string())]);
+        let parser = ArchiveParser::new(temp_dir.path());
+        let bookmarks = parser.parse_bookmarks(&lookup).unwrap();
+        assert_eq!(bookmarks.len(), 2);
+        assert_eq!(bookmarks[0].full_text.as_deref(), Some("Full text 🦀"));
+        assert_eq!(bookmarks[1].tweet_id, "unknown");
+        assert_eq!(bookmarks[1].full_text, None);
+    }
+
+    #[test]
+    fn test_multipart_invalid_parts_report_the_source_file() {
+        for content in [
+            "window.YTD.like.part1 = [broken",
+            "window.YTD.like.part1 = {};",
+        ] {
+            let temp_dir = TempDir::new().unwrap();
+            let data_dir = temp_dir.path().join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            write_data_part(&data_dir, "like.js", &serde_json::json!([]));
+            std::fs::write(data_dir.join("like-part1.js"), content).unwrap();
+            let parser = ArchiveParser::new(temp_dir.path());
+            let error = parser.parse_likes().unwrap_err();
+            assert!(error.to_string().contains("like-part1.js"), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn test_multipart_missing_optional_datasets_are_empty() {
+        let temp_dir = TempDir::new().unwrap();
+        let parser = ArchiveParser::new(temp_dir.path());
+        assert!(parser.parse_tweets().unwrap().is_empty());
+        assert!(parser.parse_likes().unwrap().is_empty());
+        assert!(parser.parse_direct_messages().unwrap().is_empty());
+        assert!(parser.parse_grok_messages().unwrap().is_empty());
+        assert!(parser.parse_bookmarks(&HashMap::new()).unwrap().is_empty());
+        assert!(parser.parse_followers().unwrap().is_empty());
+        assert!(parser.parse_following().unwrap().is_empty());
+        assert!(parser.parse_blocks().unwrap().is_empty());
+        assert!(parser.parse_mutes().unwrap().is_empty());
     }
 
     #[test]
