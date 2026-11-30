@@ -359,3 +359,68 @@ fn test_unicode_content() {
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].id, "unicode2");
 }
+
+#[test]
+fn index_zip_reads_current_contents_and_preserves_sibling_directories() {
+    use std::io::Write;
+    use std::process::Command;
+
+    let root = TempDir::new().unwrap();
+    let zip_path = root.path().join("export.zip");
+    let sibling = root.path().join("export/data");
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::write(sibling.join("manifest.js"), "unrelated sibling").unwrap();
+    let db = root.path().join("archive.db");
+    let index = root.path().join("index");
+
+    for (prefix, text) in [("", "original"), ("nested/", "replacement")] {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file(format!("{prefix}data/manifest.js"), options)
+            .unwrap();
+        zip.write_all(
+            br#"window.YTD.manifest = {"userInfo":{"accountId":"1","userName":"test"}};"#,
+        )
+        .unwrap();
+        zip.start_file(format!("{prefix}data/like-part1.js"), options)
+            .unwrap();
+        write!(
+            zip,
+            "window.YTD.like.part1 = [{}];",
+            serde_json::json!({"like": {"tweetId": "101", "fullText": text}})
+        )
+        .unwrap();
+        zip.finish().unwrap();
+
+        let result = Command::new(env!("CARGO_BIN_EXE_xf"))
+            .arg("--db")
+            .arg(&db)
+            .arg("--index")
+            .arg(&index)
+            .arg("index")
+            .arg(&zip_path)
+            .args(["--only", "like", "--no-embeddings"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let actual: String = conn
+            .query_row(
+                "SELECT full_text FROM likes WHERE tweet_id = '101'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(actual, text);
+        assert_eq!(
+            std::fs::read_to_string(sibling.join("manifest.js")).unwrap(),
+            "unrelated sibling"
+        );
+        assert!(!sibling.join("like-part1.js").exists());
+    }
+}

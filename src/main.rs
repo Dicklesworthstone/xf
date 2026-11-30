@@ -913,6 +913,51 @@ fn generate_embeddings_sync(
     Ok(())
 }
 
+/// Stage the parser's JS inputs in a private directory for this invocation.
+/// The manifest locates the archive root inside ZIPs with a wrapper directory.
+fn unpack_index_data(zip_path: &Path) -> Result<tempfile::TempDir> {
+    let file = File::open(zip_path)
+        .with_context(|| format!("Failed to open ZIP '{}'", zip_path.display()))?;
+    let mut zip = zip::ZipArchive::new(BufReader::new(file))
+        .with_context(|| format!("Failed to read ZIP '{}'", zip_path.display()))?;
+    let mut files = Vec::new();
+    let mut data_dir = None;
+    for i in 0..zip.len() {
+        let entry = zip.by_index_data(i)?;
+        let Some(path) = entry.enclosed_name() else {
+            continue;
+        };
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        if !entry.is_file()
+            || !parent.ends_with("data")
+            || path.extension().is_none_or(|ext| ext != "js")
+        {
+            continue;
+        }
+        if path.ends_with("data/manifest.js") && data_dir.replace(parent.to_owned()).is_some() {
+            anyhow::bail!("Multiple archive manifests in '{}'", zip_path.display());
+        }
+        files.push((i, path));
+    }
+    let data_dir = data_dir
+        .with_context(|| format!("Missing data/manifest.js in '{}'", zip_path.display()))?;
+    let staging = tempfile::Builder::new().prefix("xf-index-").tempdir()?;
+    let dest = staging.path().join("data");
+    fs::create_dir(&dest)?;
+    for (i, path) in files {
+        if path.parent() == Some(data_dir.as_path()) {
+            let filename = path.file_name().context("Missing archive filename")?;
+            let mut entry = zip.by_index(i)?;
+            let mut output = File::create_new(dest.join(filename))?;
+            io::copy(&mut entry, &mut output)
+                .with_context(|| format!("Failed to extract '{}'", path.display()))?;
+        }
+    }
+    Ok(staging)
+}
+
 #[allow(clippy::too_many_lines)]
 fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     // Use provided path or fall back to config/default
@@ -943,58 +988,18 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
         );
     }
 
-    // If a .zip file was passed directly to `xf index`, extract it automatically
-    let extracted_archive_dir: Option<PathBuf> = if raw_archive_path.is_file()
+    let staging = if raw_archive_path.is_file()
         && raw_archive_path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
     {
-        let candidate = raw_archive_path.with_extension("");
-        let out_dir = if candidate.is_file() {
-            raw_archive_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("extracted_x_archive")
-        } else {
-            candidate
-        };
-        if !out_dir.join("data").exists() || args.force {
-            output.print(&format!(
-                "  [cyan]⟳[/] Extracting ZIP archive '{}' to '{}'...",
-                raw_archive_path.display(),
-                out_dir.display()
-            ));
-            let file = File::open(raw_archive_path)
-                .with_context(|| format!("Failed to open '{}'", raw_archive_path.display()))?;
-            let reader = BufReader::new(file);
-            let mut archive = zip::ZipArchive::new(reader).with_context(|| {
-                format!("Failed to read zip file '{}'", raw_archive_path.display())
-            })?;
-            fs::create_dir_all(&out_dir)?;
-            for i in 0..archive.len() {
-                let mut entry = archive.by_index(i)?;
-                let Some(rel_path) = entry.enclosed_name() else {
-                    continue;
-                };
-                let outpath = out_dir.join(rel_path);
-                if entry.is_dir() {
-                    fs::create_dir_all(&outpath)?;
-                } else {
-                    if let Some(parent) = outpath.parent() {
-                        if !parent.exists() {
-                            fs::create_dir_all(parent)?;
-                        }
-                    }
-                    let mut outfile = File::create(&outpath)?;
-                    io::copy(&mut entry, &mut outfile)?;
-                }
-            }
-        }
-        Some(out_dir)
+        Some(unpack_index_data(raw_archive_path)?)
     } else {
         None
     };
-    let archive_path = extracted_archive_dir.as_ref().unwrap_or(raw_archive_path);
+    let archive_path = staging
+        .as_ref()
+        .map_or(raw_archive_path.as_path(), tempfile::TempDir::path);
 
     let data_path = archive_path.join("data");
     if !data_path.exists() {
@@ -1050,7 +1055,7 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     let index_timer = xf::perf::Timer::start(xf::perf::INDEX_FULL);
 
     output.print("[bold cyan]Indexing X data archive...[/]");
-    output.print(&format!("  Archive: {}", archive_path.display()));
+    output.print(&format!("  Archive: {}", raw_archive_path.display()));
     output.print(&format!("  Database: {}", db_path.display()));
     output.print(&format!("  Index: {}", index_path.display()));
     output.print("");
