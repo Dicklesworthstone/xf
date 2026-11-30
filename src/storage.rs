@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tracing::info;
 
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 // SQLite default limit on host parameters is usually 999 or 32766.
 // We use a safe batch size to avoid "too many SQL variables" errors.
 const SQLITE_BATCH_SIZE: usize = 900;
@@ -573,7 +573,7 @@ impl Storage {
                 created_at TEXT NOT NULL,
                 grok_mode TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_grok_chat_id ON grok_messages(chat_id);
+            CREATE INDEX IF NOT EXISTS idx_grok_identity ON grok_messages(chat_id, created_at, sender);
             CREATE INDEX IF NOT EXISTS idx_grok_created_at ON grok_messages(created_at);
 
             -- Full-text search virtual tables (standalone, not content-synced)
@@ -1090,31 +1090,34 @@ impl Storage {
         let mut count = 0;
 
         {
-            // Clear existing data to ensure FTS and main table correspondence.
-            // Unlike tweets/likes/dms which have natural primary keys for INSERT OR REPLACE,
-            // grok_messages uses auto-increment, so we clear and repopulate.
-            tx.execute("DELETE FROM fts_grok", [])?;
-            tx.execute("DELETE FROM grok_messages", [])?;
-
+            // The archive has no message ID. Match the identity used by Tantivy
+            // and the embedding worker. Preserve the integer ID used by FTS5,
+            // including on databases that predate incremental Grok indexing.
             let mut stmt = tx.prepare(
-                r"
-                INSERT INTO grok_messages (chat_id, message, sender, created_at, grok_mode)
-                VALUES (?, ?, ?, ?, ?)
-                ",
+                "INSERT OR REPLACE INTO grok_messages (id, chat_id, created_at, sender, message, grok_mode)
+                 VALUES ((SELECT MAX(id) FROM grok_messages
+                          WHERE chat_id = ?1 AND created_at = ?2 AND sender = ?3),
+                         ?1, ?2, ?3, ?4, ?5)
+                 RETURNING id",
             )?;
+            // grok_id is indexed by FTS5. Its value can differ from the FTS
+            // rowid in older databases and after doctor rebuilds the index.
+            let mut remove_fts = tx.prepare("DELETE FROM fts_grok WHERE fts_grok MATCH ?")?;
             let mut fts_stmt =
                 tx.prepare("INSERT INTO fts_grok (grok_id, message) VALUES (?, ?)")?;
 
             for msg in messages {
-                stmt.execute(params![
-                    msg.chat_id,
-                    msg.message,
-                    msg.sender,
-                    msg.created_at.to_rfc3339(),
-                    msg.grok_mode,
-                ])?;
-                // Use the auto-generated id as grok_id for proper FTS joining
-                let grok_id = tx.last_insert_rowid();
+                let grok_id: i64 = stmt.query_row(
+                    params![
+                        msg.chat_id,
+                        msg.created_at.to_rfc3339(),
+                        msg.sender,
+                        msg.message,
+                        msg.grok_mode,
+                    ],
+                    |row| row.get(0),
+                )?;
+                remove_fts.execute([format!("grok_id:{grok_id}")])?;
                 fts_stmt.execute(params![grok_id.to_string(), &msg.message])?;
                 count += 1;
             }

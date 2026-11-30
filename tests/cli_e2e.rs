@@ -2470,6 +2470,14 @@ fn test_index_partial_archives_preserve_existing_search_results() {
         r#"window.YTD.bookmark.part0 = [{"bookmark": {"tweetId": "1234567890123456790"}}]"#,
     )
     .unwrap();
+    fs::write(
+        original.path().join("data/grok-chat-item.js"),
+        r#"window.YTD.grok.part0 = [
+            {"grokChatItem":{"chatId":"chat","sender":"user","createdAt":"2025-01-08T12:00:00.001Z","message":"obsoleteword"}},
+            {"grokChatItem":{"chatId":"chat","sender":"user","createdAt":"2025-01-08T12:00:00.002Z","message":"retainedword"}}
+        ]"#,
+    )
+    .unwrap();
     let delta_tweets = r#"window.YTD.tweets.part0 = [
         {"tweet": {"id_str": "1234567890123456789", "created_at": "Wed Jan 08 12:00:00 +0000 2025",
             "full_text": "updatedmarker replaces the old text"}},
@@ -2488,7 +2496,16 @@ fn test_index_partial_archives_preserve_existing_search_results() {
     let output_dir = TempDir::new().unwrap();
     let db_path = output_dir.path().join("test.db");
     let index_path = output_dir.path().join("test_index");
-    for archive in [&original_path, &delta_path, &delta_path] {
+    fs::write(
+        delta_path.join("data/grok-chat-item.js"),
+        r#"window.YTD.grok.part0 = [
+            {"grokChatItem":{"chatId":"chat","sender":"user","createdAt":"2025-01-08T12:00:00.001Z","message":"correctedword"}},
+            {"grokChatItem":{"chatId":"chat","sender":"ai","createdAt":"2025-01-08T12:00:00.001Z","message":"addedword"}}
+        ]"#,
+    )
+    .unwrap();
+    let (_empty, empty_path) = create_test_archive(None, None, None, None, None);
+    for archive in [&original_path, &delta_path, &delta_path, &empty_path] {
         xf_cmd()
             .arg("index")
             .arg(archive)
@@ -2505,7 +2522,7 @@ fn test_index_partial_archives_preserve_existing_search_results() {
     let engine = SearchEngine::open(&index_path).unwrap();
     assert_eq!(
         engine.doc_count(),
-        9,
+        12,
         "Partial reimports must merge without duplicates"
     );
     let lookups = [
@@ -2550,6 +2567,21 @@ fn test_index_partial_archives_preserve_existing_search_results() {
         keys(fallback),
         "Primary and fallback search must agree"
     );
+    for (word, count) in [
+        ("retainedword", 1),
+        ("correctedword", 1),
+        ("addedword", 1),
+        ("obsoleteword", 0),
+    ] {
+        assert_eq!(
+            engine
+                .search(word, Some(&[DocType::GrokMessage]), 10)
+                .unwrap()
+                .len(),
+            count
+        );
+        assert_eq!(storage.search_grok(word, 10).unwrap().len(), count);
+    }
     let updated = engine
         .search("updatedmarker", Some(&[DocType::Tweet]), 10)
         .unwrap();

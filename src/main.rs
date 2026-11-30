@@ -1302,8 +1302,6 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                 pb.set_message("Grok");
                 let messages = parser.parse_grok_messages()?;
                 storage.store_grok_messages(&messages)?;
-                // Grok storage replaces its auto-incremented rows as a set.
-                search_engine.clear_doc_type(&writer, search::DocType::GrokMessage);
                 search_engine.index_grok_messages(&mut writer, &messages)?;
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
