@@ -9,7 +9,6 @@ use crate::model::{
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use glob::glob;
 use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -128,74 +127,39 @@ impl ArchiveParser {
     pub fn parse_tweets(&self) -> Result<Vec<Tweet>> {
         info!("Parsing tweets...");
 
-        let mut files = Vec::new();
-        let tweets_path = self.archive_path.join("data").join("tweets.js");
-        if tweets_path.exists() {
-            files.push(tweets_path);
-        }
-        files.extend(self.collect_data_files("tweets-part*.js")?);
-
-        if files.is_empty() {
-            info!("No tweet files found.");
-            return Ok(Vec::new());
-        }
-
-        let mut tweets: Vec<Tweet> = Vec::new();
-        let mut seen_ids: HashSet<String> = HashSet::new();
-
-        for path in files {
-            let content = std::fs::read_to_string(&path)
-                .with_context(|| format!("Failed to read {}", path.display()))?;
-            let data = self.parse_js_file(&content)?;
-            let Some(items) = data.as_array() else {
-                continue;
-            };
-
-            let file_tweets: Vec<Tweet> = items
-                .par_iter()
-                .filter_map(|item| {
-                    let tweet = &item["tweet"];
-                    Some(Tweet {
-                        id: tweet["id_str"].as_str()?.to_string(),
-                        created_at: tweet["created_at"].as_str().and_then(Self::parse_x_date)?,
-                        full_text: tweet["full_text"].as_str()?.to_string(),
-                        source: tweet["source"].as_str().map(|s| {
-                            // Extract text from HTML anchor tag
-                            s.split('>')
-                                .nth(1)
-                                .and_then(|s| s.split('<').next())
-                                .unwrap_or(s)
-                                .to_string()
-                        }),
-                        favorite_count: Self::parse_i64(&tweet["favorite_count"]).unwrap_or(0),
-                        retweet_count: Self::parse_i64(&tweet["retweet_count"]).unwrap_or(0),
-                        lang: tweet["lang"].as_str().map(String::from),
-                        in_reply_to_status_id: tweet["in_reply_to_status_id_str"]
-                            .as_str()
-                            .map(String::from),
-                        in_reply_to_user_id: tweet["in_reply_to_user_id_str"]
-                            .as_str()
-                            .map(String::from),
-                        in_reply_to_screen_name: tweet["in_reply_to_screen_name"]
-                            .as_str()
-                            .map(String::from),
-                        is_retweet: tweet["retweeted"].as_bool().unwrap_or(false),
-                        hashtags: Self::parse_hashtags(&tweet["entities"]["hashtags"]),
-                        user_mentions: Self::parse_user_mentions(
-                            &tweet["entities"]["user_mentions"],
-                        ),
-                        urls: Self::parse_urls(&tweet["entities"]["urls"]),
-                        media: Self::parse_media(&tweet["entities"]["media"]),
-                    })
-                })
-                .collect();
-
-            for tweet in file_tweets {
-                if seen_ids.insert(tweet.id.clone()) {
-                    tweets.push(tweet);
-                }
-            }
-        }
+        let mut tweets = self.parse_records(&["tweets"], |item| {
+            let tweet = &item["tweet"];
+            Some(Tweet {
+                id: tweet["id_str"].as_str()?.to_string(),
+                created_at: tweet["created_at"].as_str().and_then(Self::parse_x_date)?,
+                full_text: tweet["full_text"].as_str()?.to_string(),
+                source: tweet["source"].as_str().map(|s| {
+                    // Extract text from HTML anchor tag
+                    s.split('>')
+                        .nth(1)
+                        .and_then(|s| s.split('<').next())
+                        .unwrap_or(s)
+                        .to_string()
+                }),
+                favorite_count: Self::parse_i64(&tweet["favorite_count"]).unwrap_or(0),
+                retweet_count: Self::parse_i64(&tweet["retweet_count"]).unwrap_or(0),
+                lang: tweet["lang"].as_str().map(String::from),
+                in_reply_to_status_id: tweet["in_reply_to_status_id_str"]
+                    .as_str()
+                    .map(String::from),
+                in_reply_to_user_id: tweet["in_reply_to_user_id_str"].as_str().map(String::from),
+                in_reply_to_screen_name: tweet["in_reply_to_screen_name"]
+                    .as_str()
+                    .map(String::from),
+                is_retweet: tweet["retweeted"].as_bool().unwrap_or(false),
+                hashtags: Self::parse_hashtags(&tweet["entities"]["hashtags"]),
+                user_mentions: Self::parse_user_mentions(&tweet["entities"]["user_mentions"]),
+                urls: Self::parse_urls(&tweet["entities"]["urls"]),
+                media: Self::parse_media(&tweet["entities"]["media"]),
+            })
+        })?;
+        let mut seen_ids = HashSet::new();
+        tweets.retain(|tweet| seen_ids.insert(tweet.id.clone()));
 
         info!("Parsed {} tweets", tweets.len());
         Ok(tweets)
@@ -270,50 +234,16 @@ impl ArchiveParser {
     pub fn parse_likes(&self) -> Result<Vec<Like>> {
         info!("Parsing likes...");
 
-        let mut files = Vec::new();
-        let like_path = self.archive_path.join("data").join("like.js");
-        if like_path.exists() {
-            files.push(like_path);
-        }
-        let likes_path = self.archive_path.join("data").join("likes.js");
-        if likes_path.exists() {
-            files.push(likes_path);
-        }
-
-        if files.is_empty() {
-            info!("No like files found.");
-            return Ok(Vec::new());
-        }
-
-        let mut likes = Vec::new();
-        let mut seen_ids: HashSet<String> = HashSet::new();
-
-        for path in files {
-            let content = std::fs::read_to_string(&path)
-                .with_context(|| format!("Failed to read {}", path.display()))?;
-            let data = self.parse_js_file(&content)?;
-            let Some(items) = data.as_array() else {
-                continue;
-            };
-
-            let file_likes: Vec<Like> = items
-                .par_iter()
-                .filter_map(|item| {
-                    let like = &item["like"];
-                    Some(Like {
-                        tweet_id: like["tweetId"].as_str()?.to_string(),
-                        full_text: like["fullText"].as_str().map(String::from),
-                        expanded_url: like["expandedUrl"].as_str().map(String::from),
-                    })
-                })
-                .collect();
-
-            for like in file_likes {
-                if seen_ids.insert(like.tweet_id.clone()) {
-                    likes.push(like);
-                }
-            }
-        }
+        let mut likes = self.parse_records(&["like", "likes"], |item| {
+            let like = &item["like"];
+            Some(Like {
+                tweet_id: like["tweetId"].as_str()?.to_string(),
+                full_text: like["fullText"].as_str().map(String::from),
+                expanded_url: like["expandedUrl"].as_str().map(String::from),
+            })
+        })?;
+        let mut seen_ids = HashSet::new();
+        likes.retain(|like| seen_ids.insert(like.tweet_id.clone()));
 
         info!("Parsed {} likes", likes.len());
         Ok(likes)
@@ -327,29 +257,10 @@ impl ArchiveParser {
     pub fn parse_direct_messages(&self) -> Result<Vec<DmConversation>> {
         info!("Parsing direct messages...");
 
-        let mut files = Vec::new();
-        let dm_path = self.archive_path.join("data").join("direct-messages.js");
-        if dm_path.exists() {
-            files.push(dm_path);
-        }
-        files.extend(self.collect_data_files("direct-messages-group*.js")?);
-
-        if files.is_empty() {
-            info!("No direct message files found.");
-            return Ok(Vec::new());
-        }
-
         let mut conversations: HashMap<String, Vec<DirectMessage>> = HashMap::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
 
-        for path in files {
-            let content = std::fs::read_to_string(&path)
-                .with_context(|| format!("Failed to read {}", path.display()))?;
-            let data = self.parse_js_file(&content)?;
-            let Some(items) = data.as_array() else {
-                continue;
-            };
-
+        self.visit_parts(&["direct-messages", "direct-messages-group"], |items| {
             for item in items {
                 let conv = &item["dmConversation"];
                 let Some(conversation_id) = conv["conversationId"].as_str().map(String::from)
@@ -363,10 +274,6 @@ impl ArchiveParser {
                         let Some(id) = mc["id"].as_str().map(String::from) else {
                             continue;
                         };
-                        if !seen_ids.insert(id.clone()) {
-                            continue;
-                        }
-
                         let Some(sender_id) = mc["senderId"].as_str().map(String::from) else {
                             continue;
                         };
@@ -380,6 +287,10 @@ impl ArchiveParser {
                         else {
                             continue;
                         };
+
+                        if !seen_ids.insert(id.clone()) {
+                            continue;
+                        }
 
                         let media_urls = mc["mediaUrls"]
                             .as_array()
@@ -408,7 +319,7 @@ impl ArchiveParser {
                     }
                 }
             }
-        }
+        })?;
 
         let mut output: Vec<DmConversation> = conversations
             .into_iter()
@@ -452,18 +363,15 @@ impl ArchiveParser {
     /// Returns an error if the followers file cannot be read or parsed.
     pub fn parse_followers(&self) -> Result<Vec<Follower>> {
         info!("Parsing follower.js...");
-        let data = self.read_data_file("follower.js")?;
-
-        let followers: Vec<Follower> = Self::as_array_or_empty(&data)
-            .par_iter()
-            .filter_map(|item| {
-                let f = &item["follower"];
-                Some(Follower {
-                    account_id: f["accountId"].as_str()?.to_string(),
-                    user_link: f["userLink"].as_str().map(String::from),
-                })
+        let mut followers = self.parse_records(&["follower"], |item| {
+            let f = &item["follower"];
+            Some(Follower {
+                account_id: f["accountId"].as_str()?.to_string(),
+                user_link: f["userLink"].as_str().map(String::from),
             })
-            .collect();
+        })?;
+        let mut seen = HashSet::new();
+        followers.retain(|f| seen.insert(f.account_id.clone()));
 
         info!("Parsed {} followers", followers.len());
         Ok(followers)
@@ -476,18 +384,15 @@ impl ArchiveParser {
     /// Returns an error if the following file cannot be read or parsed.
     pub fn parse_following(&self) -> Result<Vec<Following>> {
         info!("Parsing following.js...");
-        let data = self.read_data_file("following.js")?;
-
-        let following: Vec<Following> = Self::as_array_or_empty(&data)
-            .par_iter()
-            .filter_map(|item| {
-                let f = &item["following"];
-                Some(Following {
-                    account_id: f["accountId"].as_str()?.to_string(),
-                    user_link: f["userLink"].as_str().map(String::from),
-                })
+        let mut following = self.parse_records(&["following"], |item| {
+            let f = &item["following"];
+            Some(Following {
+                account_id: f["accountId"].as_str()?.to_string(),
+                user_link: f["userLink"].as_str().map(String::from),
             })
-            .collect();
+        })?;
+        let mut seen = HashSet::new();
+        following.retain(|f| seen.insert(f.account_id.clone()));
 
         info!("Parsed {} following", following.len());
         Ok(following)
@@ -500,18 +405,15 @@ impl ArchiveParser {
     /// Returns an error if the blocks file cannot be read or parsed.
     pub fn parse_blocks(&self) -> Result<Vec<Block>> {
         info!("Parsing block.js...");
-        let data = self.read_data_file("block.js")?;
-
-        let blocks: Vec<Block> = Self::as_array_or_empty(&data)
-            .par_iter()
-            .filter_map(|item| {
-                let b = &item["blocking"];
-                Some(Block {
-                    account_id: b["accountId"].as_str()?.to_string(),
-                    user_link: b["userLink"].as_str().map(String::from),
-                })
+        let mut blocks = self.parse_records(&["block"], |item| {
+            let b = &item["blocking"];
+            Some(Block {
+                account_id: b["accountId"].as_str()?.to_string(),
+                user_link: b["userLink"].as_str().map(String::from),
             })
-            .collect();
+        })?;
+        let mut seen = HashSet::new();
+        blocks.retain(|b| seen.insert(b.account_id.clone()));
 
         info!("Parsed {} blocks", blocks.len());
         Ok(blocks)
@@ -524,18 +426,15 @@ impl ArchiveParser {
     /// Returns an error if the mutes file cannot be read or parsed.
     pub fn parse_mutes(&self) -> Result<Vec<Mute>> {
         info!("Parsing mute.js...");
-        let data = self.read_data_file("mute.js")?;
-
-        let mutes: Vec<Mute> = Self::as_array_or_empty(&data)
-            .par_iter()
-            .filter_map(|item| {
-                let m = &item["muting"];
-                Some(Mute {
-                    account_id: m["accountId"].as_str()?.to_string(),
-                    user_link: m["userLink"].as_str().map(String::from),
-                })
+        let mut mutes = self.parse_records(&["mute"], |item| {
+            let m = &item["muting"];
+            Some(Mute {
+                account_id: m["accountId"].as_str()?.to_string(),
+                user_link: m["userLink"].as_str().map(String::from),
             })
-            .collect();
+        })?;
+        let mut seen = HashSet::new();
+        mutes.retain(|m| seen.insert(m.account_id.clone()));
 
         info!("Parsed {} mutes", mutes.len());
         Ok(mutes)
@@ -596,21 +495,16 @@ impl ArchiveParser {
     /// Returns an error if the Grok messages file cannot be read or parsed.
     pub fn parse_grok_messages(&self) -> Result<Vec<GrokMessage>> {
         info!("Parsing grok-chat-item.js...");
-        let data = self.read_data_file("grok-chat-item.js")?;
-
-        let messages: Vec<GrokMessage> = Self::as_array_or_empty(&data)
-            .par_iter()
-            .filter_map(|item| {
-                let g = &item["grokChatItem"];
-                Some(GrokMessage {
-                    chat_id: g["chatId"].as_str()?.to_string(),
-                    message: g["message"].as_str()?.to_string(),
-                    sender: g["sender"].as_str().unwrap_or("unknown").to_string(),
-                    created_at: g["createdAt"].as_str().and_then(Self::parse_iso_date)?,
-                    grok_mode: g["grokMode"].as_str().map(String::from),
-                })
+        let messages = self.parse_records(&["grok-chat-item"], |item| {
+            let g = &item["grokChatItem"];
+            Some(GrokMessage {
+                chat_id: g["chatId"].as_str()?.to_string(),
+                message: g["message"].as_str()?.to_string(),
+                sender: g["sender"].as_str().unwrap_or("unknown").to_string(),
+                created_at: g["createdAt"].as_str().and_then(Self::parse_iso_date)?,
+                grok_mode: g["grokMode"].as_str().map(String::from),
             })
-            .collect();
+        })?;
 
         info!("Parsed {} Grok messages", messages.len());
         Ok(messages)
@@ -626,31 +520,16 @@ impl ArchiveParser {
     /// Returns an error if the bookmarks file cannot be read or parsed.
     pub fn parse_bookmarks(&self, tweet_texts: &HashMap<String, String>) -> Result<Vec<Bookmark>> {
         info!("Parsing bookmarks...");
-        let data = self.read_data_file("bookmarks.js")?;
-
-        let items = Self::as_array_or_empty(&data);
-        if items.is_empty() {
-            info!("No bookmarks found.");
-            return Ok(Vec::new());
-        }
-
-        let mut bookmarks = Vec::new();
-        let mut seen_ids: HashSet<String> = HashSet::new();
-
-        for item in items {
-            let bm = &item["bookmark"];
-            let Some(tweet_id) = bm["tweetId"].as_str().map(String::from) else {
-                continue;
-            };
-            if !seen_ids.insert(tweet_id.clone()) {
-                continue;
-            }
+        let mut bookmarks = self.parse_records(&["bookmarks", "bookmark"], |item| {
+            let tweet_id = item["bookmark"]["tweetId"].as_str()?.to_string();
             let full_text = tweet_texts.get(&tweet_id).cloned();
-            bookmarks.push(Bookmark {
+            Some(Bookmark {
                 tweet_id,
                 full_text,
-            });
-        }
+            })
+        })?;
+        let mut seen_ids = HashSet::new();
+        bookmarks.retain(|b| seen_ids.insert(b.tweet_id.clone()));
 
         let with_text = bookmarks.iter().filter(|b| b.full_text.is_some()).count();
         info!(
@@ -688,18 +567,71 @@ impl ArchiveParser {
         Ok(files)
     }
 
-    fn collect_data_files(&self, pattern: &str) -> Result<Vec<std::path::PathBuf>> {
-        let data_dir = self.archive_path.join("data");
-        // Escape the directory path to safely handle characters like [, ], * in the path itself
-        let escaped_dir = glob::Pattern::escape(data_dir.to_string_lossy().as_ref());
-        let full_pattern = format!("{}{}{}", escaped_dir, std::path::MAIN_SEPARATOR, pattern);
+    /// Process one JSON array at a time, in base-file then numeric part order.
+    /// Match only data parts so similarly named media and header files stay out.
+    fn visit_parts(&self, stems: &[&str], mut visit: impl FnMut(&[Value])) -> Result<()> {
+        let dir = self.archive_path.join("data");
+        let entries = match std::fs::read_dir(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            result => result.with_context(|| format!("Failed to list {}", dir.display()))?,
+        };
+        let mut parts = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "js") {
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            for (order, &stem) in stems.iter().enumerate() {
+                let Some(suffix) = name.strip_prefix(stem) else {
+                    continue;
+                };
+                let part = if suffix.is_empty() {
+                    None
+                } else {
+                    // Older group DM archives use direct-messages-group1.js.
+                    let digits = suffix
+                        .strip_prefix("-part")
+                        .or_else(|| (stem == "direct-messages-group").then_some(suffix));
+                    let Some(number) = digits
+                        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|s| s.parse::<u64>().ok())
+                    else {
+                        continue;
+                    };
+                    Some(number)
+                };
+                parts.push((order, part, path));
+                break;
+            }
+        }
+        parts.sort_unstable();
+        for (_, _, path) in parts {
+            let content = std::fs::read_to_string(&path)
+                .with_context(|| format!("Failed to read {}", path.display()))?;
+            let data = self
+                .parse_js_file(&content)
+                .with_context(|| format!("Failed to parse {}", path.display()))?;
+            let items = data
+                .as_array()
+                .with_context(|| format!("Expected JSON array in {}", path.display()))?;
+            visit(items);
+        }
+        Ok(())
+    }
 
-        let mut paths: Vec<_> = glob(&full_pattern)
-            .map_err(|e| anyhow::anyhow!("Invalid glob pattern: {e}"))?
-            .filter_map(std::result::Result::ok)
-            .collect();
-        paths.sort();
-        Ok(paths)
+    fn parse_records<T: Send>(
+        &self,
+        stems: &[&str],
+        parse: impl Fn(&Value) -> Option<T> + Sync,
+    ) -> Result<Vec<T>> {
+        let mut records = Vec::new();
+        self.visit_parts(stems, |items| {
+            records.par_extend(items.par_iter().filter_map(&parse));
+        })?;
+        Ok(records)
     }
 }
 
@@ -708,6 +640,142 @@ mod tests {
     use super::*;
     use chrono::{Datelike, Timelike};
     use tempfile::TempDir;
+
+    fn write_part(dir: &Path, name: &str, data: &Value) {
+        std::fs::write(dir.join(name), format!("window.YTD.test.part0 = {data};")).unwrap();
+    }
+
+    #[test]
+    fn split_likes_follow_numeric_order_and_bookmarks_use_their_text() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        for (file, id, text) in [
+            ("like-part10.js", "1", "later duplicate"),
+            ("like-part2.js", "1", "earlier record"),
+            ("like.js", "2", "base"),
+            ("likes-part1.js", "3", "alternate"),
+            ("like-part-copy.js", "4", "unrelated"),
+        ] {
+            write_part(
+                &data,
+                file,
+                &serde_json::json!([{"like":{"tweetId":id, "fullText":text}}]),
+            );
+        }
+        write_part(
+            &data,
+            "bookmarks-part1.js",
+            &serde_json::json!([{"bookmark":{"tweetId":"1"}}]),
+        );
+        write_part(
+            &data,
+            "bookmarks-part2.js",
+            &serde_json::json!([{"bookmark":{"tweetId":"1"}}, {"bookmark":{"tweetId":"3"}}]),
+        );
+        let parser = ArchiveParser::new(archive.path());
+        let likes = parser.parse_likes().unwrap();
+        assert_eq!(
+            likes
+                .iter()
+                .map(|l| l.tweet_id.as_str())
+                .collect::<Vec<_>>(),
+            ["2", "1", "3"]
+        );
+        let texts = likes
+            .into_iter()
+            .map(|l| (l.tweet_id, l.full_text.unwrap()))
+            .collect();
+        let bookmarks = parser.parse_bookmarks(&texts).unwrap();
+        assert_eq!(bookmarks.len(), 2);
+        assert_eq!(bookmarks[0].full_text.as_deref(), Some("earlier record"));
+        assert_eq!(bookmarks[1].full_text.as_deref(), Some("alternate"));
+    }
+
+    #[test]
+    fn split_dms_merge_overlapping_conversations_using_valid_messages() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let message = |id, text, date| {
+            serde_json::json!({"messageCreate":{
+                "id":id, "senderId":"1", "recipientId":"2", "text":text, "createdAt":date
+            }})
+        };
+        let later = message("later", "second", "2025-02-01T00:00:00Z");
+        let earlier = message("earlier", "first", "2025-01-01T00:00:00Z");
+        write_part(
+            &data,
+            "direct-messages.js",
+            &serde_json::json!([{"dmConversation":{
+                "conversationId":"1-2", "messages":[later, {"messageCreate":{"id":"earlier"}}]
+            }}]),
+        );
+        write_part(
+            &data,
+            "direct-messages-part1.js",
+            &serde_json::json!([{"dmConversation":{
+                "conversationId":"1-2", "messages":[earlier, later]
+            }}]),
+        );
+        let conversations = ArchiveParser::new(archive.path())
+            .parse_direct_messages()
+            .unwrap();
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].messages.len(), 2);
+        assert_eq!(conversations[0].messages[0].text, "first");
+        assert_eq!(conversations[0].messages[1].id, "later");
+    }
+
+    #[test]
+    fn grok_and_relationships_accept_parts_without_a_base_file() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        for (stem, key) in [
+            ("follower", "follower"),
+            ("following", "following"),
+            ("block", "blocking"),
+            ("mute", "muting"),
+        ] {
+            write_part(
+                &data,
+                &format!("{stem}-part1.js"),
+                &serde_json::json!([{(key):{"accountId":"1"}}]),
+            );
+            write_part(
+                &data,
+                &format!("{stem}-part2.js"),
+                &serde_json::json!([{(key):{"accountId":"1"}}, {(key):{"accountId":"2"}}]),
+            );
+        }
+        write_part(
+            &data,
+            "grok-chat-item-part1.js",
+            &serde_json::json!([{"grokChatItem":{
+                "chatId":"c", "message":"hello", "createdAt":"2025-01-01T00:00:00Z"
+            }}]),
+        );
+        let parser = ArchiveParser::new(archive.path());
+        assert_eq!(parser.parse_followers().unwrap().len(), 2);
+        assert_eq!(parser.parse_following().unwrap().len(), 2);
+        assert_eq!(parser.parse_blocks().unwrap().len(), 2);
+        assert_eq!(parser.parse_mutes().unwrap().len(), 2);
+        assert_eq!(parser.parse_grok_messages().unwrap()[0].message, "hello");
+    }
+
+    #[test]
+    fn malformed_later_part_reports_its_path() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        write_part(&data, "like.js", &serde_json::json!([]));
+        write_part(&data, "like-part9.js", &serde_json::json!({}));
+        let error = ArchiveParser::new(archive.path())
+            .parse_likes()
+            .unwrap_err();
+        assert!(error.to_string().contains("like-part9.js"));
+    }
 
     #[test]
     fn test_parse_x_date() {
