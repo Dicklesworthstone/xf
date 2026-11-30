@@ -1024,7 +1024,7 @@ fn unpack_index_data(zip_path: &Path) -> Result<tempfile::TempDir> {
     Ok(staging)
 }
 
-fn preflight_force_inputs(parser: &ArchiveParser, selected: &[DataType]) -> Result<()> {
+fn preflight_index_inputs(parser: &ArchiveParser, selected: &[DataType]) -> Result<()> {
     // Keep only one type in memory at a time, even on a large multipart archive.
     for kind in selected {
         match kind {
@@ -1333,6 +1333,11 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
         );
     }
 
+    // Validate every selected collection before changing metadata or records.
+    // SQLite writes each collection immediately, while Tantivy commits only
+    // after the entire import. A malformed later part must not split them.
+    preflight_index_inputs(&parser, &data_types)?;
+
     // Create data directory
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1343,10 +1348,7 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
         use tantivy::directory::{Directory, INDEX_WRITER_LOCK, META_LOCK, MmapDirectory};
         let remove_db = validate_force_database(&db_path)?;
         // Validate ownership before Tantivy creates any lock files in this directory.
-        let existing = force_index_files(&index_path)?;
-        if remove_db || !existing.is_empty() {
-            preflight_force_inputs(&parser, &data_types)?;
-        }
+        force_index_files(&index_path)?;
         let directory = MmapDirectory::open(&index_path)?;
         let _writer_lock = directory
             .acquire_lock(&INDEX_WRITER_LOCK)

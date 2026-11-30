@@ -2752,6 +2752,114 @@ fn test_structured_logging_writes_to_xf_log_file() {
 }
 
 #[test]
+fn test_index_preflights_later_parts_before_updating_existing_data() {
+    let (_archive, archive_path) = create_minimal_archive();
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let run = |args: &[&str]| {
+        xf_cmd_with_isolated_models(&db, &index)
+            .arg("index")
+            .arg(&archive_path)
+            .arg("--no-embeddings")
+            .args(args)
+            .assert()
+    };
+    run(&["--only", "tweet,like"]).success();
+    let previous_database = fs::read(&db).unwrap();
+    let previous_index = fs::read(index.join("meta.json")).unwrap();
+
+    // Both the account metadata and the first collection would change before
+    // the old importer discovered the malformed later likes part.
+    fs::write(
+        archive_path.join("data/manifest.js"),
+        SAMPLE_MANIFEST.replace("test_user", "renamed_user"),
+    )
+    .unwrap();
+    fs::write(
+        archive_path.join("data/tweets.js"),
+        SAMPLE_TWEETS.replace("Hello world!", "uncommittedmarker"),
+    )
+    .unwrap();
+    fs::write(
+        archive_path.join("data/like-part12.js"),
+        "window.YTD.like.part12 = [",
+    )
+    .unwrap();
+
+    run(&["--only", "tweet,like"])
+        .failure()
+        .stderr(predicate::str::contains("like-part12.js"));
+    assert_eq!(fs::read(&db).unwrap(), previous_database);
+    assert_eq!(fs::read(index.join("meta.json")).unwrap(), previous_index);
+    {
+        let storage = Storage::open(&db).unwrap();
+        assert_eq!(
+            storage.get_archive_info().unwrap().unwrap().username,
+            "test_user"
+        );
+        assert!(
+            storage
+                .search_fts("uncommittedmarker", None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            SearchEngine::open(&index)
+                .unwrap()
+                .search("uncommittedmarker", None, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // An intentionally excluded collection does not prevent a valid import.
+    run(&["--only", "tweet"]).success();
+    let storage = Storage::open(&db).unwrap();
+    assert_eq!(storage.get_all_counts().unwrap().likes_count, 2);
+    assert_eq!(
+        storage
+            .search_fts("uncommittedmarker", None, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn test_index_preflight_failure_does_not_create_storage_destinations() {
+    let (_archive, archive_path) = create_minimal_archive();
+    fs::write(
+        archive_path.join("data/like.js"),
+        "window.YTD.like.part0 = {}",
+    )
+    .unwrap();
+    let output = TempDir::new().unwrap();
+    let database_dir = output.path().join("database");
+    let db = database_dir.join("archive.db");
+    let index = output.path().join("index");
+    let run = |args: &[&str]| {
+        xf_cmd_with_isolated_models(&db, &index)
+            .arg("index")
+            .arg(&archive_path)
+            .arg("--no-embeddings")
+            .args(args)
+            .assert()
+    };
+
+    run(&[])
+        .failure()
+        .stderr(predicate::str::contains("Expected JSON array"));
+    assert!(!database_dir.exists());
+    assert!(!index.exists());
+
+    run(&["--skip", "like"]).success();
+    let counts = Storage::open(&db).unwrap().get_all_counts().unwrap();
+    assert_eq!((counts.tweets_count, counts.likes_count), (3, 0));
+    assert_eq!(SearchEngine::open(&index).unwrap().doc_count(), 3);
+}
+
+#[test]
 fn force_checks_filters_and_later_parts_before_replacing_existing_data() {
     let (_archive, archive_path) = create_minimal_archive();
     let output = TempDir::new().unwrap();
