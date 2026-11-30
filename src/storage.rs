@@ -646,11 +646,19 @@ impl Storage {
     ///
     /// Returns an error if the database insert fails.
     pub fn store_archive_info(&self, info: &ArchiveInfo) -> Result<()> {
-        self.conn.execute(
+        let changed = self.conn.execute(
             r"
-            INSERT OR REPLACE INTO archive_info
+            INSERT INTO archive_info
             (id, account_id, username, display_name, archive_size_bytes, generation_date, is_partial, indexed_at)
             VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                username = excluded.username,
+                display_name = excluded.display_name,
+                archive_size_bytes = excluded.archive_size_bytes,
+                generation_date = excluded.generation_date,
+                is_partial = excluded.is_partial,
+                indexed_at = excluded.indexed_at
+            WHERE archive_info.account_id = excluded.account_id
             ",
             params![
                 info.account_id,
@@ -662,6 +670,10 @@ impl Storage {
                 Utc::now().to_rfc3339(),
             ],
         )?;
+        anyhow::ensure!(
+            changed == 1,
+            "This database belongs to a different or unidentified X account. Use separate --db and --index paths for this archive, or use 'xf index --force' to replace the indexed account."
+        );
         Ok(())
     }
 

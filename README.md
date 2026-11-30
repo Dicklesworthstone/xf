@@ -478,7 +478,7 @@ xf search "AI" --limit 5
 
 ### `xf import <zip_file>`
 
-Extract an X archive `.zip` and index it in one step.
+Extract an X archive `.zip` and index it in one step. Later imports merge records for the same account. On this command, `--force` replaces the extracted files.
 
 ```bash
 xf import ~/Downloads/twitter-archive.zip
@@ -492,7 +492,7 @@ xf import ~/Downloads/twitter-archive.zip --no-index
 
 ### `xf index <archive_path>`
 
-Index an X data archive directory (or `.zip` file directly).
+Index an X data archive directory (or `.zip` file directly). Each database and search index pair belongs to one account. To keep another account searchable separately, pass a different pair of `--db` and `--index` paths when indexing and searching.
 
 ```bash
 xf index ~/Downloads/x-archive

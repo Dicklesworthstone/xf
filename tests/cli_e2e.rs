@@ -2393,6 +2393,64 @@ fn test_issue_14_reindex_idempotent_and_doctor_clean() {
 }
 
 #[test]
+fn test_index_account_isolation_and_handle_changes() {
+    let (archive, path) = create_minimal_archive();
+    let outputs = TempDir::new().unwrap();
+    let db = outputs.path().join("archive.db");
+    let index = outputs.path().join("index");
+    let run = || {
+        xf_cmd()
+            .arg("index")
+            .arg(&path)
+            .arg("--no-embeddings")
+            .arg("--db")
+            .arg(&db)
+            .arg("--index")
+            .arg(&index)
+            .assert()
+    };
+    run().success();
+    let manifest = archive.path().join("data/manifest.js");
+    let renamed = SAMPLE_MANIFEST.replace("test_user", "newhandle");
+    fs::write(&manifest, &renamed).unwrap();
+    run().success();
+    let before = Storage::open(&db)
+        .unwrap()
+        .get_archive_info()
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.username, "newhandle");
+
+    fs::write(&manifest, renamed.replace("999999999", "123")).unwrap();
+    fs::write(
+        archive.path().join("data/like.js"),
+        r#"window.YTD.like.part0 = [{"like":{"tweetId":"foreign","fullText":"foreignmarker"}}]"#,
+    )
+    .unwrap();
+    run().failure().stderr(predicate::str::contains(
+        "different or unidentified X account",
+    ));
+    let storage = Storage::open(&db).unwrap();
+    assert_eq!(
+        storage.get_archive_info().unwrap().unwrap().account_id,
+        before.account_id
+    );
+    assert!(
+        storage
+            .search_fts("foreignmarker", None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        SearchEngine::open(&index)
+            .unwrap()
+            .search("foreignmarker", None, 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn test_index_partial_archives_preserve_existing_search_results() {
     let dms = r#"window.YTD.direct_message.part0 = [{"dmConversation": {
         "conversationId": "alice-bob", "messages": [{"messageCreate": {

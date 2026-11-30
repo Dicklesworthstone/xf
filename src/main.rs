@@ -682,7 +682,7 @@ fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> 
         // Create index args and call cmd_index
         let index_args = cli::IndexArgs {
             archive_path: Some(output_dir.clone()),
-            force: true, // Always force since this is a fresh import
+            force: false, // --force on import only authorizes replacing the extraction.
             only: None,
             skip: None,
             jobs: 0,
@@ -1017,6 +1017,22 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
         );
     }
 
+    let parser = ArchiveParser::new(archive_path);
+    let mut manifest = parser.parse_manifest()?;
+    let account = parser.parse_account().context("Reading account.js")?;
+    let profile = parser.parse_profile().context("Reading profile.js")?;
+    if let Some(account) = &account {
+        if manifest.account_id.is_empty() {
+            manifest.account_id.clone_from(&account.account_id);
+        } else if !account.account_id.is_empty() && manifest.account_id != account.account_id {
+            anyhow::bail!("Account IDs in manifest.js and account.js disagree");
+        }
+    }
+    anyhow::ensure!(
+        !manifest.account_id.trim().is_empty(),
+        "Archive has no account ID in manifest.js or account.js"
+    );
+
     let threads = if args.jobs > 0 {
         args.jobs
     } else if !config.indexing.parallel {
@@ -1058,9 +1074,6 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     output.print(&format!("  Index: {}", index_path.display()));
     output.print("");
 
-    // Parse archive
-    let parser = ArchiveParser::new(archive_path);
-
     // Open storage and search engine
     let storage_timer = xf::perf::Timer::start(xf::perf::STORAGE_OPEN);
     let mut storage = Storage::open(&db_path)?;
@@ -1074,13 +1087,12 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     let mut writer = search_engine.writer(buffer_bytes)?;
 
     // Parse and store manifest, account, and profile metadata
-    let manifest = parser.parse_manifest()?;
     storage.store_archive_info(&manifest)?;
-    if let Ok(Some(account)) = parser.parse_account() {
-        let _ = storage.store_account(&account);
+    if let Some(account) = &account {
+        storage.store_account(account)?;
     }
-    if let Ok(Some(profile)) = parser.parse_profile() {
-        let _ = storage.store_profile(&profile);
+    if let Some(profile) = &profile {
+        storage.store_profile(profile)?;
     }
     output.print(&format!(
         "  [green]✓[/] Archive for @{} ({})",
