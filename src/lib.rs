@@ -306,11 +306,10 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
     use crate::model_registry::{EmbedderConfig as RegistryConfig, ModelRegistry};
     use colored::Colorize;
     use indicatif::{ProgressBar, ProgressStyle};
-    use rayon::prelude::*;
     use std::collections::{HashMap, HashSet};
     use std::time::Instant;
 
-    use tracing::{info, warn};
+    use tracing::info;
 
     // Type alias for embedding records: (doc_id, doc_type, embedding, content_hash)
     type EmbedRecord = (String, String, Vec<f32>, Option<[u8; 32]>);
@@ -406,6 +405,9 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
     // Use smaller batches for semantic embeddings (more memory intensive)
     let store_batch_size = if embedder.is_semantic() { 50 } else { 100 };
 
+    let stage = storage.stage_embedding_slot("default", true)?;
+    let staged_storage = stage.storage();
+
     if config.show_progress {
         crate::output::Output::write_stdout_line("");
         let mode = if embedder.is_semantic() {
@@ -476,6 +478,8 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
     }
 
     if docs.is_empty() {
+        staged_storage.clear_embeddings()?;
+        storage.publish_embedding_slot(stage, "default", &target_embedding_model_name(config))?;
         if config.show_progress {
             crate::output::Output::write_stdout_line(&format!(
                 "  {} No documents to embed",
@@ -486,9 +490,10 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
     }
 
     let existing_hashes_by_doc =
-        if stored_model_matches_target(storage, "default", config, embedder)? {
-            storage.load_embedding_hashes_by_doc_for_model("default")?
+        if stored_model_matches_target(staged_storage, "default", config, embedder)? {
+            staged_storage.load_embedding_hashes_by_doc_for_model("default")?
         } else {
+            staged_storage.clear_embeddings()?;
             HashMap::new()
         };
     let mut existing_hashes: HashSet<[u8; 32]> = HashSet::new();
@@ -522,7 +527,8 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
 
         for (doc_id, text, doc_type) in chunk {
             if *doc_type == "tweet" {
-                stored_count += embed_post_chunks(storage, embedder, doc_id, text, "default")?;
+                stored_count +=
+                    embed_post_chunks(staged_storage, embedder, doc_id, text, "default")?;
                 if let Some(ref pb) = pb {
                     pb.inc(1);
                 }
@@ -571,7 +577,8 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
         }
 
         if !needed_hashes.is_empty() {
-            let fetched = storage.load_embeddings_by_hashes_for_model(&needed_hashes, "default")?;
+            let fetched =
+                staged_storage.load_embeddings_by_hashes_for_model(&needed_hashes, "default")?;
             for (hash, embedding) in fetched {
                 batch_cache.insert(hash, embedding);
             }
@@ -589,18 +596,7 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
         }
 
         if !new_hashes.is_empty() {
-            let computed_embeddings: Vec<([u8; 32], Vec<f32>)> = new_hashes
-                .par_iter()
-                .filter_map(
-                    |(doc_id, canonical, hash)| match embedder.embed(canonical) {
-                        Ok(embedding) => Some((*hash, embedding)),
-                        Err(e) => {
-                            warn!("Failed to embed doc {}: {}", doc_id, e);
-                            None
-                        }
-                    },
-                )
-                .collect();
+            let computed_embeddings = embed_hashed_documents(embedder, &new_hashes)?;
 
             for (hash, embedding) in computed_embeddings {
                 batch_cache.insert(hash, embedding);
@@ -629,7 +625,7 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
         // Store batch
         if !batch.is_empty() {
             for chunk in batch.chunks(store_batch_size) {
-                storage.store_embeddings_batch_with_model(chunk, "default")?;
+                staged_storage.store_embeddings_batch_with_model(chunk, "default")?;
                 stored_count += chunk.len();
             }
         }
@@ -639,7 +635,7 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
         pb.finish_and_clear();
     }
 
-    record_embedding_model(storage, "default", config, stored_count)?;
+    storage.publish_embedding_slot(stage, "default", &target_embedding_model_name(config))?;
 
     let embed_elapsed = format_duration(embed_start.elapsed());
     let generated_count = stored_count.saturating_sub(reused_count);
@@ -725,8 +721,9 @@ pub(crate) fn stored_model_matches_target(
             return Ok(false);
         }
         let stored_looks_hash = crate::embedder_resolution::looks_like_hash_embedding(&sample);
-        let target_is_hash = !embedder.is_semantic();
-        return Ok(stored_looks_hash == target_is_hash);
+        // Dense vectors identify no particular semantic model. Without recorded
+        // identity, reusing them could silently mix equally-sized vector spaces.
+        return Ok(stored_looks_hash && !embedder.is_semantic());
     }
 
     Ok(true)
@@ -763,42 +760,51 @@ pub(crate) fn embed_post_chunks(
     let mut embeddings = Vec::with_capacity(chunks.len());
     for batch in ranges.chunks(32) {
         let texts: Vec<_> = batch.iter().map(|range| &text[range.clone()]).collect();
-        embeddings.extend(
-            embedder
-                .embed_batch(&texts)
-                .map_err(|e| anyhow::anyhow!("Cannot embed post {doc_id}: {e}"))?,
-        );
+        let batch_embeddings = embedder
+            .embed_batch(&texts)
+            .map_err(|e| anyhow::anyhow!("Cannot embed post {doc_id}: {e}"))?;
+        if batch_embeddings.len() != texts.len() {
+            return Err(anyhow::anyhow!("Missing chunk vectors for post {doc_id}").into());
+        }
+        embeddings.extend(batch_embeddings);
     }
-    if embeddings
-        .iter()
-        .any(|v| v.len() != embedder.dimension() || v.iter().any(|x| !x.is_finite()))
-    {
-        return Err(anyhow::anyhow!("Invalid chunk vector for post {doc_id}").into());
+    for embedding in &embeddings {
+        validate_generated_embedding(embedding, embedder.dimension(), doc_id)?;
     }
     storage.store_document_chunks(doc_id, model_id, &chunks, &embeddings)?;
     Ok(chunks.len())
 }
 
-/// Record which embedder model produced the embeddings stored under
-/// `model_id`, so search-time code can embed queries in the same vector
-/// space (see `embedder_resolution`).
-///
-/// When no new embeddings were written (`stored_count == 0`, e.g. a re-run
-/// where every document was skipped as unchanged), an existing record is left
-/// untouched: the previously recorded model still describes the stored
-/// vectors.
-fn record_embedding_model(
-    storage: &Storage,
-    model_id: &str,
-    config: &EmbeddingConfig,
-    stored_count: usize,
-) -> Result<()> {
-    if stored_count == 0 && storage.get_embedding_model(model_id)?.is_some() {
-        return Ok(());
-    }
+/// Compute every requested embedding or fail the generation. Inference failures
+/// must never become successful, partially populated model slots.
+pub(crate) fn embed_hashed_documents(
+    embedder: &dyn crate::embedder::Embedder,
+    documents: &[(String, String, [u8; 32])],
+) -> Result<Vec<([u8; 32], Vec<f32>)>> {
+    use rayon::prelude::*;
 
-    let recorded = target_embedding_model_name(config);
-    Ok(storage.set_embedding_model(model_id, &recorded)?)
+    documents
+        .par_iter()
+        .map(|(doc_id, canonical, hash)| {
+            let embedding = embedder
+                .embed(canonical)
+                .map_err(|e| anyhow::anyhow!("Cannot embed document {doc_id}: {e}"))?;
+            validate_generated_embedding(&embedding, embedder.dimension(), doc_id)?;
+            Ok((*hash, embedding))
+        })
+        .collect()
+}
+
+fn validate_generated_embedding(embedding: &[f32], dimension: usize, doc_id: &str) -> Result<()> {
+    if dimension == 0
+        || embedding.len() != dimension
+        || embedding
+            .iter()
+            .any(|value| !value.is_finite() || !half::f16::from_f32(*value).is_finite())
+    {
+        return Err(anyhow::anyhow!("Invalid embedding vector for document {doc_id}").into());
+    }
+    Ok(())
 }
 
 /// Generate embeddings for a specific model and store with the given `model_id`.
@@ -820,7 +826,6 @@ fn generate_embeddings_for_model(
     use crate::model_registry::{EmbedderConfig as RegistryConfig, ModelRegistry};
     use colored::Colorize;
     use indicatif::{ProgressBar, ProgressStyle};
-    use rayon::prelude::*;
     use std::collections::{HashMap, HashSet};
     use std::time::Instant;
 
@@ -848,6 +853,9 @@ fn generate_embeddings_for_model(
     };
     let embedder: &dyn Embedder = embedder_box.as_ref();
     let store_batch_size = if embedder.is_semantic() { 50 } else { 100 };
+
+    let stage = storage.stage_embedding_slot(model_id, true)?;
+    let staged_storage = stage.storage();
 
     // Fetch all documents
     let tweets = storage.get_all_tweets(None)?;
@@ -895,6 +903,8 @@ fn generate_embeddings_for_model(
     }
 
     if docs.is_empty() {
+        staged_storage.clear_embeddings()?;
+        storage.publish_embedding_slot(stage, model_id, &target_embedding_model_name(config))?;
         if config.show_progress {
             crate::output::Output::write_stdout_line(&format!(
                 "    {} No documents to embed",
@@ -908,9 +918,10 @@ fn generate_embeddings_for_model(
     // Without filtering, the quality pass would skip all docs because the fast
     // pass already stored the same content hashes (different model, same text).
     let existing_hashes_by_doc =
-        if stored_model_matches_target(storage, model_id, config, embedder)? {
-            storage.load_embedding_hashes_by_doc_for_model(model_id)?
+        if stored_model_matches_target(staged_storage, model_id, config, embedder)? {
+            staged_storage.load_embedding_hashes_by_doc_for_model(model_id)?
         } else {
+            staged_storage.clear_embeddings()?;
             HashMap::new()
         };
     let mut existing_hashes: HashSet<[u8; 32]> = HashSet::new();
@@ -942,7 +953,8 @@ fn generate_embeddings_for_model(
 
         for (doc_id, text, doc_type) in chunk {
             if *doc_type == "tweet" {
-                stored_count += embed_post_chunks(storage, embedder, doc_id, text, model_id)?;
+                stored_count +=
+                    embed_post_chunks(staged_storage, embedder, doc_id, text, model_id)?;
                 if let Some(ref pb) = pb {
                     pb.inc(1);
                 }
@@ -985,7 +997,8 @@ fn generate_embeddings_for_model(
         }
 
         if !needed_hashes.is_empty() {
-            let fetched = storage.load_embeddings_by_hashes_for_model(&needed_hashes, model_id)?;
+            let fetched =
+                staged_storage.load_embeddings_by_hashes_for_model(&needed_hashes, model_id)?;
             for (hash, embedding) in fetched {
                 batch_cache.insert(hash, embedding);
             }
@@ -1003,18 +1016,7 @@ fn generate_embeddings_for_model(
         }
 
         if !new_hashes.is_empty() {
-            let computed_embeddings: Vec<([u8; 32], Vec<f32>)> = new_hashes
-                .par_iter()
-                .filter_map(
-                    |(doc_id, canonical, hash)| match embedder.embed(canonical) {
-                        Ok(embedding) => Some((*hash, embedding)),
-                        Err(e) => {
-                            tracing::warn!("Failed to embed doc {}: {}", doc_id, e);
-                            None
-                        }
-                    },
-                )
-                .collect();
+            let computed_embeddings = embed_hashed_documents(embedder, &new_hashes)?;
 
             for (hash, embedding) in computed_embeddings {
                 batch_cache.insert(hash, embedding);
@@ -1041,7 +1043,7 @@ fn generate_embeddings_for_model(
 
         if !batch.is_empty() {
             for chunk in batch.chunks(store_batch_size) {
-                storage.store_embeddings_batch_with_model(chunk, model_id)?;
+                staged_storage.store_embeddings_batch_with_model(chunk, model_id)?;
                 stored_count += chunk.len();
             }
         }
@@ -1051,7 +1053,7 @@ fn generate_embeddings_for_model(
         pb.finish_and_clear();
     }
 
-    record_embedding_model(storage, model_id, config, stored_count)?;
+    storage.publish_embedding_slot(stage, model_id, &target_embedding_model_name(config))?;
 
     let embed_elapsed_secs = embed_start.elapsed().as_secs_f64();
     let embed_elapsed = format_duration(embed_start.elapsed());
@@ -1090,7 +1092,7 @@ fn generate_embeddings_for_model(
         }
         if skipped_count > 0 {
             crate::output::Output::write_stdout_line(&format!(
-                "    {} {} skipped (empty, unchanged, or failed)",
+                "    {} {} skipped (empty or unchanged)",
                 "·".dimmed(),
                 format_number_usize(skipped_count).dimmed()
             ));
@@ -1160,6 +1162,103 @@ mod tests {
     use std::time::Duration as StdDuration;
 
     type EmbedBatch = Vec<(String, String, Vec<f32>, Option<[u8; 32]>)>;
+
+    struct FailingEmbedder {
+        missing_batch: bool,
+    }
+
+    impl Embedder for FailingEmbedder {
+        fn embed(&self, text: &str) -> crate::embedder::EmbedderResult<Vec<f32>> {
+            match text {
+                "failure" => Err(crate::embedder::EmbedderError::EmbeddingFailed(
+                    "fixture inference error".to_string(),
+                )),
+                "short" => Ok(vec![1.0]),
+                "nan" => Ok(vec![f32::NAN, 0.0]),
+                "overflow" => Ok(vec![f32::MAX, 0.0]),
+                _ => Ok(vec![0.6, 0.8]),
+            }
+        }
+
+        fn embed_batch(&self, texts: &[&str]) -> crate::embedder::EmbedderResult<Vec<Vec<f32>>> {
+            if self.missing_batch {
+                Ok(Vec::new())
+            } else {
+                texts.iter().map(|text| self.embed(text)).collect()
+            }
+        }
+
+        fn dimension(&self) -> usize {
+            2
+        }
+        fn id(&self) -> &str {
+            "fixture-semantic"
+        }
+        fn is_semantic(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn document_embedding_errors_are_not_successful_partial_batches() -> Result<()> {
+        let embedder = FailingEmbedder {
+            missing_batch: false,
+        };
+        for text in ["failure", "short", "nan", "overflow"] {
+            let documents = vec![
+                ("good".to_string(), "ordinary text".to_string(), [1; 32]),
+                ("bad".to_string(), text.to_string(), [2; 32]),
+            ];
+            let error = super::embed_hashed_documents(&embedder, &documents).unwrap_err();
+            assert!(error.to_string().contains("bad"), "{error}");
+        }
+        let documents = [("good".to_string(), "ordinary text".to_string(), [1; 32])];
+        let vectors = super::embed_hashed_documents(&embedder, &documents)?;
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(vectors[0].0, [1; 32]);
+        assert_eq!(vectors[0].1.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_chunk_batches_preserve_existing_post_vectors() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        let chunks = [(0..3, [1; 32])];
+        storage.store_document_chunks("post", "default", &chunks, &[vec![1.0, 0.0]])?;
+        let generation = storage.get_embedding_generation("default")?;
+        let embedder = FailingEmbedder {
+            missing_batch: true,
+        };
+        assert!(
+            super::embed_post_chunks(&storage, &embedder, "post", "replacement text", "default")
+                .is_err()
+        );
+        assert!(storage.document_chunks_match("post", "default", &chunks, 2)?);
+        assert_eq!(storage.get_embedding_generation("default")?, generation);
+        Ok(())
+    }
+
+    #[test]
+    fn unrecorded_semantic_vectors_cannot_be_reused_by_dimension_alone() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        storage.store_embedding("doc", "like", &[0.6, 0.8], None)?;
+        let config = crate::EmbeddingConfig {
+            model: Some("fixture-semantic".to_string()),
+            use_semantic: true,
+            ..crate::EmbeddingConfig::default()
+        };
+        let embedder = FailingEmbedder {
+            missing_batch: false,
+        };
+        assert!(!super::stored_model_matches_target(
+            &storage, "default", &config, &embedder
+        )?);
+        storage.set_embedding_model("default", "fixture-semantic")?;
+        assert!(super::stored_model_matches_target(
+            &storage, "default", &config, &embedder
+        )?);
+        Ok(())
+    }
 
     #[test]
     fn post_chunks_cover_tail_and_replace_edits_idempotently() -> Result<()> {
@@ -1498,6 +1597,10 @@ mod tests {
 
         // Changing dimensions (e.g. 128d hash) must NOT match 384d stored embeddings
         // and re-running generate_embeddings_with_config must overwrite with 128d vectors!
+        storage.store_embedding("obsolete", "like", &[0.5; 384], None)?;
+        storage.store_embedding_with_model("quality", "tweet", &[0.0, 1.0], None, "quality")?;
+        let quality_before = storage.load_all_embeddings_raw_filtered(Some("quality"))?;
+        let old_generation = storage.get_embedding_generation("default")?;
         let hash_cfg_128 = EmbeddingConfig {
             show_progress: false,
             use_semantic: false,
@@ -1512,6 +1615,17 @@ mod tests {
             .sample_embedding("default")?
             .expect("sample embedding present");
         assert_eq!(sample.len(), 128);
+        assert!(
+            storage
+                .load_all_embeddings_filtered(Some("default"))?
+                .iter()
+                .all(|(id, _, vector)| id != "obsolete" && vector.len() == 128)
+        );
+        assert_eq!(
+            storage.load_all_embeddings_raw_filtered(Some("quality"))?,
+            quality_before
+        );
+        assert_ne!(storage.get_embedding_generation("default")?, old_generation);
 
         Ok(())
     }

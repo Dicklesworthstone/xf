@@ -166,18 +166,19 @@ The persistent vector index (`vector.idx`, `vector.fast.idx`, `vector.quality.id
 
 #### Binary Layout (Little-Endian)
 
-Header (fixed 32 bytes):
+Header (fixed 64 bytes):
 
 | Offset | Size | Field | Description |
 |--------|------|-------|-------------|
 | 0 | 4 | magic | `XFVI` |
-| 4 | 2 | version | `1` |
+| 4 | 2 | version | `2` |
 | 6 | 1 | doc_type_encoding | `0` = enum |
 | 7 | 1 | reserved | `0` |
 | 8 | 4 | dimension | Embedding dimension |
 | 12 | 8 | record_count | Number of records |
 | 20 | 8 | offsets_start | Byte offset to offsets table |
 | 28 | 4 | reserved | `0` |
+| 32 | 32 | generation | ASCII hex identity of the SQLite embedding slot |
 
 Offsets table:
 
@@ -201,10 +202,15 @@ Record layout (variable length):
 - Version must be supported.
 - `dimension > 0`.
 - `offsets_start` must be >= header length.
+- A reusable cache's generation must match its SQLite slot before and after loading; record counts and dimensions alone do not establish model identity.
 - Offsets table must fit in file.
 - Record offsets must be sorted, in-bounds, and point into data section.
 - Each record must fit within file bounds and have valid UTF-8 `doc_id`.
 - `doc_type` must be in the enum range (`0..=4`).
+
+Embedding rebuilds run in a private temporary SQLite database. A successful pass replaces one slot's vectors, chunk metadata, model identity, and generation in a single transaction. Inference errors, invalid vectors, cancellation observed by the worker, or concurrent changes to the source database leave the previous published slot intact. Other slots remain available throughout the rebuild.
+
+Every embedding mutation assigns a fresh generation. Cache writers put that identity inside the vector file and publish through a unique temporary file. Search falls back to the matching SQLite slot when the file is stale or uses the older version-1 layout; `xf doctor --fix` can rebuild the selected cache without rerunning inference. The REPL refreshes its cached vectors and query embedder together when their generation changes.
 
 ### hybrid.rs, reranker.rs & daemon/ - Fusion, Reranking & Model Server
 

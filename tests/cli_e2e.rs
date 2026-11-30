@@ -2318,6 +2318,43 @@ fn test_doctor_fix_rebuilds_corrupted_vector_index() {
 }
 
 #[test]
+fn test_doctor_fix_rebuilds_same_size_stale_vector_generation() {
+    let (archive_temp, _output_dir, db_path, index_path) = create_indexed_archive();
+    let storage = Storage::open(&db_path).unwrap();
+    let count = storage.embedding_count_for_model("default").unwrap();
+    let (doc_id, doc_type, original) = storage
+        .load_all_embeddings_filtered(Some("default"))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("indexed archive has embeddings");
+    let replacement: Vec<_> = original.iter().map(|component| -component).collect();
+    storage
+        .store_embedding(&doc_id, &doc_type, &replacement, None)
+        .unwrap();
+    assert_eq!(storage.embedding_count_for_model("default").unwrap(), count);
+    assert!(
+        VectorIndex::load_current_named(&index_path, &storage, "vector.idx", "default")
+            .unwrap()
+            .is_none()
+    );
+    drop(storage);
+
+    xf_cmd_with_isolated_models(&db_path, &index_path)
+        .args(["doctor", "--fix", "--archive"])
+        .arg(archive_temp.path())
+        .args(["--format", "json", "--quiet"])
+        .assert()
+        .success();
+
+    let storage = Storage::open(&db_path).unwrap();
+    let repaired = VectorIndex::load_current_named(&index_path, &storage, "vector.idx", "default")
+        .unwrap()
+        .expect("doctor must rebuild a stale generation even at the same record count");
+    assert_eq!(repaired.len(), usize::try_from(count).unwrap());
+}
+
+#[test]
 fn test_issue_14_reindex_idempotent_and_doctor_clean() {
     let (archive_temp, _output_dir, db_path, index_path) = create_indexed_archive();
     let archive_str = archive_temp.path().to_str().unwrap();

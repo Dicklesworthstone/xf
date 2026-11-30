@@ -157,13 +157,6 @@ impl EmbeddingWorker {
 
         info!("Starting embedding job for {}", db_path_str);
 
-        // Open the database (fresh connection for counting)
-        let storage = Storage::open(&config.db_path)?;
-
-        // Count total documents
-        let total_docs = storage.embeddable_document_count()?;
-        drop(storage); // Release connection
-
         // Determine which passes to run
         let is_semantic_model = |m: &str| {
             !matches!(
@@ -201,14 +194,28 @@ impl EmbeddingWorker {
 
             // Open fresh storage connection for this pass
             let storage = Storage::open(&config.db_path)?;
+            // Capture the source before deciding that it is empty. An import
+            // racing this count must not let us publish an obsolete empty slot.
+            let empty_stage = storage.stage_embedding_slot(model_id, false)?;
+            let total_docs = storage.embeddable_document_count()?;
 
             // Create job in database (may already exist from submit)
             let job_id = storage.upsert_embedding_job(&db_path_str, model_id, total_docs)?;
             storage.start_embedding_job(job_id)?;
             if total_docs == 0 {
+                let canonical_model =
+                    crate::model_registry::ModelRegistry::canonical_name(&model_name)
+                        .unwrap_or(&model_name);
+                if let Err(error) =
+                    storage.publish_embedding_slot(empty_stage, model_id, canonical_model)
+                {
+                    let _ = storage.fail_embedding_job(job_id, &error.to_string());
+                    return Err(error);
+                }
                 storage.complete_embedding_job(job_id)?;
                 continue;
             }
+            drop(empty_stage);
 
             info!(
                 "Processing {} pass (model: {}) for {}",
@@ -245,10 +252,9 @@ impl EmbeddingWorker {
             }
         }
 
-        // Write vector indices
-        if total_docs > 0 {
-            self.write_vector_indices_sync(&config)?;
-        }
+        // Select the requested slot even for an empty archive; readers must not
+        // keep using a previously selected slot's stale vectors.
+        self.write_vector_indices_sync(&config)?;
 
         let elapsed = start.elapsed();
         info!(
@@ -276,7 +282,6 @@ impl EmbeddingWorker {
         use crate::embedder::Embedder;
         use crate::hash_embedder::HashEmbedder;
         use crate::model_registry::{EmbedderConfig as RegistryConfig, ModelRegistry};
-        use rayon::prelude::*;
         use std::collections::{HashMap, HashSet};
 
         type EmbedRecord = (String, String, Vec<f32>, Option<[u8; 32]>);
@@ -300,6 +305,9 @@ impl EmbeddingWorker {
         };
         let embedder: &dyn Embedder = embedder_box.as_ref();
         let store_batch_size = if embedder.is_semantic() { 50 } else { 100 };
+
+        let stage = storage.stage_embedding_slot(model_id, true)?;
+        let staged_storage = stage.storage();
 
         // Fetch all documents
         let tweets = storage.get_all_tweets(None)?;
@@ -347,6 +355,8 @@ impl EmbeddingWorker {
         }
 
         if docs.is_empty() {
+            staged_storage.clear_embeddings()?;
+            storage.publish_embedding_slot(stage, model_id, embedder.model_name())?;
             return Ok(());
         }
 
@@ -361,12 +371,13 @@ impl EmbeddingWorker {
         };
         let target_model_name = crate::target_embedding_model_name(&embed_cfg);
         let model_matches_existing =
-            crate::stored_model_matches_target(&storage, model_id, &embed_cfg, embedder)?;
+            crate::stored_model_matches_target(staged_storage, model_id, &embed_cfg, embedder)?;
 
         // Load existing hashes for this model only if the stored model matches
         let existing_hashes_by_doc = if model_matches_existing {
-            storage.load_embedding_hashes_by_doc_for_model(model_id)?
+            staged_storage.load_embedding_hashes_by_doc_for_model(model_id)?
         } else {
+            staged_storage.clear_embeddings()?;
             HashMap::new()
         };
         let mut existing_hashes: HashSet<[u8; 32]> = HashSet::new();
@@ -390,7 +401,7 @@ impl EmbeddingWorker {
 
             for (doc_id, text, doc_type) in chunk {
                 if *doc_type == "tweet" {
-                    crate::embed_post_chunks(&storage, embedder, doc_id, text, model_id)?;
+                    crate::embed_post_chunks(staged_storage, embedder, doc_id, text, model_id)?;
                     completed_docs += 1;
                     continue;
                 }
@@ -424,7 +435,7 @@ impl EmbeddingWorker {
 
             if !needed_hashes.is_empty() {
                 let fetched =
-                    storage.load_embeddings_by_hashes_for_model(&needed_hashes, model_id)?;
+                    staged_storage.load_embeddings_by_hashes_for_model(&needed_hashes, model_id)?;
                 for (hash, embedding) in fetched {
                     batch_cache.insert(hash, embedding);
                 }
@@ -444,18 +455,7 @@ impl EmbeddingWorker {
 
             // Compute new embeddings
             if !new_hashes.is_empty() {
-                let computed_embeddings: Vec<([u8; 32], Vec<f32>)> = new_hashes
-                    .par_iter()
-                    .filter_map(
-                        |(doc_id, canonical, hash)| match embedder.embed(canonical) {
-                            Ok(embedding) => Some((*hash, embedding)),
-                            Err(e) => {
-                                warn!("Failed to embed doc {}: {}", doc_id, e);
-                                None
-                            }
-                        },
-                    )
-                    .collect();
+                let computed_embeddings = crate::embed_hashed_documents(embedder, &new_hashes)?;
 
                 for (hash, embedding) in computed_embeddings {
                     batch_cache.insert(hash, embedding);
@@ -478,14 +478,12 @@ impl EmbeddingWorker {
                     // Only count as completed if embedding was successfully obtained
                     completed_docs += 1;
                 }
-                // Note: documents with failed embeddings are intentionally not counted
-                // as completed - they will be retried on next job run
             }
 
             // Store batch
             if !batch.is_empty() {
                 for store_chunk in batch.chunks(store_batch_size) {
-                    storage.store_embeddings_batch_with_model(store_chunk, model_id)?;
+                    staged_storage.store_embeddings_batch_with_model(store_chunk, model_id)?;
                 }
             }
 
@@ -502,9 +500,13 @@ impl EmbeddingWorker {
             }
         }
 
-        // Final progress update
+        if self.cancel_flag.load(Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("Job cancelled"));
+        }
+        storage.publish_embedding_slot(stage, model_id, &target_model_name)?;
+
+        // Final progress update only follows successful publication.
         storage.update_job_progress(job_id, completed_docs)?;
-        storage.set_embedding_model(model_id, &target_model_name)?;
 
         Ok(())
     }
@@ -599,6 +601,8 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let db_path = directory.path().join("archive.db");
         let storage = Storage::open(&db_path)?;
+        storage.store_embedding_with_model("old-primary", "tweet", &[1.0, 0.0], None, "quality")?;
+        storage.set_primary_embedding_model_id("quality")?;
         let (worker, _handle) = EmbeddingWorker::new();
         for two_tier in [false, true] {
             let slots: &[&str] = if two_tier {
@@ -608,6 +612,7 @@ mod tests {
             };
             let mut submitted = Vec::new();
             for slot in slots {
+                storage.store_embedding_with_model("stale", "tweet", &[1.0, 0.0], None, slot)?;
                 submitted.push(storage.upsert_embedding_job(
                     &db_path.to_string_lossy(),
                     slot,
@@ -623,10 +628,15 @@ mod tests {
                     quality_model: None,
                 })
                 .await?;
+            assert_eq!(
+                storage.primary_embedding_model_id()?,
+                if two_tier { "fast" } else { "default" }
+            );
             for id in submitted {
                 let job = storage.get_embedding_job(id)?.unwrap();
                 assert_eq!(job.status, crate::storage::EmbeddingJobStatus::Completed);
                 assert_eq!((job.completed_docs, job.total_docs), (0, 0));
+                assert_eq!(storage.embedding_count_for_model(&job.model_id)?, 0);
             }
         }
         Ok(())

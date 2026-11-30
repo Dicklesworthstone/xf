@@ -13,9 +13,22 @@ use std::collections::{BTreeSet, HashMap};
 use std::str;
 
 const VECTOR_INDEX_MAGIC: [u8; 4] = *b"XFVI";
-const VECTOR_INDEX_VERSION: u16 = 1;
-const VECTOR_INDEX_HEADER_LEN: usize = 32;
+const VECTOR_INDEX_VERSION: u16 = 2;
+const VECTOR_INDEX_HEADER_LEN: usize = 64;
 const VECTOR_INDEX_DOC_TYPE_ENCODING: u8 = 0;
+
+fn embedding_generation_tag(storage: &Storage, model_id: &str) -> Result<[u8; 32]> {
+    let mut tag = [0; 32];
+    if let Some(generation) = storage.get_embedding_generation(model_id)? {
+        ensure!(
+            generation.len() == tag.len()
+                && generation.as_bytes().iter().all(u8::is_ascii_hexdigit),
+            "invalid embedding generation for slot '{model_id}'"
+        );
+        tag.copy_from_slice(generation.as_bytes());
+    }
+    Ok(tag)
+}
 
 #[derive(Debug, Clone, Copy)]
 struct VectorIndexHeader {
@@ -24,6 +37,7 @@ struct VectorIndexHeader {
     dimension: u32,
     record_count: u64,
     offsets_start: u64,
+    generation: [u8; 32],
 }
 
 fn parse_vector_index_header(bytes: &[u8]) -> Result<VectorIndexHeader> {
@@ -45,6 +59,8 @@ fn parse_vector_index_header(bytes: &[u8]) -> Result<VectorIndexHeader> {
     let offsets_start = u64::from_le_bytes([
         bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26], bytes[27],
     ]);
+    let mut generation = [0; 32];
+    generation.copy_from_slice(&bytes[32..64]);
 
     Ok(VectorIndexHeader {
         version,
@@ -52,6 +68,7 @@ fn parse_vector_index_header(bytes: &[u8]) -> Result<VectorIndexHeader> {
         dimension,
         record_count,
         offsets_start,
+        generation,
     })
 }
 
@@ -111,6 +128,10 @@ fn validate_vector_index_layout(bytes: &[u8]) -> Result<()> {
         "unsupported doc_type encoding"
     );
     ensure!(header.dimension > 0, "embedding dimension must be non-zero");
+    ensure!(
+        header.generation == [0; 32] || header.generation.iter().all(u8::is_ascii_hexdigit),
+        "invalid vector index generation"
+    );
     let offsets_start = usize::try_from(header.offsets_start)
         .map_err(|_| anyhow::anyhow!("offsets start overflow"))?;
     ensure!(
@@ -292,7 +313,8 @@ pub fn vector_index_filename(model_id: &str) -> Result<&'static str> {
 /// # File Format
 ///
 /// The file has the following structure:
-/// - Header (32 bytes): magic, version, dimension, record count, offsets pointer
+/// - Header (64 bytes): magic, version, dimension, record count, offsets pointer,
+///   and the generation of the embedding slot
 /// - Offset table: array of u64 offsets to each record
 /// - Records: `doc_type` (u8), reserved (u8), `doc_id_len` (u16), `doc_id`, embedding (F16)
 ///
@@ -343,7 +365,6 @@ pub fn write_vector_index_named(
     filename: &str,
     model_id_filter: Option<&str>,
 ) -> Result<WriteVectorIndexStats> {
-    use std::fs::File;
     use std::io::{BufWriter, Write};
 
     ensure!(
@@ -370,7 +391,13 @@ pub fn write_vector_index_named(
         );
     }
 
+    storage.ensure_embedding_generation(&model_id)?;
+    let generation = embedding_generation_tag(storage, &model_id)?;
     let mut embeddings = storage.load_all_embeddings_raw_filtered(Some(&model_id))?;
+    ensure!(
+        embedding_generation_tag(storage, &model_id)? == generation,
+        "embedding slot '{model_id}' changed while reading vectors; retry the index write"
+    );
     if embeddings.is_empty() {
         return Ok(WriteVectorIndexStats {
             record_count: 0,
@@ -436,9 +463,12 @@ pub fn write_vector_index_named(
     }
 
     let final_path = index_path.join(filename);
-    let temp_path = index_path.join(format!("{filename}.tmp"));
-
-    let file = File::create(&temp_path)?;
+    // Each writer owns its temporary file. Concurrent publications must never
+    // truncate the same temporary inode or alter an already-mapped cache.
+    let file = tempfile::Builder::new()
+        .prefix(&format!(".{filename}."))
+        .suffix(".tmp")
+        .tempfile_in(index_path)?;
     let mut writer = BufWriter::new(file);
 
     let dimension_u32 = u32::try_from(dimension)
@@ -451,6 +481,7 @@ pub fn write_vector_index_named(
     writer.write_all(&record_count.to_le_bytes())?;
     writer.write_all(&offsets_start.to_le_bytes())?;
     writer.write_all(&[0u8; 4])?;
+    writer.write_all(&generation)?;
 
     for offset in &offsets {
         writer.write_all(&offset.to_le_bytes())?;
@@ -460,11 +491,9 @@ pub fn write_vector_index_named(
 
     writer.flush()?;
     let file = writer.into_inner()?;
-    file.sync_all()?;
-    drop(file);
-
-    let file_size = std::fs::metadata(&temp_path)?.len();
-    std::fs::rename(&temp_path, &final_path)?;
+    file.as_file().sync_all()?;
+    let file_size = file.as_file().metadata()?.len();
+    file.persist(&final_path).map_err(|error| error.error)?;
 
     #[allow(clippy::cast_possible_truncation)]
     Ok(WriteVectorIndexStats {
@@ -593,6 +622,7 @@ pub struct MmapVectorIndex {
     dimension: usize,
     embedding_len: usize,
     offsets_range: std::ops::Range<usize>,
+    generation: [u8; 32],
 }
 
 impl MmapVectorIndex {
@@ -630,6 +660,7 @@ impl MmapVectorIndex {
             dimension,
             embedding_len,
             offsets_range: offsets_start..offsets_end,
+            generation: header.generation,
         })
     }
 
@@ -872,21 +903,59 @@ impl VectorIndex {
         model_id: &str,
     ) -> Result<Self> {
         let filename = vector_index_filename(model_id)?;
-        // Try mmap first (fast path)
-        let file_path = index_path.join(filename);
-        if storage.embedding_count_for_model(model_id)? > 0 && file_path.exists() {
-            match MmapVectorIndex::open(&file_path) {
-                Ok(index) => return Ok(Self::Mmap(index)),
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to mmap {filename}, falling back to SQLite slot '{model_id}': {e}"
-                    );
-                }
+        match Self::load_current_named(index_path, storage, filename, model_id) {
+            Ok(Some(index)) => return Ok(index),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to load current {filename}, falling back to SQLite slot '{model_id}': {e}"
+                );
             }
         }
 
         // Fall back to storage (slow path, loads into memory)
         Self::load_from_storage_for_model(storage, model_id)
+    }
+
+    /// Load a canonical cache only when it represents the current SQLite slot.
+    ///
+    /// Missing files, empty slots, and stale generations return None. A cache
+    /// published by an older file format returns an error, allowing callers to
+    /// rebuild it or use SQLite. Record counts alone cannot detect a model switch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid files, inconsistent slots, or storage errors.
+    pub fn load_current_named(
+        index_path: &std::path::Path,
+        storage: &Storage,
+        filename: &str,
+        model_id: &str,
+    ) -> Result<Option<Self>> {
+        ensure!(
+            filename == vector_index_filename(model_id)?,
+            "vector filename '{filename}' does not belong to slot '{model_id}'"
+        );
+        let generation = embedding_generation_tag(storage, model_id)?;
+        if generation == [0; 32] {
+            // Legacy databases have no durable identity for an existing file.
+            // A new cache write assigns one before taking its vector snapshot.
+            return Ok(None);
+        }
+        let count = usize::try_from(storage.embedding_count_for_model(model_id)?)?;
+        let file_path = index_path.join(filename);
+        if count == 0 || !file_path.exists() {
+            return Ok(None);
+        }
+        let index = MmapVectorIndex::open(&file_path)?;
+        if index.generation != generation || index.len() != count {
+            return Ok(None);
+        }
+        ensure!(
+            embedding_generation_tag(storage, model_id)? == generation,
+            "embedding slot '{model_id}' changed while loading its cache; retry the search"
+        );
+        Ok(Some(Self::Mmap(index)))
     }
 
     /// Try to load a named index file via mmap.
@@ -1017,7 +1086,12 @@ impl InMemoryVectorIndex {
     ///
     /// Returns an error if storage fails or the slot contains invalid dimensions.
     pub fn load_from_storage_for_model(storage: &Storage, model_id: &str) -> Result<Self> {
+        let generation = embedding_generation_tag(storage, model_id)?;
         let embeddings = storage.load_all_embeddings_filtered(Some(model_id))?;
+        ensure!(
+            embedding_generation_tag(storage, model_id)? == generation,
+            "embedding slot '{model_id}' changed while loading vectors; retry the search"
+        );
 
         let dimension = embeddings.first().map_or(384, |(_, _, v)| v.len());
         ensure!(dimension > 0, "embedding dimension must be non-zero");
@@ -1442,6 +1516,7 @@ mod tests {
         bytes.extend_from_slice(&(records.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&offsets_start.to_le_bytes());
         bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 32]); // no SQLite generation for this fixture
 
         for offset in offsets {
             bytes.extend_from_slice(&offset.to_le_bytes());
@@ -2020,7 +2095,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::cast_precision_loss)]
-    fn test_load_from_file_or_storage_prefers_file() {
+    fn test_load_from_file_or_storage_prefers_current_file() {
         let storage = Storage::open_memory().unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
 
@@ -2032,17 +2107,97 @@ mod tests {
 
         // Write to file
         write_vector_index(temp_dir.path(), &storage).unwrap();
+        let current = VectorIndex::load_from_file_or_storage(temp_dir.path(), &storage).unwrap();
+        assert!(matches!(current, VectorIndex::Mmap(_)));
+        assert_eq!(current.len(), 1);
 
         // Add more to storage (file is now stale)
         storage
             .store_embedding("doc2", "like", &embedding, None)
             .unwrap();
 
-        // load_from_file_or_storage should load from file (2 in storage, 1 in file)
+        // A successful write invalidates the old cache immediately.
         let index = VectorIndex::load_from_file_or_storage(temp_dir.path(), &storage).unwrap();
 
-        // Should have file version (1 record, not 2)
-        assert_eq!(index.len(), 1, "Should load from file, not storage");
+        assert!(matches!(index, VectorIndex::InMemory(_)));
+        assert_eq!(index.len(), 2, "Should load the current SQLite generation");
+    }
+
+    #[test]
+    fn test_same_size_slot_replacement_rejects_old_cache() -> Result<()> {
+        for slot in ["default", "fast", "quality"] {
+            let storage = Storage::open_memory()?;
+            let directory = tempfile::tempdir()?;
+            let filename = vector_index_filename(slot)?;
+            storage.store_embedding_with_model("post", "tweet", &[1.0, 0.0], None, slot)?;
+            storage.set_embedding_model(slot, "old-model")?;
+            write_vector_index_named(directory.path(), &storage, filename, Some(slot))?;
+            let old_bytes = std::fs::read(directory.path().join(filename))?;
+            assert!(
+                VectorIndex::load_current_named(directory.path(), &storage, filename, slot)?
+                    .is_some()
+            );
+
+            let stage = storage.stage_embedding_slot(slot, false)?;
+            stage
+                .storage()
+                .store_embedding_with_model("post", "tweet", &[0.0, 1.0], None, slot)?;
+            storage.publish_embedding_slot(stage, slot, "new-model")?;
+            // Simulate a failed/interrupted cache write: the old file survives,
+            // with identical record count and dimensions.
+            assert!(
+                VectorIndex::load_current_named(directory.path(), &storage, filename, slot)?
+                    .is_none()
+            );
+            let current =
+                VectorIndex::load_from_file_or_storage_for_model(directory.path(), &storage, slot)?;
+            assert!(matches!(current, VectorIndex::InMemory(_)));
+            assert_eq!(current.search_top_k(&[0.0, 1.0], 1, None)[0].score, 1.0);
+
+            write_vector_index_named(directory.path(), &storage, filename, Some(slot))?;
+            let current =
+                VectorIndex::load_current_named(directory.path(), &storage, filename, slot)?
+                    .expect("rebuilt cache is current");
+            assert!(matches!(current, VectorIndex::Mmap(_)));
+            assert_eq!(current.search_top_k(&[0.0, 1.0], 1, None)[0].score, 1.0);
+
+            // A delayed earlier writer must not make its older file current.
+            drop(current);
+            std::fs::write(directory.path().join(filename), old_bytes)?;
+            assert!(
+                VectorIndex::load_current_named(directory.path(), &storage, filename, slot)?
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_cache_from_previous_database_is_never_reused() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let previous = Storage::open_memory()?;
+        previous.store_embedding("post", "tweet", &[1.0, 0.0], None)?;
+        write_vector_index(directory.path(), &previous)?;
+
+        let replacement = Storage::open_memory()?;
+        replacement.store_embedding("post", "tweet", &[0.0, 1.0], None)?;
+        let index = VectorIndex::load_from_file_or_storage(directory.path(), &replacement)?;
+        assert!(matches!(index, VectorIndex::InMemory(_)));
+        assert_eq!(index.search_top_k(&[0.0, 1.0], 1, None)[0].score, 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_other_slot_updates_leave_current_cache_usable() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let storage = Storage::open_memory()?;
+        storage.store_embedding("post", "tweet", &[1.0, 0.0], None)?;
+        write_vector_index(directory.path(), &storage)?;
+        storage.store_embedding_with_model("post", "tweet", &[0.0, 1.0], None, "fast")?;
+        let current = VectorIndex::load_from_file_or_storage(directory.path(), &storage)?;
+        assert!(matches!(current, VectorIndex::Mmap(_)));
+        assert_eq!(current.search_top_k(&[1.0, 0.0], 1, None)[0].score, 1.0);
+        Ok(())
     }
 
     #[test]
@@ -2072,7 +2227,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join(VECTOR_INDEX_FILENAME);
 
-        // Write truncated header (only 16 bytes instead of 32)
+        // Write truncated header (only 16 bytes instead of 64)
         let mut bytes = vec![0u8; 16];
         bytes[0..4].copy_from_slice(&VECTOR_INDEX_MAGIC);
         bytes[4..6].copy_from_slice(&VECTOR_INDEX_VERSION.to_le_bytes());
@@ -2088,7 +2243,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join(VECTOR_INDEX_FILENAME);
 
-        // Write header with wrong version (99 instead of 1)
+        // Write header with wrong version (99 instead of 2)
         let mut bytes = vec![0u8; 100];
         bytes[0..4].copy_from_slice(&VECTOR_INDEX_MAGIC);
         bytes[4..6].copy_from_slice(&99u16.to_le_bytes()); // Wrong version
@@ -2155,9 +2310,8 @@ mod tests {
         let mut bytes = std::fs::read(&file_path).unwrap();
 
         // Corrupt offset table entry (set to impossibly large value)
-        if bytes.len() > 40 {
-            bytes[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
-        }
+        bytes[VECTOR_INDEX_HEADER_LEN..VECTOR_INDEX_HEADER_LEN + 8]
+            .copy_from_slice(&u64::MAX.to_le_bytes());
         std::fs::write(&file_path, &bytes).unwrap();
 
         // Should return None (corrupted offset)
@@ -2738,7 +2892,8 @@ mod tests {
         bytes.extend_from_slice(&(dim as u32).to_le_bytes());
         bytes.extend_from_slice(&(record_count as u64).to_le_bytes());
         bytes.extend_from_slice(&offsets_start.to_le_bytes());
-        bytes.extend_from_slice(&[0u8; 4]); // reserved header padding (total 32 bytes)
+        bytes.extend_from_slice(&[0u8; 4]); // reserved header padding
+        bytes.extend_from_slice(&[0u8; 32]); // no SQLite generation for this fixture
         assert_eq!(bytes.len(), VECTOR_INDEX_HEADER_LEN);
         for off in offsets {
             bytes.extend_from_slice(&off.to_le_bytes());

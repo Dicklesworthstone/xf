@@ -41,6 +41,22 @@ pub struct Storage {
     conn: Connection,
 }
 
+/// Private, disk-backed work area for one embedding generation.
+/// Dropping it without publication leaves the source slot untouched.
+pub(crate) struct EmbeddingStage<'a> {
+    source: &'a Storage,
+    storage: Storage,
+    model_id: String,
+    source_data_version: i64,
+    source_generation: Option<String>,
+}
+
+impl EmbeddingStage<'_> {
+    pub(crate) const fn storage(&self) -> &Storage {
+        &self.storage
+    }
+}
+
 /// Embedding record: (doc_id, doc_type, embedding, content_hash).
 type EmbeddingRecord = (String, String, Vec<f32>, Option<[u8; 32]>);
 
@@ -294,7 +310,13 @@ impl Storage {
     ///
     /// Returns an error if the database insert fails.
     pub fn set_embedding_model(&self, model_id: &str, model_name: &str) -> Result<()> {
-        self.set_meta(&Self::embedding_model_meta_key(model_id), model_name)
+        let tx = self.conn.unchecked_transaction()?;
+        if self.get_embedding_model(model_id)?.as_deref() != Some(model_name) {
+            self.set_meta(&Self::embedding_model_meta_key(model_id), model_name)?;
+            self.invalidate_embedding_generation(model_id)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Read back which embedder model produced the embeddings stored under
@@ -305,6 +327,187 @@ impl Storage {
     /// Returns an error if the database query fails.
     pub fn get_embedding_model(&self, model_id: &str) -> Result<Option<String>> {
         self.get_meta(&Self::embedding_model_meta_key(model_id))
+    }
+
+    /// Identity of the vectors currently stored in one slot.
+    ///
+    /// Every write assigns a fresh token, including after a database rebuild,
+    /// so an older vector cache can never match merely by reusing a counter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if generation metadata cannot be read.
+    pub fn get_embedding_generation(&self, model_id: &str) -> Result<Option<String>> {
+        self.get_meta(&format!("embedding_generation.{model_id}"))
+    }
+
+    /// Give legacy vectors a persistent identity before caching them.
+    /// Existing identities are preserved, including when called concurrently.
+    pub(crate) fn ensure_embedding_generation(&self, model_id: &str) -> Result<String> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let generation = if let Some(generation) = self.get_embedding_generation(model_id)? {
+            generation
+        } else {
+            self.invalidate_embedding_generation(model_id)?;
+            self.get_embedding_generation(model_id)?
+                .context("Missing embedding generation after initialization")?
+        };
+        tx.commit()?;
+        Ok(generation)
+    }
+
+    fn invalidate_embedding_generation(&self, model_id: &str) -> Result<()> {
+        use ring::rand::{SecureRandom, SystemRandom};
+
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut bytes = [0_u8; 16];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| anyhow::anyhow!("Could not generate an embedding generation token"))?;
+        let mut generation = String::with_capacity(32);
+        for byte in bytes {
+            generation.push(char::from(HEX[usize::from(byte >> 4)]));
+            generation.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        self.set_meta(&format!("embedding_generation.{model_id}"), &generation)
+    }
+
+    fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
+    /// Start a private generation before reading the source documents.
+    /// Existing vectors can be copied for reuse without exposing partial writes.
+    pub(crate) fn stage_embedding_slot(
+        &self,
+        model_id: &str,
+        reuse_existing: bool,
+    ) -> Result<EmbeddingStage<'_>> {
+        anyhow::ensure!(
+            matches!(model_id, "default" | "fast" | "quality"),
+            "Invalid embedding slot {model_id:?}"
+        );
+        let source_data_version = self.data_version()?;
+        let source_generation = self.get_embedding_generation(model_id)?;
+        // An empty SQLite filename creates a private temporary database that is
+        // removed by SQLite on close. Its vectors need not all fit in memory.
+        let storage = Self::open("")?;
+        if reuse_existing {
+            let tx = storage.conn.unchecked_transaction()?;
+            self.copy_embedding_slot_into(&tx, model_id)?;
+            if let Some(model) = self.get_embedding_model(model_id)? {
+                storage.set_meta(&Self::embedding_model_meta_key(model_id), &model)?;
+            }
+            tx.commit()?;
+        }
+        anyhow::ensure!(
+            self.data_version()? == source_data_version
+                && self.get_embedding_generation(model_id)? == source_generation,
+            "Archive changed while preparing embeddings; retry embedding generation"
+        );
+        Ok(EmbeddingStage {
+            source: self,
+            storage,
+            model_id: model_id.to_string(),
+            source_data_version,
+            source_generation,
+        })
+    }
+
+    /// Publish a fully generated slot and its model identity in one transaction.
+    /// Concurrent source changes abort publication instead of overwriting them.
+    pub(crate) fn publish_embedding_slot(
+        &self,
+        stage: EmbeddingStage<'_>,
+        model_id: &str,
+        model_name: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            std::ptr::eq(self, stage.source) && stage.model_id == model_id,
+            "Embedding stage belongs to a different storage connection or slot"
+        );
+        stage.storage.validate_embedding_slot(model_id)?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        anyhow::ensure!(
+            self.data_version()? == stage.source_data_version
+                && self.get_embedding_generation(model_id)? == stage.source_generation,
+            "Archive changed during embedding generation; retry embedding generation"
+        );
+        tx.execute(
+            "DELETE FROM embeddings WHERE model_id = ?",
+            params![model_id],
+        )?;
+        stage.storage.copy_embedding_slot_into(&tx, model_id)?;
+        self.set_meta(&Self::embedding_model_meta_key(model_id), model_name)?;
+        self.invalidate_embedding_generation(model_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn copy_embedding_slot_into(&self, destination: &Connection, model_id: &str) -> Result<()> {
+        let mut source = self.conn.prepare(
+            "SELECT doc_id,doc_type,embedding,content_hash,created_at,
+                    chunk_index,chunk_start,chunk_end
+             FROM embeddings WHERE model_id = ?",
+        )?;
+        let mut rows = source.query(params![model_id])?;
+        let mut insert = destination.prepare(
+            "INSERT INTO embeddings
+             (doc_id,doc_type,embedding,content_hash,created_at,model_id,
+              chunk_index,chunk_start,chunk_end) VALUES (?,?,?,?,?,?,?,?,?)",
+        )?;
+        while let Some(row) = rows.next()? {
+            insert.execute(params![
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Option<Vec<u8>>>(3)?,
+                row.get::<_, String>(4)?,
+                model_id,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+            ])?;
+        }
+        Ok(())
+    }
+
+    fn validate_embedding_slot(&self, model_id: &str) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT embedding FROM embeddings WHERE model_id = ?")?;
+        let mut rows = stmt.query(params![model_id])?;
+        let mut byte_length = None;
+        while let Some(row) = rows.next()? {
+            let bytes: Vec<u8> = row.get(0)?;
+            anyhow::ensure!(
+                !bytes.is_empty() && bytes.len().is_multiple_of(2),
+                "Invalid embedding byte length in slot {model_id}"
+            );
+            if let Some(expected) = byte_length {
+                anyhow::ensure!(
+                    bytes.len() == expected,
+                    "Mixed embedding dimensions in slot {model_id}"
+                );
+            } else {
+                byte_length = Some(bytes.len());
+            }
+            anyhow::ensure!(
+                bytes
+                    .chunks_exact(2)
+                    .all(|pair| { half::f16::from_le_bytes([pair[0], pair[1]]).is_finite() }),
+                "Non-finite embedding in slot {model_id}"
+            );
+        }
+        Ok(())
     }
 
     /// Record which embedding slot the primary vector index represents.
@@ -2771,7 +2974,8 @@ impl Storage {
             .flat_map(|&f| f16::from_f32(f).to_le_bytes())
             .collect();
 
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             r"
             INSERT OR REPLACE INTO embeddings
             (doc_id, doc_type, embedding, content_hash, created_at, model_id)
@@ -2786,7 +2990,8 @@ impl Storage {
                 model_id,
             ],
         )?;
-
+        self.invalidate_embedding_generation(model_id)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2871,6 +3076,7 @@ impl Storage {
                 ])?;
             }
         }
+        self.invalidate_embedding_generation(model_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -2887,6 +3093,9 @@ impl Storage {
     ) -> Result<usize> {
         use half::f16;
 
+        if embeddings.is_empty() {
+            return Ok(0);
+        }
         let tx = self.conn.unchecked_transaction()?;
         let mut count = 0;
 
@@ -2919,6 +3128,7 @@ impl Storage {
             }
         }
 
+        self.invalidate_embedding_generation(model_id)?;
         tx.commit()?;
         Ok(count)
     }
@@ -3547,7 +3757,17 @@ impl Storage {
     ///
     /// Returns an error if the database delete fails.
     pub fn clear_embeddings(&self) -> Result<()> {
-        self.conn.execute("DELETE FROM embeddings", [])?;
+        let tx = self.conn.unchecked_transaction()?;
+        let slots = {
+            let mut stmt = tx.prepare("SELECT DISTINCT model_id FROM embeddings")?;
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.execute("DELETE FROM embeddings", [])?;
+        for slot in slots {
+            self.invalidate_embedding_generation(&slot)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -5615,6 +5835,262 @@ mod tests {
             doc1_count, 3,
             "should have 3 embeddings for doc1 (default, fast, quality)"
         );
+    }
+
+    #[test]
+    fn abandoned_embedding_stage_preserves_vectors_chunks_and_identity() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        let chunks = [(0..5, [1; 32]), (3..10, [2; 32])];
+        storage.store_document_chunks(
+            "post",
+            "default",
+            &chunks,
+            &[vec![1.0, 0.0], vec![0.0, 1.0]],
+        )?;
+        storage.set_embedding_model("default", "old-model")?;
+        let before = storage.load_all_embeddings_raw_filtered(Some("default"))?;
+        let generation = storage.get_embedding_generation("default")?;
+        {
+            let stage = storage.stage_embedding_slot("default", true)?;
+            assert!(
+                stage
+                    .storage()
+                    .document_chunks_match("post", "default", &chunks, 2)?
+            );
+            stage.storage().store_document_chunks(
+                "post",
+                "default",
+                &[(0..4, [3; 32])],
+                &[vec![-1.0, 0.0]],
+            )?;
+            stage
+                .storage()
+                .set_embedding_model("default", "new-model")?;
+            assert_eq!(
+                storage.load_all_embeddings_raw_filtered(Some("default"))?,
+                before
+            );
+            // A later inference failure/cancellation drops this stage.
+        }
+        assert_eq!(
+            storage.load_all_embeddings_raw_filtered(Some("default"))?,
+            before
+        );
+        assert!(storage.document_chunks_match("post", "default", &chunks, 2)?);
+        assert_eq!(
+            storage.get_embedding_model("default")?.as_deref(),
+            Some("old-model")
+        );
+        assert_eq!(storage.get_embedding_generation("default")?, generation);
+        Ok(())
+    }
+
+    #[test]
+    fn embedding_publication_replaces_only_the_selected_slot() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        storage.store_embedding("obsolete", "like", &[1.0, 0.0], None)?;
+        storage.set_embedding_model("default", "old-model")?;
+        storage.store_embedding_with_model("keep", "tweet", &[0.0, 1.0], None, "quality")?;
+        storage.set_embedding_model("quality", "quality-model")?;
+        let generation = storage.get_embedding_generation("default")?;
+        let quality_generation = storage.get_embedding_generation("quality")?;
+        let quality_vectors = storage.load_all_embeddings_raw_filtered(Some("quality"))?;
+        let stage = storage.stage_embedding_slot("default", false)?;
+        let chunks = [(0..7, [4; 32]), (5..12, [5; 32])];
+        stage.storage().store_document_chunks(
+            "replacement",
+            "default",
+            &chunks,
+            &[vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0]],
+        )?;
+        storage.publish_embedding_slot(stage, "default", "new-model")?;
+        assert!(storage.document_chunks_match("replacement", "default", &chunks, 3)?);
+        assert_eq!(storage.embedding_count_for_model("default")?, 2);
+        assert_eq!(
+            storage.get_embedding_model("default")?.as_deref(),
+            Some("new-model")
+        );
+        assert_ne!(storage.get_embedding_generation("default")?, generation);
+        assert_eq!(
+            storage.load_all_embeddings_raw_filtered(Some("quality"))?,
+            quality_vectors
+        );
+        assert_eq!(
+            storage.get_embedding_generation("quality")?,
+            quality_generation
+        );
+        assert_eq!(
+            storage.get_embedding_model("quality")?.as_deref(),
+            Some("quality-model")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn embedding_publication_rolls_back_after_storage_failure() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        storage.store_embedding("old", "tweet", &[1.0, 0.0], None)?;
+        storage.set_embedding_model("default", "old-model")?;
+        let before = storage.load_all_embeddings_raw_filtered(Some("default"))?;
+        let generation = storage.get_embedding_generation("default")?;
+        storage.conn.execute_batch(
+            "CREATE TRIGGER reject_new_embedding BEFORE INSERT ON embeddings
+             WHEN NEW.doc_id = 'replacement' BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+        )?;
+        let stage = storage.stage_embedding_slot("default", false)?;
+        stage
+            .storage()
+            .store_embedding("replacement", "tweet", &[0.0, 1.0], None)?;
+        assert!(
+            storage
+                .publish_embedding_slot(stage, "default", "new-model")
+                .is_err()
+        );
+        assert_eq!(
+            storage.load_all_embeddings_raw_filtered(Some("default"))?,
+            before
+        );
+        assert_eq!(storage.get_embedding_generation("default")?, generation);
+        assert_eq!(
+            storage.get_embedding_model("default")?.as_deref(),
+            Some("old-model")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn embedding_publication_rejects_concurrent_archive_changes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("archive.db");
+        let storage = Storage::open(&path)?;
+        storage.store_embedding("old", "tweet", &[1.0, 0.0], None)?;
+        storage.set_embedding_model("default", "old-model")?;
+        let before = storage.load_all_embeddings_raw_filtered(Some("default"))?;
+        let generation = storage.get_embedding_generation("default")?;
+        let stage = storage.stage_embedding_slot("default", false)?;
+        stage
+            .storage()
+            .store_embedding("replacement", "tweet", &[0.0, 1.0], None)?;
+        let mut writer = Storage::open(&path)?;
+        writer.store_likes(&[Like {
+            tweet_id: "concurrent".to_string(),
+            full_text: Some("added during inference".to_string()),
+            expanded_url: None,
+        }])?;
+        let error = storage
+            .publish_embedding_slot(stage, "default", "new-model")
+            .unwrap_err();
+        assert!(error.to_string().contains("Archive changed"), "{error}");
+        assert_eq!(
+            storage.load_all_embeddings_raw_filtered(Some("default"))?,
+            before
+        );
+        assert_eq!(storage.get_embedding_generation("default")?, generation);
+        assert_eq!(storage.get_all_likes(None)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn embedding_publication_rejects_invalid_vectors_without_touching_source() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        storage.store_embedding("old", "tweet", &[1.0, 0.0], None)?;
+        storage.set_embedding_model("default", "old-model")?;
+        let before = storage.load_all_embeddings_raw_filtered(Some("default"))?;
+        let generation = storage.get_embedding_generation("default")?;
+        for invalid in [
+            vec![1.0],
+            vec![f32::NAN, 0.0],
+            vec![f32::MAX, 0.0],
+            Vec::new(),
+        ] {
+            let stage = storage.stage_embedding_slot("default", false)?;
+            stage
+                .storage()
+                .store_embedding("valid", "tweet", &[1.0, 0.0], None)?;
+            stage
+                .storage()
+                .store_embedding("invalid", "like", &invalid, None)?;
+            assert!(
+                storage
+                    .publish_embedding_slot(stage, "default", "new-model")
+                    .is_err()
+            );
+            assert_eq!(
+                storage.load_all_embeddings_raw_filtered(Some("default"))?,
+                before
+            );
+            assert_eq!(storage.get_embedding_generation("default")?, generation);
+            assert_eq!(
+                storage.get_embedding_model("default")?.as_deref(),
+                Some("old-model")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_embedding_generation_is_persistent_and_database_specific() -> Result<()> {
+        let first = Storage::open_memory()?;
+        let second = Storage::open_memory()?;
+        let token = first.ensure_embedding_generation("default")?;
+        assert_eq!(token, first.ensure_embedding_generation("default")?);
+        assert_eq!(
+            Some(token.clone()),
+            first.get_embedding_generation("default")?
+        );
+        assert_ne!(token, second.ensure_embedding_generation("default")?);
+        assert_eq!(first.embedding_count()?, 0);
+        assert_eq!(first.get_embedding_generation("quality")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn every_embedding_write_invalidates_only_its_slot_generation() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        assert_eq!(storage.get_embedding_generation("default")?, None);
+        storage.store_embedding_with_model("quality", "tweet", &[0.0, 1.0], None, "quality")?;
+        let quality_generation = storage.get_embedding_generation("quality")?;
+        let mut generations = HashSet::new();
+        storage.store_embedding("doc", "tweet", &[1.0, 0.0], None)?;
+        assert!(generations.insert(storage.get_embedding_generation("default")?.unwrap()));
+        storage.store_embeddings_batch(&[(
+            "like".to_string(),
+            "like".to_string(),
+            vec![1.0, 0.0],
+            None,
+        )])?;
+        assert!(generations.insert(storage.get_embedding_generation("default")?.unwrap()));
+        storage.store_document_chunks("doc", "default", &[(0..3, [1; 32])], &[vec![0.0, 1.0]])?;
+        assert!(generations.insert(storage.get_embedding_generation("default")?.unwrap()));
+        storage.set_embedding_model("default", "first-model")?;
+        assert!(generations.insert(storage.get_embedding_generation("default")?.unwrap()));
+        let before_unchanged = storage.get_embedding_generation("default")?;
+        storage.set_embedding_model("default", "first-model")?;
+        assert_eq!(
+            storage.get_embedding_generation("default")?,
+            before_unchanged
+        );
+        storage.set_embedding_model("default", "second-model")?;
+        assert!(generations.insert(storage.get_embedding_generation("default")?.unwrap()));
+        assert_eq!(
+            storage.get_embedding_generation("quality")?,
+            quality_generation
+        );
+        storage.clear_embeddings()?;
+        assert!(generations.insert(storage.get_embedding_generation("default")?.unwrap()));
+        assert_ne!(
+            storage.get_embedding_generation("quality")?,
+            quality_generation
+        );
+        let rebuilt = Storage::open_memory()?;
+        rebuilt.store_embedding("doc", "tweet", &[1.0, 0.0], None)?;
+        assert!(generations.insert(rebuilt.get_embedding_generation("default")?.unwrap()));
+        assert!(
+            generations.iter().all(
+                |token| token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+            )
+        );
+        Ok(())
     }
 
     #[test]

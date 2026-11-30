@@ -484,6 +484,7 @@ pub struct ReplSession {
     index_path: Option<PathBuf>,
     vector_index: Option<crate::vector::VectorIndex>,
     embedder: Option<Box<dyn crate::embedder::Embedder>>,
+    semantic_identity: Option<(String, Option<String>)>,
     search_mode: SearchMode,
     type_filter: Option<crate::search::DocType>,
     history_entries: Vec<HistoryEntry>,
@@ -844,6 +845,7 @@ pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConf
         index_path: repl_config.index_path,
         vector_index: None,
         embedder: None,
+        semantic_identity: None,
         search_mode: SearchMode::Hybrid,
         type_filter: None,
         history_entries: Vec::new(),
@@ -1197,29 +1199,44 @@ impl ReplSession {
         Ok(())
     }
 
+    fn current_semantic_identity(&self) -> Result<(String, Option<String>)> {
+        let model_id = self.storage.primary_embedding_model_id()?;
+        let generation = self.storage.get_embedding_generation(&model_id)?;
+        Ok((model_id, generation))
+    }
+
     fn ensure_semantic_resources(&mut self) -> Result<()> {
-        if self.vector_index.is_none() || self.embedder.is_none() {
-            let model_id = self.storage.primary_embedding_model_id()?;
+        let identity = self.current_semantic_identity()?;
+        if self.vector_index.is_none()
+            || self.embedder.is_none()
+            || self.semantic_identity.as_ref() != Some(&identity)
+        {
+            let (model_id, _) = &identity;
             let loaded = if let Some(ref index_path) = self.index_path {
                 crate::vector::VectorIndex::load_from_file_or_storage_for_model(
                     index_path,
                     &self.storage,
-                    &model_id,
+                    model_id,
                 )?
             } else {
-                crate::vector::VectorIndex::load_from_storage_for_model(&self.storage, &model_id)?
+                crate::vector::VectorIndex::load_from_storage_for_model(&self.storage, model_id)?
             };
             let embedder = crate::embedder_resolution::tier_query_embedder(
                 &self.storage,
-                &model_id,
+                model_id,
                 None,
                 None,
                 loaded.dimension(),
             )?;
+            anyhow::ensure!(
+                self.current_semantic_identity()? == identity,
+                "Embeddings changed while loading; retry the search"
+            );
             debug!(model_id, embedder = %embedder.id(), "Resolved REPL query embedder");
             // Publish the cached vectors and their query model as one pair.
             self.vector_index = Some(loaded);
             self.embedder = Some(embedder);
+            self.semantic_identity = Some(identity);
         }
 
         Ok(())
@@ -1231,13 +1248,12 @@ impl ReplSession {
         doc_types_slice: Option<&[crate::search::DocType]>,
         lexical_results: Vec<SearchResult>,
     ) -> Result<Vec<SearchResult>> {
-        let has_embeddings = if let Some(index) = self.vector_index.as_ref() {
-            !index.is_empty()
-        } else {
-            let model_id = self.storage.primary_embedding_model_id()?;
-            self.storage.embedding_count_for_model(&model_id)? > 0
-        };
+        let model_id = self.storage.primary_embedding_model_id()?;
+        let has_embeddings = self.storage.embedding_count_for_model(&model_id)? > 0;
         if !has_embeddings {
+            self.vector_index = None;
+            self.embedder = None;
+            self.semantic_identity = None;
             if matches!(self.search_mode, SearchMode::Semantic) {
                 anyhow::bail!(
                     "No embeddings found for semantic search. Run 'xf index <archive> --semantic' or switch ':mode lexical'."
@@ -1269,6 +1285,11 @@ impl ReplSession {
         } else {
             Vec::new()
         };
+        let current_identity = self.current_semantic_identity()?;
+        anyhow::ensure!(
+            self.semantic_identity.as_ref() == Some(&current_identity),
+            "Embeddings changed during the search; retry with the current model"
+        );
 
         if matches!(self.search_mode, SearchMode::Semantic) {
             let lookups: Vec<_> = semantic_hits
@@ -3490,6 +3511,7 @@ mod tests {
             index_path: None,
             vector_index: None,
             embedder: None,
+            semantic_identity: None,
             search_mode: SearchMode::Hybrid,
             type_filter: None,
             history_entries: Vec::new(),
@@ -3561,6 +3583,7 @@ mod tests {
             index_path: None,
             vector_index: None,
             embedder: None,
+            semantic_identity: None,
             search_mode: SearchMode::Semantic,
             type_filter: None,
             history_entries: Vec::new(),
@@ -3627,7 +3650,7 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_only_shell_uses_and_caches_the_selected_primary_slot() -> Result<()> {
+    fn sqlite_only_shell_refreshes_the_selected_primary_slot() -> Result<()> {
         use crate::embedder::Embedder;
 
         let mut storage = Storage::open_memory()?;
@@ -3672,7 +3695,58 @@ mod tests {
             .set_embedding_model("default", embedder.model_name())?;
         session.run_search(query)?;
         assert_eq!(session.last_results.len(), 1);
-        assert_eq!(session.last_results[0].id, "quality-doc");
+        assert_eq!(session.last_results[0].id, "default-doc");
+        Ok(())
+    }
+
+    #[test]
+    fn repl_refreshes_vectors_after_same_size_republication() -> Result<()> {
+        use crate::embedder::Embedder;
+
+        let mut storage = Storage::open_memory()?;
+        storage.store_tweets(&[sample_stats_tweet(
+            "doc",
+            "2025-01-01T00:00:00Z",
+            "query",
+            0,
+            0,
+            &[],
+            &[],
+        )])?;
+        let embedder = crate::hash_embedder::HashEmbedder::default();
+        let vector = embedder.embed("query")?;
+        storage.store_embedding("doc", "tweet", &vector, None)?;
+        storage.set_embedding_model("default", embedder.model_name())?;
+        let mut session = make_stats_test_session(storage);
+        session.search_mode = SearchMode::Semantic;
+        session.run_search("query")?;
+        assert!(session.last_results[0].score > 0.99);
+        let original_identity = session.semantic_identity.clone();
+
+        let opposite: Vec<_> = vector.iter().map(|component| -component).collect();
+        session
+            .storage
+            .store_embedding("doc", "tweet", &opposite, None)?;
+        session.run_search("query")?;
+        assert!(session.last_results[0].score < -0.99);
+        assert_ne!(session.semantic_identity, original_identity);
+        Ok(())
+    }
+
+    #[test]
+    fn repl_does_not_reuse_an_embedder_after_model_identity_changes() -> Result<()> {
+        use crate::embedder::Embedder;
+
+        let storage = Storage::open_memory()?;
+        let embedder = crate::hash_embedder::HashEmbedder::default();
+        storage.store_embedding("doc", "tweet", &embedder.embed("query")?, None)?;
+        storage.set_embedding_model("default", embedder.model_name())?;
+        let mut session = make_stats_test_session(storage);
+        session.ensure_semantic_resources()?;
+        session
+            .storage
+            .set_embedding_model("default", "unavailable-new-model")?;
+        assert!(session.ensure_semantic_resources().is_err());
         Ok(())
     }
 
@@ -3731,6 +3805,7 @@ mod tests {
             index_path: None,
             vector_index: None,
             embedder: None,
+            semantic_identity: None,
             search_mode: SearchMode::Hybrid,
             type_filter: None,
             history_entries: Vec::new(),

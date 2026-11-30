@@ -79,21 +79,37 @@ impl VectorIndexCache {
         self.index.get()
     }
 
-    fn warn_if_stale(&self, storage: &Storage, db_path: &Path) {
-        let Some(meta) = self.meta.get() else {
-            return;
-        };
-        match meta.is_stale(storage, db_path) {
-            Ok(true) => {
-                let panel = xf::messages::MessagePanel::index_outdated();
-                warn!(
-                    "{}: {} (VectorIndex cache may be stale; restart xf to reload embeddings.)",
-                    panel.title, panel.message
-                );
-            }
-            Ok(false) => {}
-            Err(err) => warn!("VectorIndex cache staleness check failed: {err}"),
-        }
+    fn ensure_current(&self, storage: &Storage, db_path: &Path) -> Result<()> {
+        let meta = self.meta.get().context("Missing vector cache metadata")?;
+        anyhow::ensure!(
+            !meta.is_stale(storage, db_path)?,
+            "Embeddings changed after loading; restart xf to load the current vectors and model"
+        );
+        Ok(())
+    }
+
+    fn current_meta(&self, storage: &Storage, index: &VectorIndex) -> Result<&CacheMeta> {
+        let entries = [
+            (self.index.get(), self.meta.get()),
+            (
+                self.fast_index.get().and_then(Option::as_ref),
+                self.fast_meta.get(),
+            ),
+            (
+                self.quality_index.get().and_then(Option::as_ref),
+                self.quality_meta.get(),
+            ),
+        ];
+        let meta = entries
+            .into_iter()
+            .find_map(|(cached, meta)| {
+                cached
+                    .filter(|cached| std::ptr::eq(*cached, index))
+                    .and(meta)
+            })
+            .context("Missing generation for cached vector index")?;
+        meta.ensure_generation(storage)?;
+        Ok(meta)
     }
 
     fn load<'a>(
@@ -103,7 +119,7 @@ impl VectorIndexCache {
         index_path: &Path,
     ) -> Result<(&'a VectorIndex, bool)> {
         if let Some(index) = self.index.get() {
-            self.warn_if_stale(storage, db_path);
+            self.ensure_current(storage, db_path)?;
             return Ok((index, false));
         }
 
@@ -112,7 +128,7 @@ impl VectorIndexCache {
             .lock()
             .map_err(|err| anyhow::anyhow!("lock vector index initialization: {err}"))?;
         if let Some(index) = self.index.get() {
-            self.warn_if_stale(storage, db_path);
+            self.ensure_current(storage, db_path)?;
             return Ok((index, false));
         }
 
@@ -122,6 +138,7 @@ impl VectorIndexCache {
         // Keep the selected slot with the cached vectors so a later publication
         // cannot make their query embedder resolve from a different slot.
         let model_id = storage.primary_embedding_model_id()?;
+        let generation = storage.get_embedding_generation(&model_id)?;
         let index =
             VectorIndex::load_from_file_or_storage_for_model(index_path, storage, &model_id)?;
 
@@ -138,7 +155,12 @@ impl VectorIndexCache {
             embedding_count,
             type_counts,
             model_id,
+            generation,
         };
+        anyhow::ensure!(
+            !meta.is_stale(storage, db_path)?,
+            "Embeddings changed while loading; retry the search"
+        );
         let _ = self.meta.set(meta);
 
         let _ = self.index.set(index);
@@ -154,63 +176,60 @@ impl VectorIndexCache {
             .ok_or_else(|| anyhow::anyhow!("VectorIndex cache not initialized"))
     }
 
-    /// Load the fast-tier vector index (returns None if file doesn't exist).
-    fn load_fast(&self, index_path: &Path) -> Option<&VectorIndex> {
-        self.fast_index
-            .get_or_init(|| {
-                match VectorIndex::load_named(index_path, xf::vector::VECTOR_INDEX_FAST_FILENAME) {
-                    Ok(Some(idx)) => {
-                        let meta = CacheMeta {
-                            db_mtime: SystemTime::UNIX_EPOCH,
-                            embedding_count: idx.len(),
-                            type_counts: idx.type_counts(),
-                            model_id: "fast".to_string(),
-                        };
-                        let _ = self.fast_meta.set(meta);
-                        info!("Fast vector index loaded: {} embeddings", idx.len());
-                        Some(idx)
-                    }
-                    Ok(None) => {
-                        info!("Fast vector index not found");
-                        None
-                    }
-                    Err(e) => {
-                        warn!("Failed to load fast vector index: {e}");
-                        None
-                    }
-                }
-            })
-            .as_ref()
+    /// Load the fast slot from its current file, or from SQLite if it is stale.
+    fn load_fast(&self, storage: &Storage, index_path: &Path) -> Result<Option<&VectorIndex>> {
+        self.load_tier(storage, index_path, "fast")
     }
 
-    /// Load the quality-tier vector index (returns None if file doesn't exist).
-    fn load_quality(&self, index_path: &Path) -> Option<&VectorIndex> {
-        self.quality_index
-            .get_or_init(|| {
-                match VectorIndex::load_named(index_path, xf::vector::VECTOR_INDEX_QUALITY_FILENAME)
-                {
-                    Ok(Some(idx)) => {
-                        let meta = CacheMeta {
-                            db_mtime: SystemTime::UNIX_EPOCH,
-                            embedding_count: idx.len(),
-                            type_counts: idx.type_counts(),
-                            model_id: "quality".to_string(),
-                        };
-                        let _ = self.quality_meta.set(meta);
-                        info!("Quality vector index loaded: {} embeddings", idx.len());
-                        Some(idx)
-                    }
-                    Ok(None) => {
-                        info!("Quality vector index not found");
-                        None
-                    }
-                    Err(e) => {
-                        warn!("Failed to load quality vector index: {e}");
-                        None
-                    }
-                }
-            })
-            .as_ref()
+    /// Load the quality slot from its current file, or from SQLite if it is stale.
+    fn load_quality(&self, storage: &Storage, index_path: &Path) -> Result<Option<&VectorIndex>> {
+        self.load_tier(storage, index_path, "quality")
+    }
+
+    fn load_tier(
+        &self,
+        storage: &Storage,
+        index_path: &Path,
+        model_id: &str,
+    ) -> Result<Option<&VectorIndex>> {
+        let (cache, metadata) = match model_id {
+            "fast" => (&self.fast_index, &self.fast_meta),
+            "quality" => (&self.quality_index, &self.quality_meta),
+            _ => anyhow::bail!("Unknown vector tier '{model_id}'"),
+        };
+        let _guard = self
+            .init_lock
+            .lock()
+            .map_err(|err| anyhow::anyhow!("lock vector index initialization: {err}"))?;
+        if let Some(index) = cache.get() {
+            metadata
+                .get()
+                .context("Missing tier cache metadata")?
+                .ensure_generation(storage)?;
+            return Ok(index.as_ref());
+        }
+
+        let generation = storage.get_embedding_generation(model_id)?;
+        let index = if storage.embedding_count_for_model(model_id)? > 0 {
+            Some(VectorIndex::load_from_file_or_storage_for_model(
+                index_path, storage, model_id,
+            )?)
+        } else {
+            None
+        };
+        let meta = CacheMeta {
+            db_mtime: SystemTime::UNIX_EPOCH,
+            embedding_count: index.as_ref().map_or(0, VectorIndex::len),
+            type_counts: index
+                .as_ref()
+                .map_or_else(HashMap::new, VectorIndex::type_counts),
+            model_id: model_id.to_string(),
+            generation,
+        };
+        meta.ensure_generation(storage)?;
+        let _ = metadata.set(meta);
+        let _ = cache.set(index);
+        Ok(cache.get().and_then(Option::as_ref))
     }
 }
 
@@ -222,7 +241,10 @@ static VECTOR_INDEX_CACHE: VectorIndexCache = VectorIndexCache::new();
 fn primary_query_model_id(storage: &Storage) -> Result<String> {
     VECTOR_INDEX_CACHE.meta().map_or_else(
         || storage.primary_embedding_model_id(),
-        |meta| Ok(meta.model_id.clone()),
+        |meta| {
+            meta.ensure_generation(storage)?;
+            Ok(meta.model_id.clone())
+        },
     )
 }
 
@@ -234,7 +256,8 @@ fn resolve_primary_query_embedder(
     configured_dimensions: Option<usize>,
     context: &str,
 ) -> Result<Box<dyn Embedder>> {
-    let model_id = primary_query_model_id(storage)?;
+    let meta = VECTOR_INDEX_CACHE.current_meta(storage, index)?;
+    let model_id = &meta.model_id;
     let dimension = index.dimension();
     anyhow::ensure!(
         configured_dimensions.is_none_or(|requested| requested == dimension),
@@ -242,11 +265,12 @@ fn resolve_primary_query_embedder(
     );
     let embedder = xf::embedder_resolution::tier_query_embedder(
         storage,
-        &model_id,
+        model_id,
         configured_model,
         None,
         dimension,
     )?;
+    meta.ensure_generation(storage)?;
     info!("{context}: using {} from {model_id}", embedder.id());
     Ok(embedder)
 }
@@ -257,9 +281,19 @@ struct CacheMeta {
     embedding_count: usize,
     type_counts: HashMap<String, usize>,
     model_id: String,
+    generation: Option<String>,
 }
 
 impl CacheMeta {
+    fn ensure_generation(&self, storage: &Storage) -> Result<()> {
+        anyhow::ensure!(
+            storage.get_embedding_generation(&self.model_id)? == self.generation,
+            "Embedding generation for '{}' changed; retry with current vectors and model",
+            self.model_id
+        );
+        Ok(())
+    }
+
     fn is_stale(&self, storage: &Storage, db_path: &Path) -> Result<bool> {
         let db_mtime = db_path
             .metadata()
@@ -270,6 +304,9 @@ impl CacheMeta {
         }
 
         if storage.primary_embedding_model_id()? != self.model_id {
+            return Ok(true);
+        }
+        if storage.get_embedding_generation(&self.model_id)? != self.generation {
             return Ok(true);
         }
         let current_count = usize::try_from(storage.embedding_count_for_model(&self.model_id)?)
@@ -1109,6 +1146,28 @@ fn remove_force_database(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_vector_cache_filename(name: &Path) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    [
+        xf::vector::VECTOR_INDEX_FILENAME,
+        VECTOR_INDEX_FAST_FILENAME,
+        VECTOR_INDEX_QUALITY_FILENAME,
+    ]
+    .iter()
+    .any(|&filename| {
+        name == filename
+            || name == format!("{filename}.tmp")
+            || name
+                .strip_prefix(&format!(".{filename}."))
+                .and_then(|suffix| suffix.strip_suffix(".tmp"))
+                .is_some_and(|random| {
+                    random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+    })
+}
+
 fn force_index_files(path: &Path) -> Result<Vec<PathBuf>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => anyhow::ensure!(
@@ -1162,15 +1221,7 @@ fn force_index_files(path: &Path) -> Result<Vec<PathBuf>> {
         let name = entry.file_name();
         let name_path = Path::new(&name);
         let is_metadata = matches!(name.to_str(), Some("meta.json" | ".managed.json"));
-        let is_vector = [
-            xf::vector::VECTOR_INDEX_FILENAME,
-            VECTOR_INDEX_FAST_FILENAME,
-            VECTOR_INDEX_QUALITY_FILENAME,
-        ]
-        .iter()
-        .any(|&file| {
-            name_path == Path::new(file) || name_path == Path::new(&format!("{file}.tmp"))
-        });
+        let is_vector = is_vector_cache_filename(name_path);
         anyhow::ensure!(
             entry.file_type()?.is_file()
                 && (is_metadata || is_vector || managed.contains(name_path)),
@@ -2009,6 +2060,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             } else {
                 let query_embedding =
                     embed_query(embedder, &canonical_query, Some(vector_index.dimension()))?;
+                VECTOR_INDEX_CACHE.current_meta(&storage, vector_index)?;
                 anyhow::ensure!(
                     query_embedding.len() == vector_index.dimension(),
                     "Primary query dimension mismatch"
@@ -2128,6 +2180,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     Vec::new()
                 }
             });
+            VECTOR_INDEX_CACHE.current_meta(&storage, primary_index)?;
 
             // Fuse results using RRF before filtering/sorting so filters never starve top-K
             let fused = hybrid::rrf_fuse(&lexical_results, &semantic_results, fuse_limit, 0);
@@ -2209,6 +2262,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 if index.is_empty() || canonical_query.is_empty() {
                     return Ok(Vec::new());
                 }
+                let meta = VECTOR_INDEX_CACHE.current_meta(&storage, index)?;
                 let dimension = index.dimension();
                 anyhow::ensure!(
                     effective_dims.is_none_or(|dim| dim == dimension),
@@ -2222,6 +2276,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     dimension,
                 )?;
                 let query = embed_query(embedder.as_ref(), &canonical_query, Some(dimension))?;
+                meta.ensure_generation(&storage)?;
                 anyhow::ensure!(query.len() == dimension, "{tier} query dimension mismatch");
                 Ok(index.search_top_k(&query, candidate_count, type_strs.as_deref()))
             };
@@ -2229,7 +2284,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             let blend = two_tier_cfg.blend_factor;
             let fast_index = if blend < 1.0 && storage.embedding_count_for_model("fast")? > 0 {
                 VECTOR_INDEX_CACHE
-                    .load_fast(&index_path)
+                    .load_fast(&storage, &index_path)?
                     .filter(|idx| !idx.is_empty())
             } else {
                 None
@@ -2237,7 +2292,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             let quality_index = if blend > 0.0 && storage.embedding_count_for_model("quality")? > 0
             {
                 VECTOR_INDEX_CACHE
-                    .load_quality(&index_path)
+                    .load_quality(&storage, &index_path)?
                     .filter(|idx| !idx.is_empty())
             } else {
                 None
@@ -4963,7 +5018,12 @@ fn cmd_doctor(cli: &Cli, args: &cli::DoctorArgs, output: &Output) -> Result<()> 
                         if count == 0 {
                             return Ok(None);
                         }
-                        let needs_rebuild = match VectorIndex::load_named(&index_path, filename) {
+                        let needs_rebuild = match VectorIndex::load_current_named(
+                            &index_path,
+                            &storage,
+                            filename,
+                            &model_id,
+                        ) {
                             Ok(Some(index)) => index.len() != count,
                             Ok(None) | Err(_) => true,
                         };
@@ -5806,7 +5866,7 @@ fn check_vector_index_health(index_path: &Path, storage: &Storage) -> Vec<Health
             None,
         )
     } else {
-        match VectorIndex::load_named(index_path, filename) {
+        match VectorIndex::load_current_named(index_path, storage, filename, &model_id) {
             Ok(Some(index)) if index.len() == count => (
                 CheckStatus::Pass,
                 format!(
@@ -5827,7 +5887,7 @@ fn check_vector_index_health(index_path: &Path, storage: &Storage) -> Vec<Health
             Ok(None) => (
                 CheckStatus::Warning,
                 format!(
-                    "Missing {filename} for '{model_id}' (semantic search will load from SQLite)"
+                    "Missing or stale {filename} for '{model_id}' (semantic search will load from SQLite)"
                 ),
                 repair_hint,
             ),
@@ -5846,16 +5906,29 @@ fn check_vector_index_health(index_path: &Path, storage: &Storage) -> Vec<Health
         suggestion,
     }];
 
-    for (tier_filename, label) in [
-        (VECTOR_INDEX_FAST_FILENAME, "Vector Index (fast tier)"),
-        (VECTOR_INDEX_QUALITY_FILENAME, "Vector Index (quality tier)"),
+    for (tier_filename, tier, label) in [
+        (
+            VECTOR_INDEX_FAST_FILENAME,
+            "fast",
+            "Vector Index (fast tier)",
+        ),
+        (
+            VECTOR_INDEX_QUALITY_FILENAME,
+            "quality",
+            "Vector Index (quality tier)",
+        ),
     ] {
         if tier_filename == filename {
             continue;
         }
-        let (status, message, suggestion) = match VectorIndex::load_named(index_path, tier_filename)
-        {
-            Ok(Some(index)) => (
+        let current = (|| -> Result<_> {
+            let count = storage.embedding_count_for_model(tier)?;
+            let index = VectorIndex::load_current_named(index_path, storage, tier_filename, tier)?;
+            Ok((count, index))
+        })();
+        let (status, message, suggestion) = match current {
+            Ok((0, _)) => continue,
+            Ok((_, Some(index))) => (
                 CheckStatus::Pass,
                 format!(
                     "Found {tier_filename} ({} records)",
@@ -5863,7 +5936,11 @@ fn check_vector_index_health(index_path: &Path, storage: &Storage) -> Vec<Health
                 ),
                 None,
             ),
-            Ok(None) => continue,
+            Ok((_, None)) => (
+                CheckStatus::Warning,
+                format!("Missing or stale {tier_filename} for '{tier}'"),
+                Some("Run 'xf index --two-tier' to rebuild tier indexes.".into()),
+            ),
             Err(err) => (
                 CheckStatus::Error,
                 format!("Invalid {tier_filename}: {err}"),
@@ -5911,11 +5988,13 @@ mod cache_tests {
         let model_id = storage.primary_embedding_model_id()?;
         let embedding_count = usize::try_from(storage.embedding_count_for_model(&model_id)?)
             .context("convert embedding count")?;
+        let generation = storage.get_embedding_generation(&model_id)?;
         Ok(CacheMeta {
             db_mtime,
             embedding_count,
             type_counts: HashMap::new(),
             model_id,
+            generation,
         })
     }
 
@@ -5972,6 +6051,7 @@ mod cache_tests {
             embedding_count: 0,
             type_counts: HashMap::new(),
             model_id: "default".to_string(),
+            generation: None,
         };
         assert!(meta.is_stale(&storage, &missing_path).is_err());
         Ok(())
@@ -6010,6 +6090,102 @@ mod cache_tests {
         assert!(meta.is_stale(&storage, &db_path)?);
         // A cached vector set keeps its original identity until reloaded.
         assert_eq!(meta.model_id, "quality");
+        Ok(())
+    }
+
+    #[test]
+    fn vector_temp_filename_recognition_is_narrow() {
+        for filename in [
+            "vector.idx",
+            "vector.fast.idx.tmp",
+            ".vector.idx.a1B2c3.tmp",
+            ".vector.fast.idx.123456.tmp",
+            ".vector.quality.idx.abcdef.tmp",
+        ] {
+            assert!(super::is_vector_cache_filename(Path::new(filename)));
+        }
+        for filename in [
+            ".vector.idx.notes.tmp",
+            ".vector.idx.1234567.tmp",
+            ".vector.idx.12_456.tmp",
+            ".vector.idx.123456.tmp.backup",
+            ".vector.other.idx.123456.tmp",
+            "nested/.vector.idx.123456.tmp",
+        ] {
+            assert!(!super::is_vector_cache_filename(Path::new(filename)));
+        }
+    }
+
+    #[test]
+    fn cache_rejects_same_size_republication_and_model_changes() -> Result<()> {
+        let (_dir, db_path, index_path, storage) = create_storage()?;
+        storage.store_embedding("doc", "tweet", &[1.0, 0.0], None)?;
+        storage.set_embedding_model("default", "old-model")?;
+        let cache = VectorIndexCache::new();
+        let (index, _) = cache.load(&storage, &db_path, &index_path)?;
+        storage.store_embedding("doc", "tweet", &[0.0, 1.0], None)?;
+        assert!(cache.load(&storage, &db_path, &index_path).is_err());
+        assert!(cache.current_meta(&storage, index).is_err());
+
+        let refreshed = VectorIndexCache::new();
+        let (index, _) = refreshed.load(&storage, &db_path, &index_path)?;
+        assert!(index.search_top_k(&[0.0, 1.0], 1, None)[0].score > 0.99);
+        storage.set_embedding_model("default", "new-model-same-dimensions")?;
+        assert!(refreshed.current_meta(&storage, index).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn tier_cache_uses_current_slot_when_file_has_same_count_but_old_vectors() -> Result<()> {
+        use xf::vector::{VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_QUALITY_FILENAME};
+
+        let (_dir, _db_path, index_path, storage) = create_storage()?;
+        for (slot, filename) in [
+            ("fast", VECTOR_INDEX_FAST_FILENAME),
+            ("quality", VECTOR_INDEX_QUALITY_FILENAME),
+        ] {
+            storage.store_embedding_with_model("doc", "tweet", &[1.0, 0.0], None, slot)?;
+            xf::vector::write_vector_index_named(&index_path, &storage, filename, Some(slot))?;
+            storage.store_embedding_with_model("doc", "tweet", &[-1.0, 0.0], None, slot)?;
+
+            let cache = VectorIndexCache::new();
+            let index = match slot {
+                "fast" => cache.load_fast(&storage, &index_path)?,
+                _ => cache.load_quality(&storage, &index_path)?,
+            }
+            .context("current tier should load from SQLite")?;
+            assert!(index.search_top_k(&[1.0, 0.0], 1, None)[0].score < -0.99);
+            storage.store_embedding_with_model("doc", "tweet", &[0.0, 1.0], None, slot)?;
+            assert!(cache.load_tier(&storage, &index_path, slot).is_err());
+            assert!(cache.current_meta(&storage, index).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_detects_equal_count_generation_changes_in_primary_and_tiers() -> Result<()> {
+        use xf::doctor::CheckStatus;
+        use xf::vector::{
+            VECTOR_INDEX_FAST_FILENAME, write_primary_vector_index, write_vector_index_named,
+        };
+
+        let (_dir, _db_path, index_path, storage) = create_storage()?;
+        storage.store_embedding("primary", "tweet", &[1.0, 0.0], None)?;
+        storage.store_embedding_with_model("tier", "tweet", &[1.0, 0.0], None, "fast")?;
+        write_primary_vector_index(&index_path, &storage, "default")?;
+        write_vector_index_named(
+            &index_path,
+            &storage,
+            VECTOR_INDEX_FAST_FILENAME,
+            Some("fast"),
+        )?;
+        storage.store_embedding("primary", "tweet", &[0.0, 1.0], None)?;
+        storage.store_embedding_with_model("tier", "tweet", &[0.0, 1.0], None, "fast")?;
+        let checks = super::check_vector_index_health(&index_path, &storage);
+        assert_eq!(checks[0].status, CheckStatus::Warning);
+        assert!(checks.iter().any(|check| {
+            check.name == "Vector Index (fast tier)" && check.status == CheckStatus::Warning
+        }));
         Ok(())
     }
 
