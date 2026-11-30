@@ -1562,11 +1562,8 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         })
     };
 
-    // Load vector index for semantic/hybrid/two-tier search (cached per process)
-    let vector_index = if matches!(
-        effective_mode,
-        SearchMode::Semantic | SearchMode::Hybrid | SearchMode::TwoTier
-    ) {
+    // Two-tier search opens only the vector files needed for its requested blend.
+    let vector_index = if matches!(effective_mode, SearchMode::Semantic | SearchMode::Hybrid) {
         let index = load_vector_index_cached(&storage, &db_path, &index_path)?;
         if matches!(effective_mode, SearchMode::Semantic)
             && !has_embeddings_for_types(doc_types.as_deref())
@@ -1953,29 +1950,6 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             let two_tier_cfg = &config.semantic.two_tier;
             let effective_dims = config.semantic.effective_dimensions(args.dimensions);
 
-            // Phase 1: Fast semantic search + lexical search → RRF fuse
-            // Try fast index first, fall back to default index
-            let fast_index = VECTOR_INDEX_CACHE.load_fast(&index_path);
-            let use_index = fast_index.or(vector_index);
-
-            // Create fast embedder (hash-based by default)
-            let fast_model = two_tier_cfg
-                .fast_model
-                .as_deref()
-                .or_else(|| config.semantic.effective_model(args.model.as_deref()));
-            let fast_embedder_box: Box<dyn Embedder> = if let Some(model) = fast_model {
-                let registry = ModelRegistry::new();
-                let mut cfg = EmbedderConfig::new(model);
-                cfg.dimensions = effective_dims;
-                cfg.show_progress = false;
-                registry.embedder(&cfg)?
-            } else {
-                // GH #9: resolve from what the index was built with; loud on
-                // any degraded hash fallback.
-                resolve_default_query_embedder(&storage, "two-tier search (fast tier)")
-            };
-            let fast_embedder: &dyn Embedder = fast_embedder_box.as_ref();
-
             let canonical_query = canonicalize_for_embedding(&args.query);
             let base_candidates = hybrid::candidate_count(effective_limit, args.offset)
                 .max(100)
@@ -1994,78 +1968,69 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             // Lexical results
             let lexical_results = run_lexical(candidate_count)?;
 
-            // Fast semantic results
-            let fast_semantic = use_index.map_or_else(Vec::new, |vec_idx| {
-                if canonical_query.is_empty() {
-                    Vec::new()
-                } else if let Ok(query_embedding) =
-                    embed_query(fast_embedder, &canonical_query, effective_dims)
-                {
-                    let type_strs: Option<Vec<&str>> = doc_types
-                        .as_ref()
-                        .map(|types| types.iter().map(|t| t.as_str()).collect());
-                    vec_idx.search_top_k(&query_embedding, candidate_count, type_strs.as_deref())
-                } else {
-                    Vec::new()
+            let type_strs: Option<Vec<&str>> = doc_types
+                .as_ref()
+                .map(|types| types.iter().map(|t| t.as_str()).collect());
+            let search_tier = |index: &VectorIndex, tier: &str, model: Option<&str>| -> Result<_> {
+                if index.is_empty() || canonical_query.is_empty() {
+                    return Ok(Vec::new());
                 }
-            });
+                let dimension = index.dimension();
+                anyhow::ensure!(
+                    effective_dims.is_none_or(|dim| dim == dimension),
+                    "Requested dimensions do not match the {tier} index dimension ({dimension})"
+                );
+                let embedder = xf::embedder_resolution::tier_query_embedder(
+                    &storage,
+                    tier,
+                    model,
+                    config.semantic.effective_model(args.model.as_deref()),
+                    dimension,
+                )?;
+                let query = embed_query(embedder.as_ref(), &canonical_query, Some(dimension))?;
+                anyhow::ensure!(query.len() == dimension, "{tier} query dimension mismatch");
+                Ok(index.search_top_k(&query, candidate_count, type_strs.as_deref()))
+            };
 
-            // Phase 2: Quality refinement (if quality index exists)
-            let quality_index = VECTOR_INDEX_CACHE.load_quality(&index_path);
-
-            let final_semantic_results = if let Some(q_index) = quality_index {
-                // Create quality embedder
-                let quality_model = two_tier_cfg
-                    .quality_model
-                    .as_deref()
-                    .or_else(|| config.semantic.effective_model(args.model.as_deref()));
-                let quality_embedder_box: Box<dyn Embedder> = if let Some(model) = quality_model {
-                    let registry = ModelRegistry::new();
-                    let mut cfg = EmbedderConfig::new(model);
-                    cfg.dimensions = effective_dims;
-                    cfg.show_progress = false;
-                    registry.embedder(&cfg)?
-                } else {
-                    // GH #9: resolve from what the index was built with; loud
-                    // on any degraded hash fallback.
-                    resolve_default_query_embedder(&storage, "two-tier search (quality tier)")
-                };
-                let quality_embedder: &dyn Embedder = quality_embedder_box.as_ref();
-
-                // Quality semantic search
-                let type_strs: Option<Vec<&str>> = doc_types
-                    .as_ref()
-                    .map(|types| types.iter().map(|t| t.as_str()).collect());
-
-                if canonical_query.is_empty() {
-                    fast_semantic
-                } else if let Ok(query_embedding) =
-                    embed_query(quality_embedder, &canonical_query, effective_dims)
-                {
-                    let quality_hits = q_index.search_top_k(
-                        &query_embedding,
-                        candidate_count,
-                        type_strs.as_deref(),
+            let blend = two_tier_cfg.blend_factor;
+            let fast_index = (blend < 1.0)
+                .then(|| VECTOR_INDEX_CACHE.load_fast(&index_path))
+                .flatten()
+                .filter(|idx| !idx.is_empty());
+            let quality_index = (blend > 0.0)
+                .then(|| VECTOR_INDEX_CACHE.load_quality(&index_path))
+                .flatten()
+                .filter(|idx| !idx.is_empty());
+            let final_semantic_results = match (fast_index, quality_index) {
+                (Some(fast), Some(quality)) => {
+                    let mut fast_hits =
+                        search_tier(fast, "fast", two_tier_cfg.fast_model.as_deref())?;
+                    match search_tier(quality, "quality", two_tier_cfg.quality_model.as_deref()) {
+                        Ok(mut quality_hits) => {
+                            hybrid::min_max_normalize(&mut fast_hits);
+                            hybrid::min_max_normalize(&mut quality_hits);
+                            hybrid::blend_two_tier(&fast_hits, &quality_hits, blend)
+                        }
+                        Err(err) => {
+                            warn!("Quality refinement unavailable ({err}); using fast results");
+                            fast_hits
+                        }
+                    }
+                }
+                (Some(fast), None) => search_tier(fast, "fast", two_tier_cfg.fast_model.as_deref())?,
+                (None, Some(quality)) => {
+                    search_tier(quality, "quality", two_tier_cfg.quality_model.as_deref())?
+                }
+                (None, None) if blend <= 0.0 || blend >= 1.0 => {
+                    let tier = if blend <= 0.0 { "fast" } else { "quality" };
+                    anyhow::bail!(
+                        "No {tier} vector index available; build it with 'xf index --two-tier'"
                     );
-
-                    // Normalize and blend fast + quality
-                    let mut fast_normalized = fast_semantic;
-                    let mut quality_normalized = quality_hits;
-                    hybrid::min_max_normalize(&mut fast_normalized);
-                    hybrid::min_max_normalize(&mut quality_normalized);
-
-                    hybrid::blend_two_tier(
-                        &fast_normalized,
-                        &quality_normalized,
-                        two_tier_cfg.blend_factor,
-                    )
-                } else {
-                    warn!("Quality embedding failed; returning Phase 1 results only");
-                    fast_semantic
                 }
-            } else {
-                info!("Quality index not found; returning Phase 1 results only");
-                fast_semantic
+                (None, None) => {
+                    let primary = load_vector_index_cached(&storage, &db_path, &index_path)?;
+                    search_tier(primary, "default", None)?
+                }
             };
 
             // Re-fuse with lexical using the refined semantic results

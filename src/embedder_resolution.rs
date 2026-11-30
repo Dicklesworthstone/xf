@@ -135,8 +135,19 @@ pub fn looks_like_hash_embedding(embedding: &[f32]) -> bool {
 /// logic stays deterministic and testable.
 #[must_use]
 pub fn plan_query_embedder(storage: &Storage, legacy_xf_layout_present: bool) -> QueryEmbedderPlan {
+    plan_for_model(storage, DEFAULT_MODEL_ID, legacy_xf_layout_present)
+}
+
+/// Select a query model for a named vector index. Each pass records its own
+/// model and has its own samples in legacy databases.
+#[must_use]
+fn plan_for_model(
+    storage: &Storage,
+    model_id: &str,
+    legacy_xf_layout_present: bool,
+) -> QueryEmbedderPlan {
     // 1. Authoritative: the embedder recorded when the index was built.
-    if let Ok(Some(recorded)) = storage.get_embedding_model(DEFAULT_MODEL_ID) {
+    if let Ok(Some(recorded)) = storage.get_embedding_model(model_id) {
         let canonical = ModelRegistry::canonical_name(&recorded);
         if canonical == Some(EMBEDDER_HASH_FNV1A_384) {
             return QueryEmbedderPlan::HashIndex { recorded: true };
@@ -155,7 +166,7 @@ pub fn plan_query_embedder(storage: &Storage, legacy_xf_layout_present: bool) ->
 
     // 3. Legacy database: infer the embedder family from the embeddings
     //    themselves.
-    if let Ok(Some(sample)) = storage.sample_embedding(DEFAULT_MODEL_ID) {
+    if let Ok(Some(sample)) = storage.sample_embedding(model_id) {
         if !looks_like_hash_embedding(&sample) {
             if sample.len() == 384 {
                 // Dense 384-dim vectors from the default pipeline can only
@@ -172,6 +183,40 @@ pub fn plan_query_embedder(storage: &Storage, legacy_xf_layout_present: bool) ->
     }
 
     QueryEmbedderPlan::HashIndex { recorded: false }
+}
+
+/// Load the query embedder for a particular tier, at the dimension actually
+/// stored in its vector file. Never score a tier with another model's vectors.
+pub fn tier_query_embedder(
+    storage: &Storage,
+    model_id: &str,
+    configured: Option<&str>,
+    shared_fallback: Option<&str>,
+    dimension: usize,
+) -> anyhow::Result<Box<dyn Embedder>> {
+    let recorded = storage.get_embedding_model(model_id)?;
+    if let (Some(model), Some(index_model)) = (configured, recorded.as_deref()) {
+        anyhow::ensure!(
+            ModelRegistry::canonical_name(model).unwrap_or(model)
+                == ModelRegistry::canonical_name(index_model).unwrap_or(index_model),
+            "Configured model '{model}' differs from the {model_id} index model '{index_model}'"
+        );
+    }
+    let model = if let Some(model) = configured.or(recorded.as_deref()).or(shared_fallback) {
+        model.to_owned()
+    } else {
+        match plan_for_model(storage, model_id, false) {
+            QueryEmbedderPlan::HashIndex { .. } => EMBEDDER_HASH_FNV1A_384.to_owned(),
+            QueryEmbedderPlan::LoadModel { model, .. } => model,
+            _ => anyhow::bail!(
+                "Cannot determine the model for the {model_id} index; configure its query model or re-index"
+            ),
+        }
+    };
+    let mut cfg = EmbedderConfig::new(model);
+    cfg.dimensions = Some(dimension);
+    cfg.show_progress = false;
+    Ok(ModelRegistry::new().embedder(&cfg)?)
 }
 
 /// Resolve the default query embedder for search.
@@ -338,6 +383,31 @@ mod tests {
             .unwrap();
         let plan = plan_query_embedder(&storage, false);
         assert_eq!(plan, QueryEmbedderPlan::HashIndex { recorded: true });
+    }
+
+    #[test]
+    fn tier_model_must_match_its_own_record_even_when_dimensions_match() {
+        let (_dir, storage) = temp_storage();
+        storage
+            .set_embedding_model(DEFAULT_MODEL_ID, EMBEDDER_MINILM_L6_V2)
+            .unwrap();
+        storage
+            .set_embedding_model("fast", EMBEDDER_HASH_FNV1A_384)
+            .unwrap();
+        storage
+            .set_embedding_model("quality", EMBEDDER_MINILM_L6_V2)
+            .unwrap();
+        assert_eq!(
+            tier_query_embedder(&storage, "fast", None, Some(EMBEDDER_MINILM_L6_V2), 384)
+                .unwrap()
+                .id(),
+            "fnv1a-384"
+        );
+        assert!(tier_query_embedder(&storage, "fast", Some("hash"), None, 384).is_ok());
+        let error = tier_query_embedder(&storage, "quality", Some("hash"), None, 384)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("differs from the quality index model"));
     }
 
     #[test]

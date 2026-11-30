@@ -643,6 +643,83 @@ fn create_indexed_archive() -> (TempDir, TempDir, PathBuf, PathBuf) {
 }
 
 #[test]
+fn two_tier_search_runs_only_the_requested_vector_pass() {
+    use xf::vector::{
+        VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_QUALITY_FILENAME, write_vector_index_named,
+    };
+
+    let (_archive, path) = create_minimal_archive();
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    xf_cmd()
+        .arg("index")
+        .arg(path)
+        .arg("--db")
+        .arg(&db)
+        .arg("--index")
+        .arg(&index)
+        .arg("--no-embeddings")
+        .assert()
+        .success();
+
+    let store = Storage::open(&db).unwrap();
+    let query = "unmatchedsemanticquery";
+    let vector = HashEmbedder::default().embed(query).unwrap();
+    for (tier, file, id) in [
+        ("fast", VECTOR_INDEX_FAST_FILENAME, "1234567890123456790"),
+        (
+            "quality",
+            VECTOR_INDEX_QUALITY_FILENAME,
+            "1234567890123456791",
+        ),
+    ] {
+        store
+            .store_embedding_with_model(id, "tweet", &vector, None, tier)
+            .unwrap();
+        store.set_embedding_model(tier, "hash-fnv1a-384").unwrap();
+        write_vector_index_named(&index, &store, file, Some(tier)).unwrap();
+    }
+    let search = |flag: &str, disabled_model: &str| {
+        let output = xf_cmd()
+            .args(["search", query, "--format", "json", "--no-daemon", flag])
+            .arg("--db")
+            .arg(&db)
+            .arg("--index")
+            .arg(&index)
+            .env(disabled_model, "invalid-unused-model")
+            .output()
+            .unwrap();
+        parse_search_results(&output)
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        search("--fast-only", "XF_TWO_TIER_QUALITY_MODEL"),
+        ["1234567890123456790"]
+    );
+    assert_eq!(
+        search("--quality-only", "XF_TWO_TIER_FAST_MODEL"),
+        ["1234567890123456791"]
+    );
+    fs::rename(
+        index.join(VECTOR_INDEX_QUALITY_FILENAME),
+        dir.path().join("quality.bak"),
+    )
+    .unwrap();
+    xf_cmd()
+        .args(["search", query, "--quality-only", "--no-daemon"])
+        .arg("--db")
+        .arg(&db)
+        .arg("--index")
+        .arg(&index)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("No quality vector index"));
+}
+
+#[test]
 fn test_search_basic_query() {
     test_log!("Starting test_search_basic_query");
     let start = Instant::now();
