@@ -363,6 +363,24 @@ impl SearchEngine {
         self.index_path.as_deref()
     }
 
+    /// Account ID published with the indexed documents. Older indexes have no payload.
+    pub fn account_id(&self) -> Result<Option<String>> {
+        Ok(self.index.load_metas()?.payload)
+    }
+
+    /// Check ownership before combining search hits with records from SQLite.
+    pub fn check_database_account(&self, storage: &Storage) -> Result<()> {
+        if let Some(owner) = self.account_id()? {
+            anyhow::ensure!(
+                storage
+                    .get_archive_info()?
+                    .is_some_and(|info| info.account_id == owner),
+                "The search index and database belong to different accounts. Check --db and --index."
+            );
+        }
+        Ok(())
+    }
+
     /// Get a writer for indexing.
     ///
     /// # Errors

@@ -2430,6 +2430,30 @@ fn test_index_account_isolation_and_handle_changes() {
     run().failure().stderr(predicate::str::contains(
         "different or unidentified X account",
     ));
+    // A fresh database must not let the second archive take over the first index.
+    let second_db = outputs.path().join("second.db");
+    let second_index = outputs.path().join("second-index");
+    let index_second = |destination: &Path| {
+        xf_cmd()
+            .arg("index")
+            .arg(&path)
+            .arg("--no-embeddings")
+            .arg("--db")
+            .arg(&second_db)
+            .arg("--index")
+            .arg(destination)
+            .assert()
+    };
+    index_second(&index).failure();
+    index_second(&second_index).success();
+    xf_cmd()
+        .args(["search", "rust", "--db"])
+        .arg(&second_db)
+        .arg("--index")
+        .arg(&index)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("different accounts"));
     let storage = Storage::open(&db).unwrap();
     assert_eq!(
         storage.get_archive_info().unwrap().unwrap().account_id,

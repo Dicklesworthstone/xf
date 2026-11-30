@@ -608,7 +608,11 @@ mod tests {
             };
             let mut submitted = Vec::new();
             for slot in slots {
-                submitted.push(storage.upsert_embedding_job(&db_path.to_string_lossy(), slot, 0)?);
+                submitted.push(storage.upsert_embedding_job(
+                    &db_path.to_string_lossy(),
+                    slot,
+                    0,
+                )?);
             }
             worker
                 .process_job(EmbeddingJobConfig {

@@ -1155,6 +1155,20 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     let mut writer = search_engine.writer(buffer_bytes)?;
 
     // Parse and store manifest, account, and profile metadata
+    // Hold the writer lock while checking ownership. Both paths are independently configurable.
+    if let Some(owner) = search_engine.account_id()? {
+        anyhow::ensure!(
+            owner == manifest.account_id,
+            "The search index belongs to a different or unidentified X account. Use separate --db and --index paths."
+        );
+    } else if search_engine.doc_count() > 0 {
+        anyhow::ensure!(
+            storage
+                .get_archive_info()?
+                .is_some_and(|info| info.account_id == manifest.account_id),
+            "Cannot identify the owner of this older search index. Use its original --db or an empty --index directory."
+        );
+    }
     storage.store_archive_info(&manifest)?;
     if let Some(account) = &account {
         storage.store_account(account)?;
@@ -1397,7 +1411,9 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
 
     // Commit search index
     let commit_timer = xf::perf::Timer::start(xf::perf::INDEX_COMMIT);
-    writer.commit()?;
+    let mut commit = writer.prepare_commit()?;
+    commit.set_payload(&manifest.account_id);
+    commit.commit()?;
     let _ = commit_timer.stop();
     search_engine.reload()?;
 
@@ -1577,6 +1593,9 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
 
     let (search_engine, total_indexed_docs) =
         open_lexical_index(&index_path, || storage.indexable_document_count())?;
+    if let Some(engine) = &search_engine {
+        engine.check_database_account(&storage)?;
+    }
 
     // Convert data types to search doc types
     let doc_types: Option<Vec<search::DocType>> = if args.context {
@@ -5065,6 +5084,9 @@ fn cmd_shell(cli: &Cli, args: &cli::ShellArgs, _output: &Output) -> Result<()> {
             + stats.bookmarks_count)
     })?;
 
+    if let Some(engine) = &search {
+        engine.check_database_account(&storage)?;
+    }
     let config = repl::ReplConfig {
         prompt: args.prompt.clone(),
         page_size: args.page_size,
