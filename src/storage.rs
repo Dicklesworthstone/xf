@@ -11,7 +11,7 @@ use crate::{format_bytes_i64, format_number};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tracing::info;
 
@@ -788,7 +788,7 @@ impl Storage {
         Ok(count)
     }
 
-    /// Store DM conversations and messages.
+    /// Store DM conversations and messages, retaining messages from earlier imports.
     ///
     /// # Errors
     ///
@@ -798,6 +798,11 @@ impl Storage {
         let mut message_count = 0;
 
         {
+            let mut affected_conversations: HashSet<String> = conversations
+                .iter()
+                .map(|conv| conv.conversation_id.clone())
+                .collect();
+
             // Collect all message IDs for batch FTS delete
             let all_msg_ids: Vec<&str> = conversations
                 .iter()
@@ -807,6 +812,20 @@ impl Storage {
                 for chunk in all_msg_ids.chunks(SQLITE_BATCH_SIZE) {
                     let placeholders: String =
                         chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                    // An upsert can move a message to a different conversation.
+                    // Its previous parent's summary must also be refreshed.
+                    let previous_sql = format!(
+                        "SELECT DISTINCT conversation_id FROM direct_messages WHERE id IN ({placeholders})"
+                    );
+                    let mut previous_stmt = tx.prepare_cached(&previous_sql)?;
+                    let previous_ids = previous_stmt
+                        .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                            row.get::<_, String>(0)
+                        })?;
+                    for previous_id in previous_ids {
+                        affected_conversations.insert(previous_id?);
+                    }
+
                     let delete_sql = format!("DELETE FROM fts_dms WHERE dm_id IN ({placeholders})");
                     let mut delete_stmt = tx.prepare_cached(&delete_sql)?;
                     delete_stmt.execute(rusqlite::params_from_iter(chunk.iter()))?;
@@ -815,9 +834,31 @@ impl Storage {
 
             let mut conv_stmt = tx.prepare(
                 r"
-                INSERT OR REPLACE INTO dm_conversations
-                (conversation_id, participant_ids, message_count, first_message_at, last_message_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO dm_conversations (conversation_id, participant_ids)
+                VALUES (?, '')
+                ON CONFLICT(conversation_id) DO NOTHING
+                ",
+            )?;
+
+            let mut summary_stmt = tx.prepare(
+                r"
+                UPDATE dm_conversations
+                SET participant_ids = COALESCE((
+                    SELECT group_concat(participant_id, ',')
+                    FROM (
+                        SELECT sender_id AS participant_id
+                        FROM direct_messages WHERE conversation_id = ?1
+                        UNION
+                        SELECT recipient_id AS participant_id
+                        FROM direct_messages WHERE conversation_id = ?1
+                        ORDER BY participant_id
+                    )
+                ), ''),
+                (message_count, first_message_at, last_message_at) = (
+                    SELECT COUNT(*), MIN(created_at), MAX(created_at)
+                    FROM direct_messages WHERE conversation_id = ?1
+                )
+                WHERE conversation_id = ?1
                 ",
             )?;
 
@@ -832,25 +873,8 @@ impl Storage {
             let mut fts_stmt = tx.prepare("INSERT INTO fts_dms (dm_id, text) VALUES (?, ?)")?;
 
             for conv in conversations {
-                // Get participant IDs and date range
-                let mut participant_ids: Vec<&str> = conv
-                    .messages
-                    .iter()
-                    .flat_map(|m| vec![m.sender_id.as_str(), m.recipient_id.as_str()])
-                    .collect();
-                participant_ids.sort_unstable();
-                participant_ids.dedup();
-
-                let first_msg = conv.messages.iter().min_by_key(|m| m.created_at);
-                let last_msg = conv.messages.iter().max_by_key(|m| m.created_at);
-
-                conv_stmt.execute(params![
-                    conv.conversation_id,
-                    participant_ids.join(","),
-                    i64::try_from(conv.messages.len()).unwrap_or(i64::MAX),
-                    first_msg.map(|m| m.created_at.to_rfc3339()),
-                    last_msg.map(|m| m.created_at.to_rfc3339()),
-                ])?;
+                // Ensure the parent exists before inserting messages without replacing it.
+                conv_stmt.execute(params![conv.conversation_id])?;
 
                 for msg in &conv.messages {
                     msg_stmt.execute(params![
@@ -866,6 +890,12 @@ impl Storage {
                     fts_stmt.execute(params![&msg.id, &msg.text])?;
                     message_count += 1;
                 }
+            }
+
+            // A later archive can contain only part of an existing conversation.
+            // Summaries must describe the merged messages, including prior imports.
+            for conversation_id in affected_conversations {
+                summary_stmt.execute(params![conversation_id])?;
             }
         }
         tx.commit()?;
@@ -4062,6 +4092,227 @@ mod tests {
         let stats = storage.get_stats().unwrap();
         assert_eq!(stats.dm_conversations_count, 2);
         assert_eq!(stats.dms_count, 3);
+    }
+
+    #[test]
+    fn test_store_dm_partial_reimport_preserves_merged_summary() {
+        let mut storage = Storage::open_memory().unwrap();
+        let first_time = epoch_utc();
+        let message = |id: &str, sender: &str, day: i64, text: &str| DirectMessage {
+            conversation_id: "group_conv".to_string(),
+            sender_id: sender.to_string(),
+            recipient_id: "group".to_string(),
+            created_at: first_time + Duration::days(day),
+            ..create_test_dm(id, text)
+        };
+
+        storage
+            .store_dm_conversations(&[DmConversation {
+                conversation_id: "group_conv".to_string(),
+                messages: vec![
+                    message("earliest", "alice", 0, "Retained earliest message"),
+                    message("overlap", "bob", 1, "Obsolete wording"),
+                    message("latest", "carol", 4, "Retained latest message"),
+                ],
+            }])
+            .unwrap();
+
+        let partial = [DmConversation {
+            conversation_id: "group_conv".to_string(),
+            messages: vec![
+                message("overlap", "bob", 1, "Replacement wording"),
+                message("added", "dave", 2, "New participant"),
+            ],
+        }];
+
+        // Repeating an overlapping import must not inflate counts or FTS hits.
+        for _ in 0..2 {
+            assert_eq!(storage.store_dm_conversations(&partial).unwrap(), 2);
+            let summaries = storage.get_dm_conversation_summaries(None).unwrap();
+            assert_eq!(summaries.len(), 1);
+            let summary = &summaries[0];
+            assert_eq!(summary.conversation_id, "group_conv");
+            assert_eq!(summary.message_count, 4);
+            assert_eq!(
+                summary.participant_ids.join(","),
+                "alice,bob,carol,dave,group"
+            );
+            assert_eq!(summary.first_message_at, Some(first_time));
+            assert_eq!(
+                summary.last_message_at,
+                Some(first_time + Duration::days(4))
+            );
+
+            assert_eq!(
+                storage
+                    .get_conversation_messages("group_conv")
+                    .unwrap()
+                    .len(),
+                4
+            );
+            assert_eq!(storage.search_dms("retained", 10).unwrap().len(), 2);
+            assert!(storage.search_dms("obsolete", 10).unwrap().is_empty());
+            let updated = storage.search_dms("replacement", 10).unwrap();
+            assert_eq!(updated.len(), 1);
+            assert_eq!(updated[0].id, "overlap");
+        }
+    }
+
+    #[test]
+    fn test_store_dm_reimport_recomputes_summary_after_message_update() {
+        let mut storage = Storage::open_memory().unwrap();
+        let first_time = epoch_utc();
+        let middle_time = first_time + Duration::milliseconds(123);
+        let last_time = middle_time + Duration::nanoseconds(1);
+        let original = DirectMessage {
+            created_at: first_time,
+            ..create_test_dm("updated", "Original message")
+        };
+        let retained = DirectMessage {
+            sender_id: "user3".to_string(),
+            created_at: middle_time,
+            ..create_test_dm("retained", "Retained message")
+        };
+        storage
+            .store_dm_conversations(&[DmConversation {
+                conversation_id: "test_conv".to_string(),
+                messages: vec![original, retained],
+            }])
+            .unwrap();
+
+        // Whole seconds and fractional timestamps have different RFC3339 lengths.
+        let original_summary = storage.get_dm_conversation_summaries(None).unwrap();
+        assert_eq!(original_summary[0].first_message_at, Some(first_time));
+        assert_eq!(original_summary[0].last_message_at, Some(middle_time));
+
+        let corrected = DirectMessage {
+            sender_id: "user4".to_string(),
+            created_at: last_time,
+            ..create_test_dm("updated", "Corrected message")
+        };
+        storage
+            .store_dm_conversations(&[DmConversation {
+                conversation_id: "test_conv".to_string(),
+                messages: vec![corrected],
+            }])
+            .unwrap();
+
+        let summaries = storage.get_dm_conversation_summaries(None).unwrap();
+        let summary = &summaries[0];
+        assert_eq!(summary.message_count, 2);
+        assert_eq!(summary.participant_ids.join(","), "user2,user3,user4");
+        assert_eq!(summary.first_message_at, Some(middle_time));
+        assert_eq!(summary.last_message_at, Some(last_time));
+    }
+
+    #[test]
+    fn test_store_dm_reimport_refreshes_previous_conversation() {
+        let mut storage = Storage::open_memory().unwrap();
+        let moved = create_test_dm("moved", "Moved message");
+        let moved_at = moved.created_at;
+        let retained_at = moved_at + Duration::seconds(1);
+        let retained = DirectMessage {
+            sender_id: "user3".to_string(),
+            created_at: retained_at,
+            ..create_test_dm("retained", "Retained message")
+        };
+        storage
+            .store_dm_conversations(&[DmConversation {
+                conversation_id: "test_conv".to_string(),
+                messages: vec![moved.clone(), retained],
+            }])
+            .unwrap();
+        storage
+            .store_dm_conversations(&[DmConversation {
+                conversation_id: "destination".to_string(),
+                messages: vec![DirectMessage {
+                    conversation_id: "destination".to_string(),
+                    ..moved
+                }],
+            }])
+            .unwrap();
+
+        let summaries = storage.get_dm_conversation_summaries(None).unwrap();
+        assert_eq!(summaries.len(), 2);
+        let previous = summaries
+            .iter()
+            .find(|summary| summary.conversation_id == "test_conv")
+            .unwrap();
+        assert_eq!(previous.message_count, 1);
+        assert_eq!(previous.participant_ids.join(","), "user2,user3");
+        assert_eq!(previous.first_message_at, Some(retained_at));
+        assert_eq!(previous.last_message_at, Some(retained_at));
+
+        let destination = summaries
+            .iter()
+            .find(|summary| summary.conversation_id == "destination")
+            .unwrap();
+        assert_eq!(destination.message_count, 1);
+        assert_eq!(destination.participant_ids.join(","), "user1,user2");
+        assert_eq!(destination.first_message_at, Some(moved_at));
+        assert_eq!(destination.last_message_at, Some(moved_at));
+        assert_eq!(storage.get_all_dms(None).unwrap().len(), 2);
+        let hits = storage.search_dms("moved", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].conversation_id, "destination");
+    }
+
+    #[test]
+    fn test_store_dm_empty_reimport_preserves_existing_summary() {
+        let mut storage = Storage::open_memory().unwrap();
+        assert_eq!(storage.store_dm_conversations(&[]).unwrap(), 0);
+        assert!(
+            storage
+                .get_dm_conversation_summaries(None)
+                .unwrap()
+                .is_empty()
+        );
+
+        let message = create_test_dm("retained", "Retained message");
+        let created_at = message.created_at;
+        storage
+            .store_dm_conversations(&[DmConversation {
+                conversation_id: "test_conv".to_string(),
+                messages: vec![message],
+            }])
+            .unwrap();
+
+        let empty_conversations = [
+            DmConversation {
+                conversation_id: "test_conv".to_string(),
+                messages: vec![],
+            },
+            DmConversation {
+                conversation_id: "empty_conv".to_string(),
+                messages: vec![],
+            },
+        ];
+        assert_eq!(
+            storage
+                .store_dm_conversations(&empty_conversations)
+                .unwrap(),
+            0
+        );
+
+        let summaries = storage.get_dm_conversation_summaries(None).unwrap();
+        assert_eq!(summaries.len(), 2);
+        let existing = summaries
+            .iter()
+            .find(|summary| summary.conversation_id == "test_conv")
+            .unwrap();
+        assert_eq!(existing.message_count, 1);
+        assert_eq!(existing.participant_ids.join(","), "user1,user2");
+        assert_eq!(existing.first_message_at, Some(created_at));
+        assert_eq!(existing.last_message_at, Some(created_at));
+
+        let empty = summaries
+            .iter()
+            .find(|summary| summary.conversation_id == "empty_conv")
+            .unwrap();
+        assert_eq!(empty.message_count, 0);
+        assert!(empty.participant_ids.is_empty());
+        assert!(empty.first_message_at.is_none());
+        assert!(empty.last_message_at.is_none());
     }
 
     #[test]
