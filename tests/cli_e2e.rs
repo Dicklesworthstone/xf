@@ -2104,6 +2104,119 @@ fn test_issue_14_reindex_idempotent_and_doctor_clean() {
     );
 }
 
+#[test]
+fn test_index_partial_archives_preserve_existing_search_results() {
+    let dms = r#"window.YTD.direct_message.part0 = [{"dmConversation": {
+        "conversationId": "alice-bob", "messages": [{"messageCreate": {
+            "id": "dm-old", "senderId": "alice", "recipientId": "bob",
+            "text": "old conversation message", "createdAt": "2025-01-08T12:00:00Z"
+        }}]
+    }}]"#;
+    let (original, original_path) = create_test_archive(
+        Some(SAMPLE_TWEETS),
+        Some(SAMPLE_LIKES),
+        None,
+        None,
+        Some(dms),
+    );
+    fs::write(
+        original.path().join("data/bookmark.js"),
+        r#"window.YTD.bookmark.part0 = [{"bookmark": {"tweetId": "1234567890123456790"}}]"#,
+    )
+    .unwrap();
+    let delta_tweets = r#"window.YTD.tweets.part0 = [
+        {"tweet": {"id_str": "1234567890123456789", "created_at": "Wed Jan 08 12:00:00 +0000 2025",
+            "full_text": "updatedmarker replaces the old text"}},
+        {"tweet": {"id_str": "new-tweet", "created_at": "Fri Jan 10 12:00:00 +0000 2025",
+            "full_text": "new archive addition"}}
+    ]"#;
+    let delta_dms = r#"window.YTD.direct_message.part0 = [{"dmConversation": {
+        "conversationId": "alice-bob", "messages": [{"messageCreate": {
+            "id": "dm-new", "senderId": "bob", "recipientId": "alice",
+            "text": "new conversation message", "createdAt": "2025-01-10T12:00:00Z"
+        }}]
+    }}]"#;
+    // The later export omits likes and bookmarks and contains only some tweets/DMs.
+    let (_delta, delta_path) =
+        create_test_archive(Some(delta_tweets), None, None, None, Some(delta_dms));
+    let output_dir = TempDir::new().unwrap();
+    let db_path = output_dir.path().join("test.db");
+    let index_path = output_dir.path().join("test_index");
+    for archive in [&original_path, &delta_path, &delta_path] {
+        xf_cmd()
+            .arg("index")
+            .arg(archive)
+            .args(["--no-embeddings", "--quiet"])
+            .arg("--db")
+            .arg(&db_path)
+            .arg("--index")
+            .arg(&index_path)
+            .assert()
+            .success();
+    }
+
+    let storage = Storage::open(&db_path).unwrap();
+    let engine = SearchEngine::open(&index_path).unwrap();
+    assert_eq!(
+        engine.doc_count(),
+        9,
+        "Partial reimports must merge without duplicates"
+    );
+    let lookups = [
+        DocLookup {
+            id: "1234567890123456790",
+            doc_type: Some("tweet"),
+        },
+        DocLookup {
+            id: "bm_1234567890123456790",
+            doc_type: Some("bookmark"),
+        },
+        DocLookup {
+            id: "dm-old",
+            doc_type: Some("dm"),
+        },
+        DocLookup {
+            id: "dm-new",
+            doc_type: Some("dm"),
+        },
+        DocLookup {
+            id: "new-tweet",
+            doc_type: Some("tweet"),
+        },
+    ];
+    assert!(
+        engine
+            .get_by_ids(&lookups)
+            .unwrap()
+            .iter()
+            .all(Option::is_some)
+    );
+    let primary = engine.search("", None, 100).unwrap();
+    let fallback = storage.search_fts("", None, 100).unwrap();
+    let keys = |results: Vec<SearchResult>| {
+        results
+            .into_iter()
+            .map(|r| (r.result_type.to_string(), r.id, r.text))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(
+        keys(primary),
+        keys(fallback),
+        "Primary and fallback search must agree"
+    );
+    let updated = engine
+        .search("updatedmarker", Some(&[DocType::Tweet]), 10)
+        .unwrap();
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].id, "1234567890123456789");
+    assert!(
+        engine
+            .search("hello", Some(&[DocType::Tweet]), 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn test_issue_15_broken_pipe_exits_cleanly() {
