@@ -161,13 +161,8 @@ impl EmbeddingWorker {
         let storage = Storage::open(&config.db_path)?;
 
         // Count total documents
-        let total_docs = self.count_documents(&storage)?;
+        let total_docs = storage.embeddable_document_count()?;
         drop(storage); // Release connection
-
-        if total_docs == 0 {
-            info!("No documents to embed for {}", db_path_str);
-            return Ok(());
-        }
 
         // Determine which passes to run
         let is_semantic_model = |m: &str| {
@@ -210,6 +205,10 @@ impl EmbeddingWorker {
             // Create job in database (may already exist from submit)
             let job_id = storage.upsert_embedding_job(&db_path_str, model_id, total_docs)?;
             storage.start_embedding_job(job_id)?;
+            if total_docs == 0 {
+                storage.complete_embedding_job(job_id)?;
+                continue;
+            }
 
             info!(
                 "Processing {} pass (model: {}) for {}",
@@ -247,7 +246,9 @@ impl EmbeddingWorker {
         }
 
         // Write vector indices
-        self.write_vector_indices_sync(&config)?;
+        if total_docs > 0 {
+            self.write_vector_indices_sync(&config)?;
+        }
 
         let elapsed = start.elapsed();
         info!(
@@ -257,35 +258,6 @@ impl EmbeddingWorker {
         );
 
         Ok(())
-    }
-
-    /// Count total embeddable documents.
-    #[allow(clippy::unused_self)]
-    fn count_documents(&self, storage: &Storage) -> anyhow::Result<i64> {
-        let tweets = storage.get_all_tweets(None)?.len();
-        let likes = storage
-            .get_all_likes(None)?
-            .iter()
-            .filter(|l| l.full_text.as_ref().is_some_and(|t| !t.is_empty()))
-            .count();
-        let dms = storage
-            .get_all_dms(None)?
-            .iter()
-            .filter(|d| !d.text.is_empty())
-            .count();
-        let grok = storage
-            .get_all_grok_messages(None)?
-            .iter()
-            .filter(|m| !m.message.is_empty())
-            .count();
-        let bookmarks = storage
-            .get_all_bookmarks(None)?
-            .iter()
-            .filter(|b| b.full_text.as_ref().is_some_and(|t| !t.is_empty()))
-            .count();
-
-        #[allow(clippy::cast_possible_wrap)]
-        Ok((tweets + likes + dms + grok + bookmarks) as i64)
     }
 
     /// Generate embeddings with progress tracking.
@@ -620,6 +592,40 @@ mod tests {
         };
         assert!(config.two_tier);
         assert_eq!(config.fast_model, Some("hash".to_string()));
+    }
+
+    #[tokio::test]
+    async fn empty_jobs_finish_every_submitted_pass() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("archive.db");
+        let storage = Storage::open(&db_path)?;
+        let (worker, _handle) = EmbeddingWorker::new();
+        for two_tier in [false, true] {
+            let slots: &[&str] = if two_tier {
+                &["fast", "quality"]
+            } else {
+                &["default"]
+            };
+            let mut submitted = Vec::new();
+            for slot in slots {
+                submitted.push(storage.upsert_embedding_job(&db_path.to_string_lossy(), slot, 0)?);
+            }
+            worker
+                .process_job(EmbeddingJobConfig {
+                    db_path: db_path.clone(),
+                    index_path: directory.path().join("index"),
+                    two_tier,
+                    fast_model: None,
+                    quality_model: None,
+                })
+                .await?;
+            for id in submitted {
+                let job = storage.get_embedding_job(id)?.unwrap();
+                assert_eq!(job.status, crate::storage::EmbeddingJobStatus::Completed);
+                assert_eq!((job.completed_docs, job.total_docs), (0, 0));
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -1279,6 +1279,24 @@ impl Storage {
         Ok(self.conn.query_row(query, [], |row| row.get(0))?)
     }
 
+    /// Count the documents the embedding worker will visit, before chunking.
+    /// Tweets are always visited, including edits whose new text is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database query fails.
+    pub fn embeddable_document_count(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM tweets)
+                  + (SELECT COUNT(*) FROM likes WHERE full_text != '')
+                  + (SELECT COUNT(*) FROM direct_messages WHERE text != '')
+                  + (SELECT COUNT(*) FROM grok_messages WHERE message != '')
+                  + (SELECT COUNT(*) FROM bookmarks WHERE full_text != '')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Run database health checks for `xf doctor`.
     #[must_use]
     pub fn database_health_checks(&self) -> Vec<HealthCheck> {
@@ -4768,6 +4786,29 @@ mod tests {
         assert_eq!(stats.blocks_count, 1);
         assert_eq!(stats.mutes_count, 1);
         assert_eq!(stats.grok_messages_count, 1);
+    }
+
+    #[test]
+    fn embedding_job_count_includes_bookmarks_and_skips_textless_messages() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        storage.store_bookmarks(&[
+            Bookmark {
+                tweet_id: "one".into(),
+                full_text: Some("saved".into()),
+            },
+            Bookmark {
+                tweet_id: "two".into(),
+                full_text: None,
+            },
+        ])?;
+        assert_eq!(storage.embeddable_document_count()?, 1);
+        storage.store_grok_messages(&[
+            create_test_grok_message("empty", ""),
+            create_test_grok_message("chat", "reply"),
+        ])?;
+        assert_eq!(storage.embeddable_document_count()?, 2);
+        assert_eq!(storage.indexable_document_count()?, 3);
+        Ok(())
     }
 
     #[test]

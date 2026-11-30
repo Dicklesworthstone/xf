@@ -643,7 +643,7 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
             };
 
             // Count documents
-            let doc_count = match count_embeddable_docs(&storage) {
+            let doc_count = match storage.embeddable_document_count() {
                 Ok(count) => count,
                 Err(e) => {
                     return Response::error(
@@ -811,29 +811,6 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
             }
         }
     }
-}
-
-/// Count embeddable documents in storage.
-fn count_embeddable_docs(storage: &crate::storage::Storage) -> anyhow::Result<i64> {
-    let tweets = storage.get_all_tweets(None)?.len();
-    let likes = storage
-        .get_all_likes(None)?
-        .iter()
-        .filter(|l| l.full_text.as_ref().is_some_and(|t| !t.is_empty()))
-        .count();
-    let dms = storage
-        .get_all_dms(None)?
-        .iter()
-        .filter(|d| !d.text.is_empty())
-        .count();
-    let grok = storage
-        .get_all_grok_messages(None)?
-        .iter()
-        .filter(|m| !m.message.is_empty())
-        .count();
-
-    #[allow(clippy::cast_possible_wrap)]
-    Ok((tweets + likes + dms + grok) as i64)
 }
 
 #[cfg(test)]
