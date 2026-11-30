@@ -1152,7 +1152,9 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     let mut tweet_texts: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
 
-    // Index each data type
+    // Merge each data type by document ID, just like SQLite. A later archive
+    // can contain only a subset of earlier records (or omit an optional file).
+    // The index_* methods replace incoming IDs without hiding retained data.
     for data_type in &data_types {
         let item_start = Instant::now();
         match data_type {
@@ -1164,7 +1166,6 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                     tweet_texts.insert(tweet.id.clone(), tweet.full_text.clone());
                 }
                 storage.store_tweets(&tweets)?;
-                search_engine.clear_doc_type(&writer, search::DocType::Tweet);
                 search_engine.index_tweets(&mut writer, &tweets)?;
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
@@ -1188,7 +1189,6 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                     }
                 }
                 storage.store_likes(&likes)?;
-                search_engine.clear_doc_type(&writer, search::DocType::Like);
                 search_engine.index_likes(&mut writer, &likes)?;
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
@@ -1204,7 +1204,6 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                 let convos = parser.parse_direct_messages()?;
                 let msg_count: usize = convos.iter().map(|c| c.messages.len()).sum();
                 storage.store_dm_conversations(&convos)?;
-                search_engine.clear_doc_type(&writer, search::DocType::DirectMessage);
                 search_engine.index_dms(&mut writer, &convos)?;
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
@@ -1220,6 +1219,7 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                 pb.set_message("Grok");
                 let messages = parser.parse_grok_messages()?;
                 storage.store_grok_messages(&messages)?;
+                // Grok storage replaces its auto-incremented rows as a set.
                 search_engine.clear_doc_type(&writer, search::DocType::GrokMessage);
                 search_engine.index_grok_messages(&mut writer, &messages)?;
                 let elapsed = format_duration(item_start.elapsed());
@@ -1241,7 +1241,6 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                 }
                 let bookmarks = parser.parse_bookmarks(&tweet_texts)?;
                 storage.store_bookmarks(&bookmarks)?;
-                search_engine.clear_doc_type(&writer, search::DocType::Bookmark);
                 search_engine.index_bookmarks(&mut writer, &bookmarks)?;
                 let with_text = bookmarks.iter().filter(|b| b.full_text.is_some()).count();
                 let elapsed = format_duration(item_start.elapsed());
