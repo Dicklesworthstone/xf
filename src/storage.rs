@@ -2213,49 +2213,29 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_tweet_thread(&self, id: &str) -> Result<Vec<Tweet>> {
-        // Single recursive CTE query that:
-        // 1. Finds all ancestors of the given tweet (going up the reply chain)
-        // 2. Identifies the root (earliest ancestor)
-        // 3. Finds all descendants from the root (going down)
-        // This eliminates N+1 queries - one query instead of potentially 50+
+        // Follow archived reply edges in both directions. UNION admits each tweet
+        // once, including when malformed data contains a self-reply or cycle.
         let mut stmt = self.conn.prepare(
             r"
-            WITH RECURSIVE
-                -- Find all ancestors by traversing up the reply chain
-                ancestors(id, parent_id, depth) AS (
-                    SELECT id, in_reply_to_status_id, 0
+            WITH RECURSIVE thread_ids(id, parent_id) AS (
+                    SELECT id, in_reply_to_status_id
                     FROM tweets WHERE id = ?1
-                    UNION ALL
-                    SELECT t.id, t.in_reply_to_status_id, a.depth + 1
-                    FROM tweets t
-                    JOIN ancestors a ON t.id = a.parent_id
-                    WHERE a.parent_id IS NOT NULL AND a.parent_id != ''
-                      AND a.depth < 100  -- Prevent infinite loops
-                ),
-                -- The root is the ancestor with no parent in our archive
-                root AS (
-                    SELECT id FROM ancestors
-                    WHERE parent_id IS NULL OR parent_id = ''
-                       OR parent_id NOT IN (SELECT id FROM tweets)
-                    ORDER BY depth DESC
-                    LIMIT 1
-                ),
-                -- Find all descendants from the root
-                thread_ids(id) AS (
-                    SELECT id FROM root
-                    UNION ALL
-                    SELECT t.id
-                    FROM tweets t
-                    JOIN thread_ids ti ON t.in_reply_to_status_id = ti.id
+                    UNION
+                    SELECT parent.id, parent.in_reply_to_status_id
+                    FROM thread_ids ti JOIN tweets parent ON parent.id = ti.parent_id
+                    WHERE ti.parent_id <> ''
+                    UNION
+                    SELECT child.id, child.in_reply_to_status_id
+                    FROM thread_ids ti JOIN tweets child ON child.in_reply_to_status_id = ti.id
                 )
-            SELECT DISTINCT t.id, t.created_at, t.full_text, t.source,
+            SELECT t.id, t.created_at, t.full_text, t.source,
                    t.favorite_count, t.retweet_count, t.lang,
                    t.in_reply_to_status_id, t.in_reply_to_user_id,
                    t.in_reply_to_screen_name, t.is_retweet,
                    t.hashtags_json, t.mentions_json, t.urls_json, t.media_json
             FROM tweets t
             WHERE t.id IN (SELECT id FROM thread_ids)
-            ORDER BY t.created_at ASC
+            ORDER BY t.created_at ASC, t.id ASC
             ",
         )?;
 
@@ -3860,6 +3840,32 @@ mod tests {
         let storage = Storage::open_memory().unwrap();
         let tweet = storage.get_tweet("nonexistent").unwrap();
         assert!(tweet.is_none());
+    }
+
+    #[test]
+    fn thread_lookup_reaches_deep_replies_and_terminates_on_cycles() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut tweets = Vec::new();
+        for n in 0..150 {
+            let mut tweet = create_test_tweet(&n.to_string(), "reply");
+            tweet.in_reply_to_status_id = (n > 0).then(|| (n - 1).to_string());
+            tweets.push(tweet);
+        }
+        let mut sibling = create_test_tweet("sibling", "other branch");
+        sibling.in_reply_to_status_id = Some("0".into());
+        tweets.push(sibling);
+        let mut cycle_a = create_test_tweet("a", "cycle");
+        cycle_a.in_reply_to_status_id = Some("b".into());
+        let mut cycle_b = create_test_tweet("b", "cycle");
+        cycle_b.in_reply_to_status_id = Some("a".into());
+        tweets.extend([cycle_a, cycle_b]);
+        storage.store_tweets(&tweets)?;
+        let thread = storage.get_tweet_thread("149")?;
+        assert_eq!(thread.len(), 151);
+        assert!(thread.iter().any(|t| t.id == "sibling"));
+        assert_eq!(storage.get_tweet_thread("a")?.len(), 2);
+        assert!(storage.get_tweet_thread("missing")?.is_empty());
+        Ok(())
     }
 
     #[test]
