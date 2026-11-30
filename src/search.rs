@@ -257,6 +257,25 @@ impl DocType {
     }
 }
 
+/// Check ownership from the saved schema without opening any segment files.
+///
+/// # Errors
+///
+/// Returns an error if the metadata is unreadable or describes another schema.
+pub fn validate_index_schema(meta_path: &std::path::Path) -> anyhow::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Metadata {
+        schema: Schema,
+    }
+    let metadata: Metadata =
+        serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(meta_path)?))?;
+    anyhow::ensure!(
+        metadata.schema == build_schema(),
+        "Unexpected search index schema"
+    );
+    Ok(())
+}
+
 /// Build the Tantivy schema
 fn build_schema() -> Schema {
     let mut schema_builder = Schema::builder();

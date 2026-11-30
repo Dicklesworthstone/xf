@@ -2750,3 +2750,110 @@ fn test_structured_logging_writes_to_xf_log_file() {
         "existing log entries must be preserved in append mode"
     );
 }
+
+#[test]
+fn force_checks_filters_and_later_parts_before_replacing_existing_data() {
+    let (_archive, archive_path) = create_minimal_archive();
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let run = |args: &[&str]| {
+        xf_cmd()
+            .arg("index")
+            .arg(&archive_path)
+            .arg("--db")
+            .arg(&db)
+            .arg("--index")
+            .arg(&index)
+            .arg("--no-embeddings")
+            .args(args)
+            .assert()
+    };
+    run(&[]).success();
+    fs::write(
+        archive_path.join("data/like-part12.js"),
+        "window.YTD.like.part12 = [",
+    )
+    .unwrap();
+    run(&["--force", "--skip", "all"]).failure();
+    run(&["--force"]).failure();
+    let counts = Storage::open(&db).unwrap().get_all_counts().unwrap();
+    assert_eq!(counts.likes_count, 2);
+    assert_eq!(SearchEngine::open(&index).unwrap().doc_count(), 5);
+
+    // The broken part is outside this selection. A valid force rebuild clears
+    // the previous collection, including data types excluded this time.
+    run(&["--force", "--only", "tweet"]).success();
+    let counts = Storage::open(&db).unwrap().get_all_counts().unwrap();
+    assert_eq!((counts.tweets_count, counts.likes_count), (3, 0));
+    assert_eq!(SearchEngine::open(&index).unwrap().doc_count(), 3);
+}
+
+#[test]
+fn force_refuses_unrelated_databases_and_nonempty_index_directories() {
+    let (_archive, archive_path) = create_minimal_archive();
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let run = |database: &Path, directory: &Path, args: &[&str]| {
+        xf_cmd()
+            .arg("index")
+            .arg(&archive_path)
+            .arg("--db")
+            .arg(database)
+            .arg("--index")
+            .arg(directory)
+            .arg("--no-embeddings")
+            .args(args)
+            .assert()
+    };
+    run(&db, &index, &[]).success();
+    let unrelated_db = output.path().join("other.db");
+    {
+        let conn = rusqlite::Connection::open(&unrelated_db).unwrap();
+        conn.execute("CREATE TABLE personal_notes (body TEXT)", [])
+            .unwrap();
+    }
+    // The active writer must retain its lock and indexed data.
+    let engine = SearchEngine::open(&index).unwrap();
+    let writer = engine.writer(50_000_000).unwrap();
+    run(&db, &index, &["--force"]).failure();
+    assert_eq!(engine.doc_count(), 5);
+    drop(writer);
+    drop(engine);
+    // A daemon can be writing embeddings without holding a Tantivy lock.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    run(&db, &index, &["--force"]).failure();
+    conn.execute_batch("ROLLBACK").unwrap();
+    drop(conn);
+    assert_eq!(
+        Storage::open(&db)
+            .unwrap()
+            .get_all_counts()
+            .unwrap()
+            .tweets_count,
+        3
+    );
+    assert_eq!(SearchEngine::open(&index).unwrap().doc_count(), 5);
+    let original = fs::read(&unrelated_db).unwrap();
+    run(&unrelated_db, &index, &["--force"]).failure();
+    assert_eq!(fs::read(&unrelated_db).unwrap(), original);
+    assert_eq!(SearchEngine::open(&index).unwrap().doc_count(), 5);
+
+    for directory in [output.path().join("unrelated"), index] {
+        fs::create_dir_all(directory.join("personal")).unwrap();
+        let note = directory.join("personal/notes");
+        fs::write(&note, "keep this").unwrap();
+        run(&db, &directory, &["--force"]).failure();
+        assert_eq!(fs::read_to_string(&note).unwrap(), "keep this");
+        assert_eq!(
+            Storage::open(&db)
+                .unwrap()
+                .get_all_counts()
+                .unwrap()
+                .tweets_count,
+            3
+        );
+    }
+}

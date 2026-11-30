@@ -1024,6 +1024,164 @@ fn unpack_index_data(zip_path: &Path) -> Result<tempfile::TempDir> {
     Ok(staging)
 }
 
+fn preflight_force_inputs(parser: &ArchiveParser, selected: &[DataType]) -> Result<()> {
+    // Keep only one type in memory at a time, even on a large multipart archive.
+    for kind in selected {
+        match kind {
+            DataType::Tweet => drop(parser.parse_tweets()?),
+            DataType::Like => drop(parser.parse_likes()?),
+            DataType::Dm => drop(parser.parse_direct_messages()?),
+            DataType::Grok => drop(parser.parse_grok_messages()?),
+            DataType::Bookmark => drop(parser.parse_bookmarks(&HashMap::new())?),
+            DataType::Follower => drop(parser.parse_followers()?),
+            DataType::Following => drop(parser.parse_following()?),
+            DataType::Block => drop(parser.parse_blocks()?),
+            DataType::Mute => drop(parser.parse_mutes()?),
+            DataType::All => unreachable!("all is expanded before indexing"),
+        }
+    }
+    Ok(())
+}
+
+/// Check every destination before clearing either one. A force rebuild may be
+/// pointed at arbitrary user paths through the CLI or configuration.
+fn validate_force_database(path: &Path) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(
+        metadata.is_file(),
+        "Refusing to replace non-file database path {}",
+        path.display()
+    );
+    if metadata.len() == 0 {
+        // SQLite can initialize a pre-created empty file in place.
+        return Ok(false);
+    }
+    let check = || -> Result<()> {
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let version: String = conn.query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(version.parse::<u32>()? > 0, "Missing xf schema version");
+        conn.prepare("SELECT account_id, username FROM archive_info LIMIT 0")?;
+        conn.prepare("SELECT id, full_text FROM tweets LIMIT 0")?;
+        Ok(())
+    };
+    check().with_context(|| {
+        format!(
+            "Refusing to replace unrecognized database {}",
+            path.display()
+        )
+    })?;
+    Ok(true)
+}
+
+fn remove_force_database(path: &Path) -> Result<()> {
+    let check = || -> Result<()> {
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        conn.busy_timeout(Duration::ZERO)?;
+        // Checkpoint committed WAL frames and require exclusive access before
+        // removing a database that a background embedding worker may be using.
+        conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE")?;
+        let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+        anyhow::ensure!(mode == "delete", "Could not leave WAL journal mode");
+        conn.execute_batch("BEGIN EXCLUSIVE; COMMIT;")?;
+        Ok(())
+    };
+    check().with_context(|| {
+        format!(
+            "Cannot exclusively access database {} for rebuilding",
+            path.display()
+        )
+    })?;
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+fn force_index_files(path: &Path) -> Result<Vec<PathBuf>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_dir(),
+            "Refusing to clear non-directory index {}",
+            path.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    }
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if matches!(
+            entry.file_name().to_str(),
+            Some(".tantivy-meta.lock" | ".tantivy-writer.lock")
+        ) {
+            anyhow::ensure!(
+                entry.file_type()?.is_file(),
+                "Expected a regular Tantivy lock file"
+            );
+        } else {
+            entries.push(entry);
+        }
+    }
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let meta_path = path.join("meta.json");
+    let managed_path = path.join(".managed.json");
+    let check = || -> Result<HashSet<PathBuf>> {
+        for metadata in [&meta_path, &managed_path] {
+            anyhow::ensure!(
+                fs::symlink_metadata(metadata)?.is_file(),
+                "Expected a regular index metadata file"
+            );
+        }
+        search::validate_index_schema(&meta_path)?;
+        Ok(serde_json::from_reader(BufReader::new(File::open(
+            &managed_path,
+        )?))?)
+    };
+    let managed = check().with_context(|| {
+        format!(
+            "Refusing to clear unrecognized index directory {}",
+            path.display()
+        )
+    })?;
+    let mut files = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let name = entry.file_name();
+        let name_path = Path::new(&name);
+        let is_metadata = matches!(name.to_str(), Some("meta.json" | ".managed.json"));
+        let is_vector = [
+            xf::vector::VECTOR_INDEX_FILENAME,
+            VECTOR_INDEX_FAST_FILENAME,
+            VECTOR_INDEX_QUALITY_FILENAME,
+        ]
+        .iter()
+        .any(|&file| {
+            name_path == Path::new(file) || name_path == Path::new(&format!("{file}.tmp"))
+        });
+        anyhow::ensure!(
+            entry.file_type()?.is_file()
+                && (is_metadata || is_vector || managed.contains(name_path)),
+            "Refusing to clear index directory containing unrelated entry {}",
+            entry.path().display()
+        );
+        files.push(entry.path());
+    }
+    Ok(files)
+}
+
 #[allow(clippy::too_many_lines)]
 fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     // Use provided path or fall back to config/default
@@ -1116,72 +1274,6 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     let db_path = get_db_path(cli);
     let index_path = get_index_path(cli);
 
-    // Create data directory
-    if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::create_dir_all(&index_path)?;
-
-    // Handle force flag
-    if args.force {
-        if db_path.exists() {
-            std::fs::remove_file(&db_path)?;
-        }
-        if index_path.exists() {
-            std::fs::remove_dir_all(&index_path)?;
-            std::fs::create_dir_all(&index_path)?;
-        }
-        info!("Cleared existing data");
-    }
-
-    let index_timer = xf::perf::Timer::start(xf::perf::INDEX_FULL);
-
-    output.print("[bold cyan]Indexing X data archive...[/]");
-    output.print(&format!("  Archive: {}", raw_archive_path.display()));
-    output.print(&format!("  Database: {}", db_path.display()));
-    output.print(&format!("  Index: {}", index_path.display()));
-    output.print("");
-
-    // Open storage and search engine
-    let storage_timer = xf::perf::Timer::start(xf::perf::STORAGE_OPEN);
-    let mut storage = Storage::open(&db_path)?;
-    let _ = storage_timer.stop();
-    let search_engine = SearchEngine::open(&index_path)?;
-    let buffer_bytes = config
-        .indexing
-        .buffer_size_mb
-        .max(15)
-        .saturating_mul(1_000_000);
-    let mut writer = search_engine.writer(buffer_bytes)?;
-
-    // Parse and store manifest, account, and profile metadata
-    // Hold the writer lock while checking ownership. Both paths are independently configurable.
-    if let Some(owner) = search_engine.account_id()? {
-        anyhow::ensure!(
-            owner == manifest.account_id,
-            "The search index belongs to a different or unidentified X account. Use separate --db and --index paths."
-        );
-    } else if search_engine.doc_count() > 0 {
-        anyhow::ensure!(
-            storage
-                .get_archive_info()?
-                .is_some_and(|info| info.account_id == manifest.account_id),
-            "Cannot identify the owner of this older search index. Use its original --db or an empty --index directory."
-        );
-    }
-    storage.store_archive_info(&manifest)?;
-    if let Some(account) = &account {
-        storage.store_account(account)?;
-    }
-    if let Some(profile) = &profile {
-        storage.store_profile(profile)?;
-    }
-    output.print(&format!(
-        "  [green]✓[/] Archive for @{} ({})",
-        manifest.username,
-        manifest.display_name.as_deref().unwrap_or("Unknown")
-    ));
-
     // Determine what to index
     let mut data_types = args.only.as_ref().map_or_else(
         || {
@@ -1240,6 +1332,84 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
             )
         );
     }
+
+    // Create data directory
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::create_dir_all(&index_path)?;
+
+    if args.force {
+        use tantivy::directory::{Directory, INDEX_WRITER_LOCK, META_LOCK, MmapDirectory};
+        let remove_db = validate_force_database(&db_path)?;
+        // Validate ownership before Tantivy creates any lock files in this directory.
+        let existing = force_index_files(&index_path)?;
+        if remove_db || !existing.is_empty() {
+            preflight_force_inputs(&parser, &data_types)?;
+        }
+        let directory = MmapDirectory::open(&index_path)?;
+        let _writer_lock = directory
+            .acquire_lock(&INDEX_WRITER_LOCK)
+            .context("Cannot rebuild while another index writer is active")?;
+        let _meta_lock = directory.acquire_lock(&META_LOCK)?;
+        // Re-read the file list under the same locks used by writers and readers.
+        let files = force_index_files(&index_path)?;
+        if remove_db {
+            remove_force_database(&db_path)?;
+        }
+        for file in files {
+            fs::remove_file(&file)
+                .with_context(|| format!("Failed to remove index file {}", file.display()))?;
+        }
+    }
+
+    let index_timer = xf::perf::Timer::start(xf::perf::INDEX_FULL);
+
+    output.print("[bold cyan]Indexing X data archive...[/]");
+    output.print(&format!("  Archive: {}", raw_archive_path.display()));
+    output.print(&format!("  Database: {}", db_path.display()));
+    output.print(&format!("  Index: {}", index_path.display()));
+    output.print("");
+
+    // Open storage and search engine
+    let storage_timer = xf::perf::Timer::start(xf::perf::STORAGE_OPEN);
+    let mut storage = Storage::open(&db_path)?;
+    let _ = storage_timer.stop();
+    let search_engine = SearchEngine::open(&index_path)?;
+    let buffer_bytes = config
+        .indexing
+        .buffer_size_mb
+        .max(15)
+        .saturating_mul(1_000_000);
+    let mut writer = search_engine.writer(buffer_bytes)?;
+
+    // Parse and store manifest, account, and profile metadata
+    // Hold the writer lock while checking ownership. Both paths are independently configurable.
+    if let Some(owner) = search_engine.account_id()? {
+        anyhow::ensure!(
+            owner == manifest.account_id,
+            "The search index belongs to a different or unidentified X account. Use separate --db and --index paths."
+        );
+    } else if search_engine.doc_count() > 0 {
+        anyhow::ensure!(
+            storage
+                .get_archive_info()?
+                .is_some_and(|info| info.account_id == manifest.account_id),
+            "Cannot identify the owner of this older search index. Use its original --db or an empty --index directory."
+        );
+    }
+    storage.store_archive_info(&manifest)?;
+    if let Some(account) = &account {
+        storage.store_account(account)?;
+    }
+    if let Some(profile) = &profile {
+        storage.store_profile(profile)?;
+    }
+    output.print(&format!(
+        "  [green]✓[/] Archive for @{} ({})",
+        manifest.username,
+        manifest.display_name.as_deref().unwrap_or("Unknown")
+    ));
 
     // Progress bar (hidden when stdout is non-tty or quiet)
     let mut pb =
