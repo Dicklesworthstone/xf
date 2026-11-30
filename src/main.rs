@@ -1523,24 +1523,6 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
     }
 
     let storage = Storage::open(&db_path)?;
-    let has_tantivy_meta = index_path.join("meta.json").exists();
-    let sql_doc_count =
-        usize::try_from(storage.indexable_document_count().unwrap_or(0)).unwrap_or(0);
-
-    if !has_tantivy_meta && sql_doc_count == 0 {
-        anyhow::bail!(
-            "{}",
-            format_error(
-                "Search index missing",
-                &format!(
-                    "Database exists but search index not found at '{}'.",
-                    index_path.display()
-                ),
-                &["Run 'xf index <archive_path>' to rebuild the search index"],
-            )
-        );
-    }
-
     if args.replies_only && args.no_replies {
         anyhow::bail!(
             "{}",
@@ -1593,31 +1575,8 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         validate_output_fields(fields)?;
     }
 
-    let search_engine = if has_tantivy_meta {
-        match SearchEngine::open(&index_path) {
-            Ok(engine) if engine.doc_count() > 0 || sql_doc_count == 0 => Some(engine),
-            Ok(_) => {
-                info!(
-                    "Tantivy index is empty while SQLite has {sql_doc_count} docs; using SQLite FTS5 fallback"
-                );
-                None
-            }
-            Err(err) => {
-                if sql_doc_count > 0 {
-                    warn!("Failed to open Tantivy index ({err}); falling back to SQLite FTS5");
-                    None
-                } else {
-                    return Err(err);
-                }
-            }
-        }
-    } else {
-        info!(
-            "Tantivy index missing at '{}'; falling back to SQLite FTS5 ({sql_doc_count} docs)",
-            index_path.display()
-        );
-        None
-    };
+    let (search_engine, total_indexed_docs) =
+        open_lexical_index(&index_path, || storage.indexable_document_count())?;
 
     // Convert data types to search doc types
     let doc_types: Option<Vec<search::DocType>> = if args.context {
@@ -1721,9 +1680,6 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
     };
     let needs_full_sort =
         !matches!(args.sort, SortOrder::Relevance) && fast_field_date_order.is_none();
-    let total_indexed_docs = search_engine.as_ref().map_or(sql_doc_count, |se| {
-        usize::try_from(se.doc_count()).unwrap_or(usize::MAX)
-    });
     let max_docs = if needs_post_filter || needs_full_sort {
         total_indexed_docs.max(retrieval_target)
     } else {
@@ -1734,11 +1690,20 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         search_engine.as_ref().map_or_else(
             || storage.search_fts(&args.query, doc_types.as_deref(), fetch_limit),
             |engine| {
-                engine.search_ordered(
+                // Hybrid fusion must rank the unfiltered lexical stream alongside
+                // its semantic candidates before applying the common filters.
+                let (since, until) = if matches!(effective_mode, SearchMode::Lexical) {
+                    (since, until)
+                } else {
+                    (None, None)
+                };
+                engine.search_date_range(
                     &args.query,
                     doc_types.as_deref(),
                     fetch_limit,
                     fast_field_date_order,
+                    since,
+                    until,
                 )
             },
         )
@@ -1807,6 +1772,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             let mut fetch_limit = retrieval_target.min(max_docs);
             loop {
                 let mut batch = run_lexical(fetch_limit)?;
+                let exhausted = search_engine.is_some() && batch.len() < fetch_limit;
                 if needs_post_filter {
                     apply_search_filters(
                         &mut batch,
@@ -1817,7 +1783,9 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     );
                 }
 
-                if (batch.len() >= retrieval_target && !needs_full_sort) || fetch_limit >= max_docs
+                if exhausted
+                    || (batch.len() >= retrieval_target && !needs_full_sort)
+                    || fetch_limit >= max_docs
                 {
                     break batch;
                 }
@@ -2394,6 +2362,50 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
     Ok(())
 }
 
+/// Only count the SQLite corpus when deciding whether to use FTS5. In the
+/// common case the live Tantivy reader already has the exact document count.
+fn open_lexical_index(
+    path: &Path,
+    sqlite_count: impl FnOnce() -> Result<i64>,
+) -> Result<(Option<SearchEngine>, usize)> {
+    let opened = path
+        .join("meta.json")
+        .exists()
+        .then(|| SearchEngine::open(path));
+    if let Some(Ok(ref engine)) = opened {
+        let count = engine.doc_count();
+        if count > 0 {
+            return Ok((
+                opened.transpose()?,
+                usize::try_from(count).unwrap_or(usize::MAX),
+            ));
+        }
+    }
+    let count = usize::try_from(sqlite_count()?)?;
+    if count > 0 {
+        if let Some(Err(err)) = opened {
+            warn!("Failed to open Tantivy index ({err}); falling back to SQLite FTS5");
+        } else {
+            info!("Tantivy index empty or missing; using SQLite FTS5 ({count} documents)");
+        }
+        return Ok((None, count));
+    }
+    match opened {
+        Some(result) => Ok((Some(result?), 0)),
+        None => anyhow::bail!(
+            "{}",
+            format_error(
+                "Search index missing",
+                &format!(
+                    "Database exists but search index not found at '{}'.",
+                    path.display()
+                ),
+                &["Run 'xf index <archive_path>' to rebuild the search index"],
+            )
+        ),
+    }
+}
+
 fn load_vector_index_cached(
     storage: &Storage,
     db_path: &Path,
@@ -2812,6 +2824,37 @@ mod search_filter_tests {
     use super::apply_search_filters;
     use chrono::{TimeZone, Utc};
     use xf::{SearchResult, SearchResultType};
+
+    #[test]
+    fn healthy_lexical_index_avoids_the_sqlite_count() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(super::open_lexical_index(dir.path(), || Ok(0)).is_err());
+        assert!(!dir.path().join("meta.json").exists());
+        let (missing, count) = super::open_lexical_index(dir.path(), || Ok(7)).unwrap();
+        assert!(missing.is_none());
+        assert_eq!(count, 7);
+        let index = super::SearchEngine::open(dir.path()).unwrap();
+        let (fallback, count) = super::open_lexical_index(dir.path(), || Ok(3)).unwrap();
+        assert!(fallback.is_none());
+        assert_eq!(count, 3);
+
+        let mut writer = index.writer(15_000_000).unwrap();
+        index
+            .index_likes(
+                &mut writer,
+                &[xf::model::Like {
+                    tweet_id: "one".into(),
+                    full_text: Some("searchable".into()),
+                    expanded_url: None,
+                }],
+            )
+            .unwrap();
+        writer.commit().unwrap();
+        let (primary, count) =
+            super::open_lexical_index(dir.path(), || panic!("unexpected SQLite count")).unwrap();
+        assert!(primary.is_some());
+        assert_eq!(count, 1);
+    }
 
     fn make_result(
         result_type: SearchResultType,
@@ -5006,60 +5049,21 @@ fn cmd_shell(cli: &Cli, args: &cli::ShellArgs, _output: &Output) -> Result<()> {
     }
 
     let storage = Storage::open(&db_path)?;
-    let stats = storage.get_stats()?;
-    let sql_doc_count = usize::try_from(
-        stats.tweets_count
-            + stats.likes_count
-            + stats.dms_count
-            + stats.grok_messages_count
-            + stats.bookmarks_count,
-    )
-    .unwrap_or(0);
-    let has_tantivy_meta = index_path.join("meta.json").is_file();
-
-    // Check that index exists (unless SQLite has indexed docs for FTS5 fallback)
-    if !has_tantivy_meta && sql_doc_count == 0 {
-        anyhow::bail!(
-            "{}",
-            format_error(
-                "Search index missing",
-                &format!(
-                    "Database exists but search index not found at '{}'.",
-                    index_path.display()
-                ),
-                &["Run 'xf index <archive_path>' to rebuild the search index"],
-            )
-        );
-    }
-
     info!(
         db = %db_path.display(),
         index = %index_path.display(),
         "Starting REPL shell"
     );
 
-    let search = if has_tantivy_meta {
-        match SearchEngine::open(&index_path) {
-            Ok(engine) if engine.doc_count() > 0 || sql_doc_count == 0 => Some(engine),
-            Ok(_) => {
-                info!(
-                    "Tantivy index is empty while SQLite has {sql_doc_count} docs; using SQLite FTS5 fallback in shell"
-                );
-                None
-            }
-            Err(err) if sql_doc_count > 0 => {
-                warn!("Failed to open Tantivy index ({err}); using SQLite FTS5 fallback in shell");
-                None
-            }
-            Err(err) => return Err(err),
-        }
-    } else {
-        info!(
-            "Tantivy index missing at '{}'; using SQLite FTS5 fallback in shell ({sql_doc_count} docs)",
-            index_path.display()
-        );
-        None
-    };
+    let (search, _) = open_lexical_index(&index_path, || {
+        // The shell can browse likes and bookmarks even when they have no text.
+        let stats = storage.get_stats()?;
+        Ok(stats.tweets_count
+            + stats.likes_count
+            + stats.dms_count
+            + stats.grok_messages_count
+            + stats.bookmarks_count)
+    })?;
 
     let config = repl::ReplConfig {
         prompt: args.prompt.clone(),

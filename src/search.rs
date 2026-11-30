@@ -11,10 +11,14 @@ use crate::storage::Storage;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tantivy::collector::TopDocs;
-use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, QueryParser, TermQuery, TermSetQuery};
+use tantivy::query::{
+    AllQuery, BooleanQuery, ConstScoreQuery, EmptyQuery, Occur, Query, QueryParser, RangeQuery,
+    TermQuery, TermSetQuery,
+};
 use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing,
     TextOptions, Value,
@@ -99,6 +103,43 @@ fn build_lookup_query(
     } else {
         Some(Box::new(BooleanQuery::new(subqueries)))
     }
+}
+
+/// Restrict lexical matches using the indexed second-resolution timestamps. The
+/// zero timestamp on undated likes and bookmarks is a placeholder, but a tweet
+/// or message at the Unix epoch is a real dated record.
+fn with_date_filter(
+    query: Box<dyn Query>,
+    created_at_field: Field,
+    type_field: Field,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+) -> Box<dyn Query> {
+    if since.is_none() && until.is_none() {
+        return query;
+    }
+    let first = since.map(|dt| dt.timestamp() + i64::from(dt.timestamp_subsec_nanos() != 0));
+    let last = until.map(|dt| dt.timestamp());
+    if first.zip(last).is_some_and(|(lo, hi)| lo > hi) {
+        return Box::new(EmptyQuery);
+    }
+    let bound = |second| Bound::Included(Term::from_field_i64(created_at_field, second));
+    let range = RangeQuery::new(
+        first.map_or(Bound::Unbounded, bound),
+        last.map_or(Bound::Unbounded, bound),
+    );
+    let undated = TermSetQuery::new(
+        [DocType::Like, DocType::Bookmark]
+            .map(|kind| Term::from_field_text(type_field, kind.as_str())),
+    );
+    Box::new(BooleanQuery::new(vec![
+        (Occur::Must, query),
+        (
+            Occur::Must,
+            Box::new(ConstScoreQuery::new(Box::new(range), 0.0)),
+        ),
+        (Occur::MustNot, Box::new(undated)),
+    ]))
 }
 
 fn doc_to_search_result(
@@ -673,13 +714,31 @@ impl SearchEngine {
     /// # Errors
     ///
     /// Returns an error if the query cannot be parsed or the search fails.
-    #[allow(clippy::too_many_lines)]
     pub fn search_ordered(
         &self,
         query_str: &str,
         doc_types: Option<&[DocType]>,
         limit: usize,
         date_order: Option<tantivy::Order>,
+    ) -> Result<Vec<SearchResult>> {
+        self.search_date_range(query_str, doc_types, limit, date_order, None, None)
+    }
+
+    /// Search an inclusive date range before collecting and highlighting the top hits.
+    /// Supplying either bound excludes likes and bookmarks, which have no timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query cannot be parsed or the search fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn search_date_range(
+        &self,
+        query_str: &str,
+        doc_types: Option<&[DocType]>,
+        limit: usize,
+        date_order: Option<tantivy::Order>,
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
     ) -> Result<Vec<SearchResult>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -734,6 +793,8 @@ impl SearchEngine {
         } else {
             base_query
         };
+
+        let query = with_date_filter(query, created_at_field, type_field, since, until);
 
         // Execute search
         let top_docs: Vec<(f32, tantivy::DocAddress)> = if let Some(order) = date_order {
@@ -1968,6 +2029,70 @@ mod tests {
 
         let results = engine.search("rust", None, 20).unwrap();
         assert_eq!(results.len(), 5);
+    }
+
+    #[test]
+    fn lexical_date_range_preserves_scores_and_limits_only_eligible_hits() {
+        let engine = SearchEngine::open_memory().unwrap();
+        let mut writer = engine.writer(15_000_000).unwrap();
+        let epoch = DateTime::from_timestamp(0, 0).unwrap();
+        let later = DateTime::from_timestamp(5, 0).unwrap();
+        let mut a = create_test_tweet("epoch", "rust in a long sentence");
+        a.created_at = epoch;
+        let mut b = create_test_tweet("later", "rust rust rust");
+        b.created_at = later;
+        engine.index_tweets(&mut writer, &[a, b]).unwrap();
+        engine
+            .index_likes(&mut writer, &[create_test_like("like", Some("rust"))])
+            .unwrap();
+        engine
+            .index_bookmarks(
+                &mut writer,
+                &[Bookmark {
+                    tweet_id: "bookmark".into(),
+                    full_text: Some("rust".into()),
+                }],
+            )
+            .unwrap();
+        writer.commit().unwrap();
+        engine.reload().unwrap();
+
+        let unfiltered = engine.search("rust", None, 10).unwrap();
+        assert_eq!(unfiltered.len(), 4);
+        let eligible = unfiltered.iter().find(|hit| hit.id == "epoch").unwrap();
+        let at_epoch = engine
+            .search_date_range("rust", None, 1, None, None, Some(epoch))
+            .unwrap();
+        assert_eq!(at_epoch.len(), 1);
+        assert_eq!(at_epoch[0].id, eligible.id);
+        assert_eq!(at_epoch[0].score.to_bits(), eligible.score.to_bits());
+        assert_eq!(at_epoch[0].highlights, eligible.highlights);
+
+        let after_epoch = DateTime::from_timestamp(0, 1).unwrap();
+        let hits = engine
+            .search_date_range(
+                "",
+                None,
+                1,
+                Some(tantivy::Order::Asc),
+                Some(after_epoch),
+                Some(later),
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "later");
+        assert!(
+            engine
+                .search_date_range("", None, 10, None, Some(after_epoch), Some(epoch))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            engine
+                .search_date_range("rust", Some(&[DocType::Like]), 10, None, Some(epoch), None)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
