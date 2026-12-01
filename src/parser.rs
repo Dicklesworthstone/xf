@@ -12,9 +12,11 @@ use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::info;
 use walkdir::WalkDir;
+
+const TWEET_STEMS: &[&str] = &["tweets", "tweet", "community-tweet", "community_tweet"];
 
 /// Parser for X archive data
 pub struct ArchiveParser {
@@ -119,7 +121,7 @@ impl ArchiveParser {
         })
     }
 
-    /// Parse all tweets from tweets.js / tweet.js and their numbered parts.
+    /// Parse timeline and Community posts, including numbered archive parts.
     ///
     /// # Errors
     ///
@@ -127,8 +129,17 @@ impl ArchiveParser {
     pub fn parse_tweets(&self) -> Result<Vec<Tweet>> {
         info!("Parsing tweets...");
 
-        let mut tweets = self.parse_records(&["tweets", "tweet"], |item| {
-            let tweet = &item["tweet"];
+        let mut tweets = self.parse_tweet_records()?;
+        let mut seen_ids = HashSet::new();
+        tweets.retain(|tweet| seen_ids.insert(tweet.id.clone()));
+        info!("Parsed {} tweets", tweets.len());
+        Ok(tweets)
+    }
+
+    /// Retain overlapping records so archive diagnostics can detect duplicate IDs.
+    pub(crate) fn parse_tweet_records(&self) -> Result<Vec<Tweet>> {
+        self.parse_records(TWEET_STEMS, |item| {
+            let tweet = item.get("tweet").or_else(|| item.get("communityTweet"))?;
             Some(Tweet {
                 id: tweet["id_str"].as_str()?.to_string(),
                 created_at: tweet["created_at"].as_str().and_then(Self::parse_x_date)?,
@@ -155,14 +166,9 @@ impl ArchiveParser {
                 hashtags: Self::parse_hashtags(&tweet["entities"]["hashtags"]),
                 user_mentions: Self::parse_user_mentions(&tweet["entities"]["user_mentions"]),
                 urls: Self::parse_urls(&tweet["entities"]["urls"]),
-                media: Self::parse_media(&tweet["entities"]["media"]),
+                media: Self::parse_tweet_media(tweet),
             })
-        })?;
-        let mut seen_ids = HashSet::new();
-        tweets.retain(|tweet| seen_ids.insert(tweet.id.clone()));
-
-        info!("Parsed {} tweets", tweets.len());
-        Ok(tweets)
+        })
     }
 
     fn parse_hashtags(value: &Value) -> Vec<String> {
@@ -196,6 +202,22 @@ impl ArchiveParser {
                 })
             })
             .collect()
+    }
+
+    fn parse_tweet_media(tweet: &Value) -> Vec<TweetMedia> {
+        let mut media = Self::parse_media(&tweet["extended_entities"]["media"]);
+        let basic = Self::parse_media(&tweet["entities"]["media"]);
+        if media.is_empty() {
+            return basic;
+        }
+        // The basic list often contains just a photo preview of the first video.
+        // Keep the extended media type and ordering when the IDs overlap.
+        for attachment in basic {
+            if !media.iter().any(|m| m.id == attachment.id) {
+                media.push(attachment);
+            }
+        }
+        media
     }
 
     fn parse_media(value: &Value) -> Vec<TweetMedia> {
@@ -577,12 +599,15 @@ impl ArchiveParser {
         Ok(files)
     }
 
-    /// Process one JSON array at a time, in base-file then numeric part order.
+    pub(crate) fn tweet_files(&self) -> Result<Vec<PathBuf>> {
+        self.data_parts(TWEET_STEMS)
+    }
+
     /// Match only data parts so similarly named media and header files stay out.
-    fn visit_parts(&self, stems: &[&str], mut visit: impl FnMut(&[Value])) -> Result<()> {
+    fn data_parts(&self, stems: &[&str]) -> Result<Vec<PathBuf>> {
         let dir = self.archive_path.join("data");
         let entries = match std::fs::read_dir(&dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             result => result.with_context(|| format!("Failed to list {}", dir.display()))?,
         };
         let mut parts = Vec::new();
@@ -624,7 +649,12 @@ impl ArchiveParser {
             }
         }
         parts.sort_unstable();
-        for (_, _, path) in parts {
+        Ok(parts.into_iter().map(|(_, _, path)| path).collect())
+    }
+
+    /// Process one JSON array at a time, in base-file then numeric part order.
+    fn visit_parts(&self, stems: &[&str], mut visit: impl FnMut(&[Value])) -> Result<()> {
+        for path in self.data_parts(stems)? {
             let content = std::fs::read_to_string(&path)
                 .with_context(|| format!("Failed to read {}", path.display()))?;
             let data = self
@@ -659,6 +689,53 @@ mod tests {
 
     fn write_part(dir: &Path, name: &str, data: &Value) {
         std::fs::write(dir.join(name), format!("window.YTD.test.part0 = {data};")).unwrap();
+    }
+
+    #[test]
+    fn community_parts_join_timeline_posts_and_preserve_extended_media() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let post = |id: &str, text: &str| {
+            serde_json::json!({
+                "id_str": id, "full_text": text, "created_at": "Fri Jan 09 15:12:21 +0000 2026"
+            })
+        };
+        let mut community = post("2", "community discussion");
+        let attachment = |id: &str, kind: &str| serde_json::json!({"id_str": id, "type": kind, "media_url_https": "https://example.com/media"});
+        community["entities"] = serde_json::json!({"media": [attachment("1", "photo")]});
+        community["extended_entities"] =
+            serde_json::json!({"media": [attachment("1", "video"), attachment("2", "photo")]});
+        write_part(
+            &data,
+            "tweets.js",
+            &serde_json::json!([{"tweet": post("1", "timeline")}]),
+        );
+        write_part(
+            &data,
+            "community-tweet-part2.js",
+            &serde_json::json!([{"tweet": post("1", "duplicate")}, {"tweet": community}]),
+        );
+        write_part(
+            &data,
+            "community_tweet.js",
+            &serde_json::json!([{"communityTweet": post("3", "older archive")}]),
+        );
+        write_part(
+            &data,
+            "community-tweet-headers.js",
+            &serde_json::json!([{"tweet": post("4", "unrelated")}]),
+        );
+
+        let tweets = ArchiveParser::new(archive.path()).parse_tweets().unwrap();
+        assert_eq!(tweets.len(), 3);
+        assert_eq!(tweets[0].full_text, "timeline");
+        assert_eq!(tweets[1].full_text, "community discussion");
+        assert_eq!(tweets[2].id, "3");
+        let media = &tweets[1].media;
+        assert_eq!(media.len(), 2);
+        assert_eq!(media[0].media_type, "video");
+        assert_eq!(media[1].id, "2");
     }
 
     #[test]

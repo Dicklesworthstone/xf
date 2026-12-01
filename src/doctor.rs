@@ -60,7 +60,7 @@ use chrono::{Datelike, Utc};
 use glob::glob;
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tracing::{debug, info, warn};
 
@@ -75,16 +75,6 @@ struct FileRequirement {
 
 /// Expected files in an X archive.
 const ARCHIVE_FILES: &[FileRequirement] = &[
-    FileRequirement {
-        pattern: "data/tweets.js",
-        required: false, // Could be split into parts
-        description: "Main tweets file",
-    },
-    FileRequirement {
-        pattern: "data/tweets-part*.js",
-        required: false, // Alternative to single file
-        description: "Tweets parts",
-    },
     FileRequirement {
         pattern: "data/direct-messages.js",
         required: false,
@@ -137,8 +127,15 @@ const ARCHIVE_FILES: &[FileRequirement] = &[
 /// # Errors
 /// Returns error if glob pattern matching fails.
 pub fn check_required_files(archive_path: &Path) -> crate::Result<Vec<HealthCheck>> {
+    let tweet_files = ArchiveParser::new(archive_path).tweet_files()?;
+    check_required_files_with_tweets(archive_path, &tweet_files)
+}
+
+fn check_required_files_with_tweets(
+    archive_path: &Path,
+    tweet_files: &[PathBuf],
+) -> crate::Result<Vec<HealthCheck>> {
     let mut checks = Vec::new();
-    let mut has_tweets = false;
 
     for req in ARCHIVE_FILES {
         let req_path = Path::new(req.pattern);
@@ -168,10 +165,6 @@ pub fn check_required_files(archive_path: &Path) -> crate::Result<Vec<HealthChec
 
         let exists = !matches.is_empty();
 
-        if req.pattern.contains("tweets") && exists {
-            has_tweets = true;
-        }
-
         let status = if exists {
             CheckStatus::Pass
         } else if req.required {
@@ -198,16 +191,23 @@ pub fn check_required_files(archive_path: &Path) -> crate::Result<Vec<HealthChec
         });
     }
 
-    // Special check: must have at least tweets.js or tweets-part*.js
-    if !has_tweets {
+    if tweet_files.is_empty() {
         checks.push(HealthCheck {
             category: CheckCategory::Archive,
             name: "Tweets data".into(),
             status: CheckStatus::Error,
-            message: "No tweets.js or tweets-part*.js found".into(),
+            message: "No timeline or Community tweet files found".into(),
             suggestion: Some(
                 "Archive must contain tweet data. Check if archive was fully extracted.".into(),
             ),
+        });
+    } else {
+        checks.push(HealthCheck {
+            category: CheckCategory::Archive,
+            name: "Tweets data".into(),
+            status: CheckStatus::Pass,
+            message: format!("Found {} tweet data file(s)", tweet_files.len()),
+            suggestion: None,
         });
     }
 
@@ -219,10 +219,17 @@ pub fn check_required_files(archive_path: &Path) -> crate::Result<Vec<HealthChec
 /// # Errors
 /// Returns error if file reading or parsing fails.
 pub fn check_json_structure(archive_path: &Path) -> crate::Result<Vec<HealthCheck>> {
+    let tweet_files = ArchiveParser::new(archive_path).tweet_files()?;
+    Ok(check_json_structure_with_tweets(archive_path, &tweet_files))
+}
+
+fn check_json_structure_with_tweets(
+    archive_path: &Path,
+    tweet_files: &[PathBuf],
+) -> Vec<HealthCheck> {
     let mut checks = Vec::new();
 
     let files_to_check = [
-        ("data/tweets.js", "Tweets"),
         ("data/like.js", "Likes"),
         ("data/likes.js", "Likes"),
         ("data/direct-messages.js", "DMs"),
@@ -230,13 +237,20 @@ pub fn check_json_structure(archive_path: &Path) -> crate::Result<Vec<HealthChec
         ("data/following.js", "Following"),
     ];
 
-    for (file, label) in files_to_check {
-        let path = archive_path.join(file);
+    let other_files = files_to_check
+        .into_iter()
+        .map(|(file, label)| (archive_path.join(file), label));
+    for (path, label) in tweet_files
+        .iter()
+        .cloned()
+        .map(|path| (path, "Tweets"))
+        .chain(other_files)
+    {
         if !path.exists() {
             continue;
         }
 
-        debug!("Validating JSON structure: {}", file);
+        debug!("Validating JSON structure: {}", path.display());
 
         match validate_js_wrapped_json(&path) {
             Ok((count, warnings)) => {
@@ -254,7 +268,7 @@ pub fn check_json_structure(archive_path: &Path) -> crate::Result<Vec<HealthChec
                 });
             }
             Err(e) => {
-                warn!("Parse error for {}: {}", file, e);
+                warn!("Parse error for {}: {}", path.display(), e);
                 checks.push(HealthCheck {
                     category: CheckCategory::Archive,
                     name: format!("Parse: {label}"),
@@ -266,7 +280,7 @@ pub fn check_json_structure(archive_path: &Path) -> crate::Result<Vec<HealthChec
         }
     }
 
-    Ok(checks)
+    checks
 }
 
 /// Validate a JavaScript-wrapped JSON file and return item count with warnings.
@@ -321,7 +335,7 @@ fn validate_js_wrapped_json(path: &Path) -> crate::Result<(usize, Vec<String>)> 
 pub fn check_duplicate_ids(archive_path: &Path) -> crate::Result<HealthCheck> {
     let parser = ArchiveParser::new(archive_path);
     let start = Instant::now();
-    let tweets = parser.parse_tweets()?;
+    let tweets = parser.parse_tweet_records()?;
     if tweets.len() >= 100_000 {
         info!(
             "Parsed {} tweets for duplicate check in {}ms",
@@ -438,31 +452,22 @@ pub fn check_timestamp_consistency_in_tweets(tweets: &[crate::Tweet]) -> HealthC
 pub fn validate_archive(archive_path: &Path) -> crate::Result<Vec<HealthCheck>> {
     let mut all_checks = Vec::new();
 
-    // File presence checks
-    all_checks.extend(check_required_files(archive_path)?);
+    let parser = ArchiveParser::new(archive_path);
+    let tweet_files = parser.tweet_files()?;
+    all_checks.extend(check_required_files_with_tweets(
+        archive_path,
+        &tweet_files,
+    )?);
+    all_checks.extend(check_json_structure_with_tweets(archive_path, &tweet_files));
 
-    // JSON structure validation
-    all_checks.extend(check_json_structure(archive_path)?);
-
-    // Duplicate ID and timestamp checks (only if tweets exist)
-    // Parse tweets ONCE and run both checks on the same data
-    let tweets_path = archive_path.join("data/tweets.js");
-
-    let data_dir = archive_path.join("data");
-    let escaped_dir = glob::Pattern::escape(data_dir.to_string_lossy().as_ref());
-    let pattern = format!(
-        "{}{}{}",
-        escaped_dir,
-        std::path::MAIN_SEPARATOR,
-        "tweets-part*.js"
-    );
-
-    let has_tweets = tweets_path.exists() || glob(&pattern).is_ok_and(|mut g| g.next().is_some());
-
-    if has_tweets {
-        let parser = ArchiveParser::new(archive_path);
+    // Keep the per-file diagnostic when a part is corrupt. Attempting to
+    // parse that same part again would return early and discard all checks.
+    let tweet_parse_failed = all_checks
+        .iter()
+        .any(|check| check.name == "Parse: Tweets" && check.status == CheckStatus::Error);
+    if !tweet_files.is_empty() && !tweet_parse_failed {
         let start = Instant::now();
-        let tweets = parser.parse_tweets()?;
+        let tweets = parser.parse_tweet_records()?;
         if tweets.len() >= 100_000 {
             info!(
                 "Parsed {} tweets for validation checks in {}ms",
@@ -1127,6 +1132,37 @@ mod tests {
             .iter()
             .find(|c| c.name == "Tweets data" && c.status == CheckStatus::Error);
         assert!(tweet_error.is_none(), "Should accept tweet parts");
+    }
+
+    #[test]
+    fn validate_community_only_archive_checks_split_posts_before_deduplication() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let content = r#"window.YTD.community_tweet.part0 = [{"tweet": {
+            "id_str":"7","full_text":"community","created_at":"Fri Jan 09 15:12:21 +0000 2026"
+        }}];"#;
+        for name in ["community-tweet.js", "community-tweet-part1.js"] {
+            fs::write(data.join(name), content).unwrap();
+        }
+        fs::write(data.join("community-tweet-part-old.js"), "invalid").unwrap();
+        let checks = validate_archive(dir.path()).unwrap();
+        assert!(checks.iter().all(|c| c.status != CheckStatus::Error));
+        assert_eq!(
+            checks.iter().filter(|c| c.name == "Parse: Tweets").count(),
+            2
+        );
+        let duplicate = checks
+            .iter()
+            .find(|c| c.name == "Duplicate Tweet IDs")
+            .unwrap();
+        assert_eq!(duplicate.status, CheckStatus::Warning);
+        assert_eq!(duplicate.suggestion.as_deref(), Some("Duplicate IDs: 7"));
+        fs::write(data.join("community-tweet-part1.js"), "invalid").unwrap();
+        let checks = validate_archive(dir.path()).unwrap();
+        assert!(checks.iter().any(|c| {
+            c.status == CheckStatus::Error && c.message.contains("community-tweet-part1.js")
+        }));
     }
 
     // ======================== JSON Validation Tests ========================
