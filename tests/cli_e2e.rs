@@ -2258,6 +2258,60 @@ fn test_primary_embedding_slot_controls_files_fallback_and_repair() {
     assert_selected("1234567890123456789");
 }
 
+// XDG_CONFIG_HOME isolates the persisted score threshold for this CLI run.
+#[cfg(target_os = "linux")]
+#[test]
+fn date_sort_applies_min_score_before_limiting() {
+    let tweets = r#"window.YTD.tweets.part0 = [
+        {"tweet":{"id_str":"101","created_at":"Wed Jan 08 12:00:00 +0000 2025","full_text":"needle once among many other unrelated words"}},
+        {"tweet":{"id_str":"102","created_at":"Thu Jan 09 12:00:00 +0000 2025","full_text":"needle needle needle needle"}}
+    ]"#;
+    let (_archive, archive_path) = create_test_archive(Some(tweets), None, None, None, None);
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    let command = || xf_cmd_with_isolated_models(&db, &index);
+    command()
+        .args(["index", "--no-embeddings"])
+        .arg(archive_path)
+        .assert()
+        .success();
+
+    let search = |sort, limit| {
+        let output = command()
+            .args([
+                "search",
+                "text:needle",
+                "--mode",
+                "lexical",
+                "--sort",
+                sort,
+                "--limit",
+                limit,
+                "--format",
+                "json",
+                "--quiet",
+            ])
+            .output()
+            .unwrap();
+        parse_search_results(&output)
+    };
+    let ranked = search("relevance", "2");
+    assert_eq!(ranked.len(), 2);
+    assert_eq!(ranked[0].id, "102");
+    assert!(ranked[0].score > ranked[1].score);
+    let threshold = f32::midpoint(ranked[0].score, ranked[1].score);
+    command()
+        .args(["config", "--set", &format!("search.min_score={threshold}")])
+        .assert()
+        .success();
+
+    let page = search("date", "1");
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, ranked[0].id);
+    assert_eq!(page[0].score.to_bits(), ranked[0].score.to_bits());
+}
+
 #[test]
 fn test_env_limit_and_format_overrides() {
     let (_archive_temp, _output_dir, db_path, index_path) = create_indexed_archive();

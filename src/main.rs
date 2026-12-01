@@ -1911,7 +1911,9 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
     let needs_post_filter =
         since.is_some() || until.is_some() || args.replies_only || args.no_replies;
     let fast_field_date_order = if matches!(effective_mode, SearchMode::Lexical)
-        && !needs_post_filter
+        && !args.replies_only
+        && !args.no_replies
+        && config.search.min_score == 0.0
         && !rerank_enabled
         && search_engine.is_some()
     {

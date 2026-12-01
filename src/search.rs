@@ -15,6 +15,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tantivy::collector::TopDocs;
+use tantivy::collector::sort_key::{SortBySimilarityScore, SortByStaticFastValue};
 use tantivy::query::{
     AllQuery, BooleanQuery, ConstScoreQuery, EmptyQuery, Occur, Query, QueryParser, RangeQuery,
     TermQuery, TermSetQuery,
@@ -753,9 +754,8 @@ impl SearchEngine {
     /// Search the index with optional fast-field date ordering (`created_at`).
     ///
     /// When `date_order` is `Some(tantivy::Order::Asc | tantivy::Order::Desc)`,
-    /// Tantivy's `TopDocs::order_by_fast_field::<i64>` collector is used so
-    /// top-`limit` documents are selected by timestamp across the entire matching
-    /// corpus rather than sorting only the top-BM25 slice.
+    /// the collector selects by timestamp across the matching corpus, breaking
+    /// ties by relevance and retaining the original query score.
     ///
     /// # Errors
     ///
@@ -850,10 +850,16 @@ impl SearchEngine {
             searcher
                 .search(
                     &query,
-                    &TopDocs::with_limit(limit).order_by_fast_field::<i64>(FIELD_CREATED_AT, order),
+                    &TopDocs::with_limit(limit).order_by((
+                        (
+                            SortByStaticFastValue::<i64>::for_field(FIELD_CREATED_AT),
+                            order,
+                        ),
+                        (SortBySimilarityScore, tantivy::Order::Desc),
+                    )),
                 )?
                 .into_iter()
-                .map(|(_ts, addr)| (1.0f32, addr))
+                .map(|((_timestamp, score), addr)| (score, addr))
                 .collect()
         } else {
             searcher.search(&query, &TopDocs::with_limit(limit).order_by_score())?
@@ -2178,6 +2184,39 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn date_sorted_page_breaks_timestamp_ties_by_original_relevance() {
+        let engine = SearchEngine::open_memory().unwrap();
+        let mut writer = engine.writer(15_000_000).unwrap();
+        let timestamp = DateTime::from_timestamp(5, 0).unwrap();
+        let mut low = create_test_tweet("low", "rust mentioned once in a long sentence");
+        low.created_at = timestamp;
+        let mut high = create_test_tweet("high", "rust rust rust rust");
+        high.created_at = timestamp;
+        engine.index_tweets(&mut writer, &[low, high]).unwrap();
+        writer.commit().unwrap();
+        engine.reload().unwrap();
+
+        let ranked = engine.search("rust", None, 2).unwrap();
+        assert_eq!(ranked[0].id, "high");
+        assert!(ranked[0].score > ranked[1].score);
+        for order in [tantivy::Order::Asc, tantivy::Order::Desc] {
+            let page = engine
+                .search_date_range(
+                    "rust",
+                    None,
+                    1,
+                    Some(order),
+                    Some(timestamp),
+                    Some(timestamp),
+                )
+                .unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].id, ranked[0].id);
+            assert_eq!(page[0].score.to_bits(), ranked[0].score.to_bits());
+        }
     }
 
     #[test]
