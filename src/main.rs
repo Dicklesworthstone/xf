@@ -1472,9 +1472,9 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     let mut pb =
         xf::progress::ProgressIndicator::new_bar(data_types.len() as u64, "indexing", output);
 
-    // Tweet text lookup for cross-referencing (used by bookmarks)
-    let mut tweet_texts: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    // Bookmarks contain IDs. Persist any selected text sources first, regardless
+    // of the order in which the user supplied --only.
+    data_types.sort_by_key(|kind| matches!(kind, DataType::Bookmark));
 
     // Merge each data type by document ID, just like SQLite. A later archive
     // can contain only a subset of earlier records (or omit an optional file).
@@ -1485,10 +1485,6 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
             DataType::Tweet => {
                 pb.set_message("tweets");
                 let tweets = parser.parse_tweets()?;
-                // Build tweet text lookup for bookmark cross-referencing
-                for tweet in &tweets {
-                    tweet_texts.insert(tweet.id.clone(), tweet.full_text.clone());
-                }
                 storage.store_tweets(&tweets)?;
                 search_engine.index_tweets(&mut writer, &tweets)?;
                 let elapsed = format_duration(item_start.elapsed());
@@ -1503,15 +1499,6 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
             DataType::Like => {
                 pb.set_message("likes");
                 let likes = parser.parse_likes()?;
-                for like in &likes {
-                    if let Some(ref text) = like.full_text {
-                        if !text.is_empty() {
-                            tweet_texts
-                                .entry(like.tweet_id.clone())
-                                .or_insert_with(|| text.clone());
-                        }
-                    }
-                }
                 storage.store_likes(&likes)?;
                 search_engine.index_likes(&mut writer, &likes)?;
                 let elapsed = format_duration(item_start.elapsed());
@@ -1555,13 +1542,8 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
             }
             DataType::Bookmark => {
                 pb.set_message("bookmarks");
-                // Supplement in-memory tweet_texts with any previously stored tweets/likes in SQLite
-                if let Ok(stored_texts) = storage.load_tweet_text_lookup() {
-                    for (id, text) in stored_texts {
-                        tweet_texts.entry(id).or_insert(text);
-                    }
-                }
-                let bookmarks = parser.parse_bookmarks(&tweet_texts)?;
+                let mut bookmarks = parser.parse_bookmarks(&HashMap::new())?;
+                storage.hydrate_bookmarks(&mut bookmarks)?;
                 storage.store_bookmarks(&bookmarks)?;
                 search_engine.index_bookmarks(&mut writer, &bookmarks)?;
                 let with_text = bookmarks.iter().filter(|b| b.full_text.is_some()).count();

@@ -2258,6 +2258,38 @@ fn test_primary_embedding_slot_controls_files_fallback_and_repair() {
     assert_selected("1234567890123456789");
 }
 
+#[test]
+fn indexing_bookmarks_before_text_sources_resolves_both_tweets_and_likes() {
+    let (_archive, archive_path) = create_minimal_archive();
+    fs::write(
+        archive_path.join("data/bookmark.js"),
+        r#"window.YTD.bookmark.part0 = [
+            {"bookmark":{"tweetId":"1234567890123456789"}},
+            {"bookmark":{"tweetId":"9876543210987654322"}},
+            {"bookmark":{"tweetId":"unavailable"}}
+        ]"#,
+    )
+    .unwrap();
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    xf_cmd_with_isolated_models(&db, &index)
+        .args(["index", "--no-embeddings", "--only", "bookmark,like,tweet"])
+        .arg(&archive_path)
+        .assert()
+        .success();
+
+    let results = xf_cmd_with_isolated_models(&db, &index)
+        .args(["search", "rust", "--types", "bookmark", "--format", "json"])
+        .arg("--quiet")
+        .output()
+        .unwrap();
+    let hits = parse_search_results(&results);
+    let mut ids: Vec<_> = hits.iter().map(|hit| hit.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["bm_1234567890123456789", "bm_9876543210987654322"]);
+}
+
 // XDG_CONFIG_HOME isolates the persisted score threshold for this CLI run.
 #[cfg(target_os = "linux")]
 #[test]

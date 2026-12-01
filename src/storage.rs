@@ -2897,10 +2897,32 @@ impl Storage {
         Ok(bookmarks)
     }
 
+    /// Resolve ID-only bookmarks from the selected account's stored tweets and likes.
+    /// Reuse one indexed lookup per ID without loading unrelated archive text.
+    pub fn hydrate_bookmarks(&self, bookmarks: &mut [Bookmark]) -> Result<()> {
+        if bookmarks.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut lookup = tx.prepare_cached(
+                "SELECT coalesce(
+                    (SELECT nullif(full_text, '') FROM tweets WHERE id = ?1),
+                    (SELECT nullif(full_text, '') FROM likes WHERE tweet_id = ?1),
+                    (SELECT nullif(full_text, '') FROM bookmarks WHERE tweet_id = ?1)
+                )",
+            )?;
+            for bookmark in bookmarks {
+                if bookmark.full_text.is_none() {
+                    bookmark.full_text = lookup.query_row([&bookmark.tweet_id], |row| row.get(0))?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Load a map of `tweet_id -> full_text` from stored tweets and likes.
-    ///
-    /// Used during bookmark indexing so bookmarks can resolve text from both
-    /// authored tweets and liked tweets, even when indexing `--only bookmark`.
     ///
     /// # Errors
     ///
