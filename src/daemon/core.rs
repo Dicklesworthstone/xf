@@ -617,22 +617,17 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
             fast_model,
             quality_model,
         } => {
-            let mut s = state.lock().await;
-            s.touch();
+            let handle = {
+                let mut s = state.lock().await;
+                s.touch();
+                s.worker_handle.clone()
+            };
+            let Some(handle) = handle else {
+                return Response::error(error_codes::INTERNAL, "Embedding worker not available");
+            };
 
-            // Validate paths
-            let db_path = std::path::PathBuf::from(&db_path);
-            let index_path = std::path::PathBuf::from(&index_path);
-
-            if !db_path.exists() {
-                return Response::error(
-                    error_codes::DB_NOT_FOUND,
-                    format!("Database not found: {}", db_path.display()),
-                );
-            }
-
-            // Open storage to count documents and create job entry
-            let storage = match crate::storage::Storage::open(&db_path) {
+            let db_path = PathBuf::from(db_path);
+            let storage = match crate::storage::Storage::open_existing(&db_path) {
                 Ok(s) => s,
                 Err(e) => {
                     return Response::error(
@@ -641,8 +636,6 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
                     );
                 }
             };
-
-            // Count documents
             let doc_count = match storage.embeddable_document_count() {
                 Ok(count) => count,
                 Err(e) => {
@@ -653,58 +646,42 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
                 }
             };
 
-            // Cancel any existing jobs for this database
-            let db_path_str = db_path.to_string_lossy().to_string();
-            if let Err(e) = storage.cancel_embedding_jobs(&db_path_str, None) {
-                tracing::warn!("Failed to cancel existing jobs: {e}");
-            }
-
-            // Create job entries
-            let job_id = if two_tier {
-                // Create fast job entry
-                storage
-                    .upsert_embedding_job(&db_path_str, "fast", doc_count)
-                    .ok();
-                // Create quality job entry (this is the one we return)
-                match storage.upsert_embedding_job(&db_path_str, "quality", doc_count) {
-                    Ok(id) => id,
-                    Err(e) => {
-                        return Response::error(
-                            error_codes::JOB_ERROR,
-                            format!("Failed to create job: {e}"),
-                        );
-                    }
+            // A full or stopped worker must leave the current submission intact.
+            let permit = match handle.try_reserve_submission() {
+                Ok(permit) => permit,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+                    return Response::error(error_codes::OVERLOADED, "Embedding queue is full");
                 }
-            } else {
-                match storage.upsert_embedding_job(&db_path_str, "default", doc_count) {
-                    Ok(id) => id,
-                    Err(e) => {
-                        return Response::error(
-                            error_codes::JOB_ERROR,
-                            format!("Failed to create job: {e}"),
-                        );
-                    }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                    return Response::error(error_codes::JOB_ERROR, "Embedding worker stopped");
                 }
             };
-
-            // Submit to worker
-            if let Some(ref handle) = s.worker_handle {
-                let config = EmbeddingJobConfig {
-                    db_path,
-                    index_path,
-                    two_tier,
-                    fast_model,
-                    quality_model,
-                };
-                if let Err(e) = handle.submit(config).await {
-                    return Response::error(
-                        error_codes::JOB_ERROR,
-                        format!("Failed to submit job: {e}"),
-                    );
-                }
+            let slots: &[&str] = if two_tier {
+                &["fast", "quality"]
             } else {
-                return Response::error(error_codes::INTERNAL, "Embedding worker not available");
-            }
+                &["default"]
+            };
+            let job_ids =
+                match storage.submit_embedding_jobs(&db_path.to_string_lossy(), slots, doc_count) {
+                    Ok(ids) => ids,
+                    Err(e) => {
+                        return Response::error(
+                            error_codes::JOB_ERROR,
+                            format!("Failed to register embedding jobs: {e}"),
+                        );
+                    }
+                };
+            let Some(&job_id) = job_ids.last() else {
+                return Response::error(error_codes::INTERNAL, "Missing registered embedding job");
+            };
+            let config = EmbeddingJobConfig {
+                db_path,
+                index_path: index_path.into(),
+                two_tier,
+                fast_model,
+                quality_model,
+            };
+            handle.enqueue_reserved(permit, config, job_ids);
 
             Response::JobSubmitted {
                 job_id,
@@ -713,12 +690,11 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
         }
 
         Request::EmbeddingJobStatus { db_path } => {
-            let mut s = state.lock().await;
-            s.touch();
+            state.lock().await.touch();
 
             let jobs = match db_path {
                 Some(path) => {
-                    let storage = match crate::storage::Storage::open(&path) {
+                    let storage = match crate::storage::Storage::open_existing(&path) {
                         Ok(s) => s,
                         Err(e) => {
                             return Response::error(
@@ -727,7 +703,7 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
                             );
                         }
                     };
-                    match storage.get_job_status(&path) {
+                    match storage.get_all_jobs() {
                         Ok(jobs) => jobs,
                         Err(e) => {
                             return Response::error(
@@ -773,13 +749,8 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
         }
 
         Request::CancelEmbeddingJob { db_path, model_id } => {
-            let mut s = state.lock().await;
-            s.touch();
-
-            let db_path_buf = std::path::PathBuf::from(&db_path);
-
-            // Cancel in database
-            let storage = match crate::storage::Storage::open(&db_path_buf) {
+            state.lock().await.touch();
+            let storage = match crate::storage::Storage::open_existing(db_path) {
                 Ok(s) => s,
                 Err(e) => {
                     return Response::error(
@@ -789,7 +760,7 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
                 }
             };
 
-            let cancelled = match storage.cancel_embedding_jobs(&db_path, model_id.as_deref()) {
+            let cancelled = match storage.cancel_archive_embedding_jobs(model_id.as_deref()) {
                 Ok(count) => count,
                 Err(e) => {
                     return Response::error(
@@ -798,13 +769,6 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
                     );
                 }
             };
-
-            // Signal worker to cancel
-            if let Some(ref handle) = s.worker_handle {
-                if let Err(e) = handle.cancel(db_path_buf, model_id).await {
-                    tracing::warn!("Failed to signal worker cancellation: {e}");
-                }
-            }
 
             Response::JobCancelled {
                 cancelled_count: cancelled,
@@ -851,6 +815,38 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(10));
         state.touch();
         assert!(state.last_request > before);
+    }
+
+    #[tokio::test]
+    async fn full_queue_preserves_the_current_submission() -> anyhow::Result<()> {
+        use crate::storage::Storage;
+
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("archive.db");
+        let storage = Storage::open(&db)?;
+        let original = storage.upsert_embedding_job(&db.to_string_lossy(), "default", 1)?;
+        let (_worker, handle) = EmbeddingWorker::new();
+        let state = Arc::new(Mutex::new(DaemonState::new(1)));
+        state.lock().await.worker_handle = Some(handle.clone());
+        let mut reservations = Vec::new();
+        while let Ok(permit) = handle.try_reserve_submission() {
+            reservations.push(permit);
+        }
+        let response = handle_request(
+            Request::SubmitEmbeddingJob {
+                db_path: db.to_string_lossy().into_owned(),
+                index_path: dir.path().join("index").to_string_lossy().into_owned(),
+                model_id: "default".into(),
+                two_tier: false,
+                fast_model: None,
+                quality_model: None,
+            },
+            &state,
+        )
+        .await;
+        assert!(matches!(response, Response::Error { code, .. } if code == error_codes::OVERLOADED));
+        assert_eq!(storage.get_embedding_job(original)?.unwrap().status.as_str(), "pending");
+        Ok(())
     }
 
     #[tokio::test]

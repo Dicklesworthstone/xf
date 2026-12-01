@@ -10,7 +10,7 @@ use crate::model::{
 use crate::{format_bytes_i64, format_number};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tracing::info;
@@ -40,6 +40,11 @@ fn parse_rfc3339_opt(value: Option<String>) -> Option<DateTime<Utc>> {
 pub struct Storage {
     conn: Connection,
 }
+
+/// A concurrent write made the staged view of the archive obsolete.
+#[derive(Debug, thiserror::Error)]
+#[error("Archive changed during embedding generation; retry embedding generation")]
+pub(crate) struct EmbeddingSourceChanged;
 
 /// Private, disk-backed work area for one embedding generation.
 /// Dropping it without publication leaves the source slot untouched.
@@ -160,10 +165,29 @@ impl Storage {
     ///
     /// Returns an error if the database cannot be opened or initialized.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
-        let conn = Connection::open(db_path.as_ref()).with_context(|| {
-            format!("Failed to open database at {}", db_path.as_ref().display())
-        })?;
+        let path = db_path.as_ref();
+        let conn = Connection::open(path)
+            .with_context(|| format!("Failed to open database at {}", path.display()))?;
+        Self::initialize(conn)
+    }
 
+    /// Open an existing archive database read/write without creating a missing file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file is missing, cannot be opened or cannot be initialized.
+    pub fn open_existing(db_path: impl AsRef<Path>) -> Result<Self> {
+        let path = db_path.as_ref();
+        anyhow::ensure!(path.is_file(), "Database file not found: {}", path.display());
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("Failed to open database at {}", path.display()))?;
+        Self::initialize(conn)
+    }
+
+    fn initialize(conn: Connection) -> Result<Self> {
         // Set pragmas for performance
         conn.execute_batch(
             "
@@ -425,7 +449,7 @@ impl Storage {
         anyhow::ensure!(
             self.data_version()? == source_data_version
                 && self.get_embedding_generation(model_id)? == source_generation,
-            "Archive changed while preparing embeddings; retry embedding generation"
+            EmbeddingSourceChanged
         );
         Ok(EmbeddingStage {
             source: self,
@@ -444,19 +468,54 @@ impl Storage {
         model_id: &str,
         model_name: &str,
     ) -> Result<()> {
+        self.publish_staged_slot(stage, model_id, model_name, None, || Ok(()))?;
+        Ok(())
+    }
+
+    /// Publish a worker's prepared vectors and finish its exact submission while
+    /// holding the same lock as cancellation and replacement. A stale job skips
+    /// both the slot write and the callback.
+    pub(crate) fn publish_embedding_job_slot(
+        &self,
+        stage: EmbeddingStage<'_>,
+        model_id: &str,
+        model_name: &str,
+        job_id: i64,
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
+        self.publish_staged_slot(stage, model_id, model_name, Some(job_id), publish)
+    }
+
+    fn publish_staged_slot(
+        &self,
+        stage: EmbeddingStage<'_>,
+        model_id: &str,
+        model_name: &str,
+        job_id: Option<i64>,
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
         anyhow::ensure!(
             std::ptr::eq(self, stage.source) && stage.model_id == model_id,
             "Embedding stage belongs to a different storage connection or slot"
         );
         stage.storage.validate_embedding_slot(model_id)?;
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
+        let generation = stage.storage.ensure_embedding_generation(model_id)?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if let Some(id) = job_id {
+            let running: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM embedding_jobs
+                  WHERE id = ? AND model_id = ? AND status = 'in_progress')",
+                params![id, model_id],
+                |row| row.get(0),
+            )?;
+            if !running {
+                return Ok(false);
+            }
+        }
         anyhow::ensure!(
             self.data_version()? == stage.source_data_version
                 && self.get_embedding_generation(model_id)? == stage.source_generation,
-            "Archive changed during embedding generation; retry embedding generation"
+            EmbeddingSourceChanged
         );
         tx.execute(
             "DELETE FROM embeddings WHERE model_id = ?",
@@ -464,9 +523,13 @@ impl Storage {
         )?;
         stage.storage.copy_embedding_slot_into(&tx, model_id)?;
         self.set_meta(&Self::embedding_model_meta_key(model_id), model_name)?;
-        self.invalidate_embedding_generation(model_id)?;
+        self.set_meta(&format!("embedding_generation.{model_id}"), &generation)?;
+        if let Some(id) = job_id {
+            self.complete_embedding_job(id)?;
+        }
+        publish()?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     fn copy_embedding_slot_into(&self, destination: &Connection, model_id: &str) -> Result<()> {
@@ -3805,10 +3868,7 @@ impl Storage {
     // Embedding Job Management
     // =========================================================================
 
-    /// Create or update an embedding job.
-    ///
-    /// Uses UPSERT to handle the case where a job already exists for the same
-    /// (db_path, model_id) pair - in that case, the existing job is reset.
+    /// Replace the current job for a slot and return a fresh submission ID.
     ///
     /// # Errors
     ///
@@ -3819,30 +3879,58 @@ impl Storage {
         model_id: &str,
         total_docs: i64,
     ) -> Result<i64> {
-        let now = Utc::now().to_rfc3339();
-        self.conn.execute(
-            r"
-            INSERT INTO embedding_jobs (db_path, model_id, status, total_docs, completed_docs, created_at)
-            VALUES (?1, ?2, 'pending', ?3, 0, ?4)
-            ON CONFLICT(db_path, model_id) DO UPDATE SET
-                status = 'pending',
-                total_docs = ?3,
-                completed_docs = 0,
-                created_at = ?4,
-                started_at = NULL,
-                completed_at = NULL,
-                error_message = NULL
-            ",
-            params![db_path, model_id, total_docs, now],
-        )?;
-
-        let job_id: i64 = self.conn.query_row(
-            "SELECT id FROM embedding_jobs WHERE db_path = ? AND model_id = ?",
-            params![db_path, model_id],
+        // AUTOINCREMENT prevents a worker holding an old ID from updating or
+        // publishing over a later submission for the same database and slot.
+        Ok(self.conn.query_row(
+            "INSERT OR REPLACE INTO embedding_jobs
+                (db_path, model_id, status, total_docs, completed_docs, created_at)
+             VALUES (?, ?, 'pending', ?, 0, ?) RETURNING id",
+            params![db_path, model_id, total_docs, Utc::now().to_rfc3339()],
             |row| row.get(0),
-        )?;
+        )?)
+    }
 
-        Ok(job_id)
+    /// Enqueue all passes atomically. The returned IDs follow the requested slot
+    /// order. A new submission supersedes earlier work for this database.
+    pub(crate) fn submit_embedding_jobs(
+        &self,
+        db_path: &str,
+        model_ids: &[&str],
+        total_docs: i64,
+    ) -> Result<Vec<i64>> {
+        anyhow::ensure!(!model_ids.is_empty(), "No embedding slots requested");
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.cancel_archive_embedding_jobs(None)?;
+        let mut ids = Vec::with_capacity(model_ids.len());
+        for (index, &model_id) in model_ids.iter().enumerate() {
+            anyhow::ensure!(
+                matches!(model_id, "default" | "fast" | "quality")
+                    && !model_ids[..index].contains(&model_id),
+                "Invalid or duplicate embedding slot {model_id:?}"
+            );
+            ids.push(self.upsert_embedding_job(db_path, model_id, total_docs)?);
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Claim an exact queued pass, refreshing the document count at execution.
+    pub(crate) fn claim_embedding_job(&self, job_id: i64, total_docs: i64) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE embedding_jobs SET status = 'in_progress', started_at = ?, total_docs = ?
+             WHERE id = ? AND status = 'pending'",
+            params![Utc::now().to_rfc3339(), total_docs, job_id],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Check whether a worker still owns a live submission between batches.
+    pub(crate) fn embedding_job_is_running(&self, job_id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM embedding_jobs WHERE id = ? AND status = 'in_progress')",
+            params![job_id],
+            |row| row.get(0),
+        )?)
     }
 
     /// Mark a job as in-progress.
@@ -3853,7 +3941,7 @@ impl Storage {
     pub fn start_embedding_job(&self, job_id: i64) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
-            "UPDATE embedding_jobs SET status = 'in_progress', started_at = ? WHERE id = ?",
+            "UPDATE embedding_jobs SET status = 'in_progress', started_at = ? WHERE id = ? AND status = 'pending'",
             params![now, job_id],
         )?;
         Ok(())
@@ -3866,7 +3954,7 @@ impl Storage {
     /// Returns an error if the database operation fails.
     pub fn update_job_progress(&self, job_id: i64, completed_docs: i64) -> Result<()> {
         self.conn.execute(
-            "UPDATE embedding_jobs SET completed_docs = ? WHERE id = ?",
+            "UPDATE embedding_jobs SET completed_docs = ? WHERE id = ? AND status = 'in_progress'",
             params![completed_docs, job_id],
         )?;
         Ok(())
@@ -3883,7 +3971,7 @@ impl Storage {
             r"
             UPDATE embedding_jobs
             SET status = 'completed', completed_at = ?, completed_docs = total_docs
-            WHERE id = ?
+            WHERE id = ? AND status = 'in_progress'
             ",
             params![now, job_id],
         )?;
@@ -3898,7 +3986,8 @@ impl Storage {
     pub fn fail_embedding_job(&self, job_id: i64, error_message: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
-            "UPDATE embedding_jobs SET status = 'failed', completed_at = ?, error_message = ? WHERE id = ?",
+            "UPDATE embedding_jobs SET status = 'failed', completed_at = ?, error_message = ?
+             WHERE id = ? AND status IN ('pending', 'in_progress')",
             params![now, error_message, job_id],
         )?;
         Ok(())
@@ -4019,28 +4108,31 @@ impl Storage {
     ///
     /// Returns an error if the database operation fails.
     pub fn cancel_embedding_jobs(&self, db_path: &str, model_id: Option<&str>) -> Result<usize> {
-        let now = Utc::now().to_rfc3339();
+        self.cancel_matching_embedding_jobs(Some(db_path), model_id)
+    }
 
-        let count = match model_id {
-            Some(model) => self.conn.execute(
-                r"
-                UPDATE embedding_jobs
-                SET status = 'failed', completed_at = ?, error_message = 'Cancelled'
-                WHERE db_path = ? AND model_id = ? AND status IN ('pending', 'in_progress')
-                ",
-                params![now, db_path, model],
-            )?,
-            None => self.conn.execute(
-                r"
-                UPDATE embedding_jobs
-                SET status = 'failed', completed_at = ?, error_message = 'Cancelled'
-                WHERE db_path = ? AND status IN ('pending', 'in_progress')
-                ",
-                params![now, db_path],
-            )?,
-        };
+    /// Cancel active jobs in this archive, including submissions made through
+    /// different filesystem paths to the same database.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn cancel_archive_embedding_jobs(&self, model_id: Option<&str>) -> Result<usize> {
+        self.cancel_matching_embedding_jobs(None, model_id)
+    }
 
-        Ok(count)
+    fn cancel_matching_embedding_jobs(
+        &self,
+        db_path: Option<&str>,
+        model_id: Option<&str>,
+    ) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE embedding_jobs
+             SET status = 'failed', completed_at = ?1, error_message = 'Cancelled'
+             WHERE status IN ('pending', 'in_progress')
+                AND (?2 IS NULL OR db_path = ?2) AND (?3 IS NULL OR model_id = ?3)",
+            params![Utc::now().to_rfc3339(), db_path, model_id],
+        )?)
     }
 
     /// Get all jobs (for status display).
@@ -5497,6 +5589,17 @@ mod tests {
     }
 
     #[test]
+    fn opening_existing_archive_does_not_create_missing_databases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("archive.db");
+        assert!(Storage::open_existing(&path).is_err());
+        assert!(!path.exists());
+        Storage::open(&path)?.set_meta("check", "persisted")?;
+        assert_eq!(Storage::open_existing(&path)?.get_meta("check")?.as_deref(), Some("persisted"));
+        Ok(())
+    }
+
+    #[test]
     fn test_schema_version() {
         let storage = Storage::open_memory().unwrap();
         let version = storage.get_schema_version().unwrap();
@@ -6530,7 +6633,8 @@ mod tests {
         let job_id2 = storage
             .upsert_embedding_job("/path/to/db", "fast", 2000)
             .unwrap();
-        assert_eq!(job_id1, job_id2); // Same ID
+        assert_ne!(job_id1, job_id2);
+        assert!(storage.get_embedding_job(job_id1).unwrap().is_none());
 
         let job = storage.get_embedding_job(job_id2).unwrap().unwrap();
         assert_eq!(job.status, EmbeddingJobStatus::Pending);
@@ -6552,6 +6656,117 @@ mod tests {
         let job = storage.get_embedding_job(job_id).unwrap().unwrap();
         assert_eq!(job.status, EmbeddingJobStatus::Failed);
         assert_eq!(job.error_message, Some("Disk full".to_string()));
+    }
+
+    #[test]
+    fn cancelled_and_replaced_submissions_cannot_publish_or_change_new_jobs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("jobs.db");
+        let storage = Storage::open(&path)?;
+        let control = Storage::open(&path)?;
+        let db = "archive";
+        let jobs = control.submit_embedding_jobs(db, &["fast", "quality"], 2)?;
+        let (fast, quality) = (jobs[0], jobs[1]);
+        assert!(storage.claim_embedding_job(fast, 2)?);
+        assert!(!storage.claim_embedding_job(fast, 2)?);
+        let stage = storage.stage_embedding_slot("fast", false)?;
+        stage.storage().store_embedding_with_model(
+            "obsolete", "tweet", &[1.0], None, "fast",
+        )?;
+        assert_eq!(control.cancel_embedding_jobs(db, Some("fast"))?, 1);
+        assert!(!storage.embedding_job_is_running(fast)?);
+        assert!(!storage.publish_embedding_job_slot(stage, "fast", "test", fast, || {
+            panic!("cancelled pass tried to install its index")
+        })?);
+        storage.start_embedding_job(fast)?;
+        storage.update_job_progress(fast, 1)?;
+        storage.complete_embedding_job(fast)?;
+        storage.fail_embedding_job(fast, "late failure")?;
+        let stopped = storage.get_embedding_job(fast)?.unwrap();
+        assert_eq!(stopped.error_message.as_deref(), Some("Cancelled"));
+        assert_eq!(stopped.completed_docs, 0);
+        assert_eq!(storage.embedding_count_for_model("fast")?, 0);
+
+        assert!(storage.claim_embedding_job(quality, 2)?);
+        let stage = storage.stage_embedding_slot("quality", false)?;
+        let replacement = control.submit_embedding_jobs(db, &["quality"], 3)?[0];
+        assert_ne!(quality, replacement);
+        assert!(storage.claim_embedding_job(replacement, 3)?);
+        storage.fail_embedding_job(quality, "old submission")?;
+        assert!(!storage.publish_embedding_job_slot(stage, "quality", "test", quality, || {
+            panic!("replaced pass tried to install its index")
+        })?);
+        assert!(storage.embedding_job_is_running(replacement)?);
+        Ok(())
+    }
+
+    #[test]
+    fn job_publication_commits_vectors_generation_pointer_and_status_together() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        storage.set_primary_embedding_model_id("default")?;
+        let id = storage.submit_embedding_jobs("db", &["fast"], 1)?[0];
+        assert!(storage.claim_embedding_job(id, 1)?);
+        for fail in [true, false] {
+            let stage = storage.stage_embedding_slot("fast", false)?;
+            stage.storage().store_embedding_with_model(
+                "tweet-id", "tweet", &[1.0], None, "fast",
+            )?;
+            let generation = stage.storage().ensure_embedding_generation("fast")?;
+            let published = storage.publish_embedding_job_slot(stage, "fast", "test", id, || {
+                storage.set_primary_embedding_model_id("fast")?;
+                anyhow::ensure!(!fail, "simulated cache installation failure");
+                Ok(())
+            });
+            if fail {
+                assert!(published.is_err());
+                assert!(storage.embedding_job_is_running(id)?);
+                assert_eq!(storage.primary_embedding_model_id()?, "default");
+                assert_eq!(storage.embedding_count_for_model("fast")?, 0);
+            } else {
+                assert!(published?);
+                assert_eq!(storage.get_embedding_generation("fast")?, Some(generation));
+                assert_eq!(storage.embedding_count_for_model("fast")?, 1);
+                assert_eq!(storage.primary_embedding_model_id()?, "fast");
+                assert_eq!(storage.get_embedding_job(id)?.unwrap().status, EmbeddingJobStatus::Completed);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_aliases_share_job_ownership_and_scoped_cancellation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("archive.db");
+        let alias = dir.path().join("alias.db");
+        let storage = Storage::open(&path)?;
+        std::os::unix::fs::symlink(&path, &alias)?;
+        let alias_storage = Storage::open(&alias)?;
+        let original = storage.submit_embedding_jobs(path.to_str().unwrap(), &["fast"], 1)?[0];
+        assert!(storage.claim_embedding_job(original, 1)?);
+        let stage = storage.stage_embedding_slot("fast", false)?;
+        let next = alias_storage.submit_embedding_jobs(
+            alias.to_str().unwrap(), &["fast", "quality"], 1,
+        )?;
+        assert!(!storage.publish_embedding_job_slot(stage, "fast", "old", original, || {
+            panic!("superseded alias tried to publish")
+        })?);
+        assert!(alias_storage.claim_embedding_job(next[0], 1)?);
+        assert_eq!(storage.cancel_archive_embedding_jobs(Some("quality"))?, 1);
+        assert!(storage.embedding_job_is_running(next[0])?);
+        assert!(!alias_storage.claim_embedding_job(next[1], 1)?);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_multi_pass_submission_preserves_previous_jobs() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        let old = storage.submit_embedding_jobs("db", &["default"], 1)?[0];
+        assert!(storage.claim_embedding_job(old, 1)?);
+        assert!(storage.submit_embedding_jobs("db", &["fast", "fast"], 2).is_err());
+        assert!(storage.embedding_job_is_running(old)?);
+        assert_eq!(storage.get_job_status("db")?.len(), 1);
+        Ok(())
     }
 
     #[test]
