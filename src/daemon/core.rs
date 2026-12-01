@@ -11,11 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::fs;
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
 use super::models::ModelManager;
@@ -50,6 +49,25 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         let resources = ResourceConfig::default();
 
+        // Use socket path from ResourceConfig if set, otherwise default
+        let socket_path = resources
+            .socket_path
+            .clone()
+            .unwrap_or_else(Self::default_socket_path);
+        let pid_path = Self::pid_path_for_socket(&socket_path);
+
+        Self {
+            socket_path,
+            pid_path,
+            idle_timeout: resources.idle_timeout,
+            max_models: DEFAULT_MAX_MODELS,
+            resources,
+        }
+    }
+}
+
+impl DaemonConfig {
+    fn default_socket_path() -> PathBuf {
         // Get user identifier for unique socket paths (safe alternative to getuid)
         // Sanitize to prevent path traversal attacks via malicious USER env var
         let user_id = std::env::var("USER")
@@ -64,25 +82,30 @@ impl Default for DaemonConfig {
         } else {
             user_id
         };
+        PathBuf::from(format!("/tmp/xf-daemon-{user_id}.sock"))
+    }
 
-        // Use socket path from ResourceConfig if set, otherwise default
-        let socket_path = resources
-            .socket_path
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(format!("/tmp/xf-daemon-{user_id}.sock")));
-        let pid_path = PathBuf::from(format!("/tmp/xf-daemon-{user_id}.pid"));
-
-        Self {
-            socket_path,
-            pid_path,
-            idle_timeout: resources.idle_timeout,
-            max_models: DEFAULT_MAX_MODELS,
-            resources,
+    /// Return the process file for a socket. The standard per-user endpoint
+    /// retains its historical PID path; custom sockets have their own PID files.
+    #[must_use]
+    pub fn pid_path_for_socket(socket: &std::path::Path) -> PathBuf {
+        if socket == Self::default_socket_path() {
+            socket.with_extension("pid")
+        } else {
+            let mut name = socket.as_os_str().to_owned();
+            name.push(".pid");
+            PathBuf::from(name)
         }
     }
-}
 
-impl DaemonConfig {
+    /// Select another socket and its matching PID path.
+    pub fn set_socket_path(&mut self, socket: PathBuf) {
+        if self.socket_path != socket {
+            self.pid_path = Self::pid_path_for_socket(&socket);
+            self.socket_path = socket;
+        }
+    }
+
     /// Create config with custom paths.
     #[must_use]
     pub fn with_paths(socket_path: PathBuf, pid_path: PathBuf) -> Self {
@@ -112,7 +135,7 @@ impl DaemonConfig {
     pub fn with_resources(mut self, resources: ResourceConfig) -> Self {
         // Update paths if ResourceConfig specifies them
         if let Some(socket) = &resources.socket_path {
-            self.socket_path.clone_from(socket);
+            self.set_socket_path(socket.clone());
         }
         self.idle_timeout = resources.idle_timeout;
         self.resources = resources;
@@ -248,6 +271,167 @@ impl DaemonState {
     }
 }
 
+#[cfg(unix)]
+mod endpoint {
+    use anyhow::{Context, Result, bail, ensure};
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    use std::fs::{self, File, Metadata, OpenOptions};
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+    use tokio::net::{UnixListener, UnixStream};
+
+    pub(super) struct Ownership {
+        // Stable names: unlinking a locked file would let a second process lock another inode.
+        _locks: [File; 2],
+        owned: Vec<(PathBuf, Metadata)>,
+    }
+
+    fn lock_path(path: &Path) -> Result<File> {
+        let mut lock_name = path.as_os_str().to_owned();
+        lock_name.push(".lock");
+        let path = Path::new(&lock_name);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)
+            .with_context(|| format!("Cannot open daemon lock {}", path.display()))?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "Not a regular lock file: {}",
+            path.display()
+        );
+        file.try_lock().with_context(|| {
+            format!(
+                "Cannot acquire {} (another daemon may be running or draining)",
+                path.display()
+            )
+        })?;
+        Ok(file)
+    }
+
+    fn remove_same_file(path: &Path, expected: &Metadata) -> std::io::Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(current) if (current.dev(), current.ino()) == (expected.dev(), expected.ino()) => {
+                fs::remove_file(path)
+            }
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read_pid(path: &Path) -> Result<Option<(Pid, Metadata)>> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() <= 32,
+            "Unrecognized PID file {}",
+            path.display()
+        );
+        let mut text = String::new();
+        file.take(33).read_to_string(&mut text)?;
+        let pid: i32 = text
+            .trim()
+            .parse()
+            .with_context(|| format!("Invalid PID file {}", path.display()))?;
+        ensure!(pid > 0, "Invalid PID in {}", path.display());
+        Ok(Some((Pid::from_raw(pid), meta)))
+    }
+
+    async fn reclaim_stale_socket(path: &Path) -> Result<()> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            meta.file_type().is_socket(),
+            "Refusing to replace non-socket {}",
+            path.display()
+        );
+        match tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(path)).await {
+            Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => {
+                remove_same_file(path, &meta)?;
+            }
+            Ok(Err(error)) if error.kind() == ErrorKind::NotFound => {}
+            Ok(Err(error)) => {
+                return Err(error)
+                    .with_context(|| format!("Cannot inspect socket {}", path.display()));
+            }
+            Ok(Ok(_)) | Err(_) => bail!("Socket {} is already in use", path.display()),
+        }
+        Ok(())
+    }
+
+    pub(super) async fn bind(socket: &Path, pid_path: &Path) -> Result<(UnixListener, Ownership)> {
+        let mut owner = Ownership {
+            _locks: [lock_path(socket)?, lock_path(pid_path)?],
+            owned: Vec::with_capacity(2),
+        };
+        let old_pid = read_pid(pid_path)?;
+        if let Some((pid, _)) = &old_pid {
+            ensure!(
+                kill(*pid, None) == Err(Errno::ESRCH),
+                "PID file {} refers to a process that may still be running ({pid})",
+                pid_path.display()
+            );
+        }
+        reclaim_stale_socket(socket).await?;
+        let listener = UnixListener::bind(socket)?;
+        let socket_meta = fs::symlink_metadata(socket)?;
+        ensure!(
+            socket_meta.file_type().is_socket(),
+            "Socket {} was replaced during startup",
+            socket.display()
+        );
+        owner.owned.push((socket.to_owned(), socket_meta));
+        fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+
+        let parent = pid_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut pid_file = tempfile::NamedTempFile::new_in(parent)?;
+        write!(pid_file, "{}", std::process::id())?;
+        let pid_meta = pid_file.as_file().metadata()?;
+        if let Some((_, meta)) = old_pid {
+            remove_same_file(pid_path, &meta)?;
+        }
+        pid_file.persist_noclobber(pid_path)?;
+        owner.owned.push((pid_path.to_owned(), pid_meta));
+        Ok((listener, owner))
+    }
+
+    impl Drop for Ownership {
+        fn drop(&mut self) {
+            for (path, meta) in &self.owned {
+                if meta.is_file()
+                    && !matches!(read_pid(path), Ok(Some((pid, _))) if pid == Pid::this())
+                {
+                    continue;
+                }
+                if let Err(error) = remove_same_file(path, meta) {
+                    tracing::warn!(%error, path = %path.display(), "failed to clean up daemon endpoint");
+                }
+            }
+        }
+    }
+}
+
 /// The model daemon.
 pub struct ModelDaemon {
     config: DaemonConfig,
@@ -290,29 +474,9 @@ impl ModelDaemon {
         // Apply resource settings (nice, ionice, memory limits, thread pools)
         apply_resource_settings(&self.config.resources)?;
 
-        // Clean up stale socket if it exists
-        if self.config.socket_path.exists() {
-            fs::remove_file(&self.config.socket_path).await?;
-        }
-
-        // Bind the Unix socket
-        // Note: There's a brief TOCTOU window between bind and chmod where the socket
-        // has default permissions. The risk is minimal because:
-        // 1. /tmp has sticky bit preventing other users from accessing files
-        // 2. The window is microseconds (bind → chmod)
-        // 3. An attacker would need to predict exact timing and path
-        let listener = UnixListener::bind(&self.config.socket_path)?;
-
-        // Set socket permissions to owner-only (0600) immediately after bind
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(&self.config.socket_path, perms)?;
-        }
-
-        // Write PID file
+        let (listener, ownership) =
+            endpoint::bind(&self.config.socket_path, &self.config.pid_path).await?;
         let pid = std::process::id();
-        fs::write(&self.config.pid_path, pid.to_string()).await?;
 
         tracing::info!(
             socket = %self.config.socket_path.display(),
@@ -360,11 +524,14 @@ impl ModelDaemon {
             }
         }
 
+        // Stop accepting connections. The endpoint locks remain held through the drain.
+        drop(listener);
         // Closing the last sender drains accepted jobs before the runtime exits.
         // A request that already acquired its own sender can finish enqueueing.
         drop(self.state.lock().await.worker_handle.take());
         let drained = worker.await;
-        self.cleanup().await;
+        self.state.lock().await.models.unload_all();
+        drop(ownership);
         drained?;
         Ok(())
     }
@@ -376,27 +543,6 @@ impl ModelDaemon {
     #[cfg(not(unix))]
     pub async fn run(&self) -> anyhow::Result<()> {
         anyhow::bail!("daemon is not supported on Windows (requires Unix Domain Sockets)")
-    }
-
-    /// Clean up socket and PID files.
-    async fn cleanup(&self) {
-        // Unload models
-        {
-            let mut state = self.state.lock().await;
-            state.models.unload_all();
-        }
-
-        // Remove socket
-        if let Err(e) = fs::remove_file(&self.config.socket_path).await {
-            tracing::warn!(error = %e, "failed to remove socket file");
-        }
-
-        // Remove PID file
-        if let Err(e) = fs::remove_file(&self.config.pid_path).await {
-            tracing::warn!(error = %e, "failed to remove PID file");
-        }
-
-        tracing::info!("daemon cleanup complete");
     }
 }
 
@@ -794,6 +940,110 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn duplicate_start_cannot_replace_a_live_or_draining_daemon() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("xf.sock");
+        let pid = dir.path().join("xf.pid");
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let start = || {
+            let (socket, pid, barrier) = (socket.clone(), pid.clone(), barrier.clone());
+            tokio::spawn(async move {
+                barrier.wait().await;
+                endpoint::bind(&socket, &pid).await
+            })
+        };
+        let (first, second) = tokio::try_join!(start(), start())?;
+        assert_ne!(first.is_ok(), second.is_ok());
+        let (listener, owner) = first.or(second)?;
+        let inode = std::fs::symlink_metadata(&socket)?.ino();
+        let client = UnixStream::connect(&socket).await?;
+        let _accepted = listener.accept().await?;
+        drop(client);
+        drop(listener);
+        assert!(endpoint::bind(&socket, &pid).await.is_err());
+        assert!(
+            endpoint::bind(&dir.path().join("elsewhere.sock"), &pid)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::symlink_metadata(&socket)?.ino(), inode);
+        assert_eq!(
+            std::fs::read_to_string(&pid)?,
+            std::process::id().to_string()
+        );
+        drop(owner);
+        assert!(!socket.exists() && !pid.exists());
+        let _restarted = endpoint::bind(&socket, &pid).await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_distinguishes_legacy_live_stale_and_unrelated_paths() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("xf.sock");
+        let pid = dir.path().join("xf.pid");
+        std::fs::write(&socket, "keep socket-path data")?;
+        assert!(endpoint::bind(&socket, &pid).await.is_err());
+        assert_eq!(std::fs::read_to_string(&socket)?, "keep socket-path data");
+        std::fs::rename(&socket, dir.path().join("saved"))?;
+        std::os::unix::fs::symlink(dir.path().join("saved"), &socket)?;
+        assert!(endpoint::bind(&socket, &pid).await.is_err());
+        assert!(std::fs::symlink_metadata(&socket)?.is_symlink());
+        std::fs::rename(&socket, dir.path().join("saved-link"))?;
+
+        let legacy = std::os::unix::net::UnixListener::bind(&socket)?;
+        assert!(endpoint::bind(&socket, &pid).await.is_err());
+        legacy.set_nonblocking(true)?;
+        let _probe = legacy.accept()?;
+        drop(legacy);
+        std::fs::write(&pid, "keep PID-path data")?;
+        assert!(endpoint::bind(&socket, &pid).await.is_err());
+        assert_eq!(std::fs::read_to_string(&pid)?, "keep PID-path data");
+        let mut child = std::process::Command::new("true").spawn()?;
+        let exited_pid = child.id();
+        child.wait()?;
+        std::fs::write(&pid, exited_pid.to_string())?;
+        let (listener, _owner) = endpoint::bind(&socket, &pid).await?;
+        let _client = UnixStream::connect(&socket).await?;
+        let _accepted = listener.accept().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_preserves_replaced_socket_and_rewritten_pid() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("xf.sock");
+        let pid = dir.path().join("xf.pid");
+        let (_listener, owner) = endpoint::bind(&socket, &pid).await?;
+        std::fs::rename(&socket, dir.path().join("old.sock"))?;
+        std::fs::write(&socket, "replacement")?;
+        std::fs::write(&pid, "12345678")?;
+        drop(owner);
+        assert_eq!(std::fs::read_to_string(socket)?, "replacement");
+        assert_eq!(std::fs::read_to_string(pid)?, "12345678");
+        Ok(())
+    }
+
+    #[test]
+    fn custom_sockets_have_distinct_pid_paths_and_explicit_paths_are_preserved() {
+        let mut config = DaemonConfig::with_paths("custom.sock".into(), "selected.pid".into());
+        config.set_socket_path("custom.sock".into());
+        assert_eq!(config.pid_path, PathBuf::from("selected.pid"));
+        config.set_socket_path("custom.alt".into());
+        assert_eq!(config.pid_path, PathBuf::from("custom.alt.pid"));
+        let standard = DaemonConfig::default_socket_path();
+        assert_eq!(
+            DaemonConfig::pid_path_for_socket(&standard),
+            standard.with_extension("pid")
+        );
+    }
+
     #[test]
     fn test_default_config() {
         let config = DaemonConfig::default();
@@ -856,8 +1106,17 @@ mod tests {
             &state,
         )
         .await;
-        assert!(matches!(response, Response::Error { code, .. } if code == error_codes::OVERLOADED));
-        assert_eq!(storage.get_embedding_job(original)?.unwrap().status.as_str(), "pending");
+        assert!(
+            matches!(response, Response::Error { code, .. } if code == error_codes::OVERLOADED)
+        );
+        assert_eq!(
+            storage
+                .get_embedding_job(original)?
+                .unwrap()
+                .status
+                .as_str(),
+            "pending"
+        );
         Ok(())
     }
 
@@ -948,7 +1207,10 @@ mod tests {
         client.read_exact(&mut reply).await?;
         let envelope: Envelope = rmp_serde::from_slice(&reply)?;
         assert_eq!(envelope.id, 7);
-        assert!(matches!(envelope.to_response()?, Response::Shutdown { ok: true }));
+        assert!(matches!(
+            envelope.to_response()?,
+            Response::Shutdown { ok: true }
+        ));
         handler.await??;
         Ok(())
     }
@@ -969,7 +1231,9 @@ mod tests {
             quality_model: None,
         };
         let storage = crate::storage::Storage::open_memory().unwrap();
-        let submission = storage.submit_embedding_jobs("archive.db", &["default"], 0).unwrap();
+        let submission = storage
+            .submit_embedding_jobs("archive.db", &["default"], 0)
+            .unwrap();
         handle.enqueue_reserved(handle.try_reserve_submission().unwrap(), config, submission);
         assert_eq!(state.remaining_idle_time(timeout), Some(timeout));
         drop(worker);

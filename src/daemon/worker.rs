@@ -249,9 +249,9 @@ impl EmbeddingWorker {
             }
             // Only fall back to the fast slot populated by this submission.
             let fast_ready = model_id == "quality"
-                && storage.get_embedding_job(job_ids[0])?.is_some_and(|job| {
-                    job.status == crate::storage::EmbeddingJobStatus::Completed
-                });
+                && storage
+                    .get_embedding_job(job_ids[0])?
+                    .is_some_and(|job| job.status == crate::storage::EmbeddingJobStatus::Completed);
             info!("Processing {model_id} pass (model: {model_name}) for {db_path_str}");
             let pass = EmbeddingPass {
                 storage: &storage,
@@ -289,7 +289,10 @@ impl EmbeddingWorker {
 }
 
 /// Inspect identity without running migrations on a replacement at the same path.
-fn open_submission_db(path: &Path, submission: &EmbeddingSubmission) -> anyhow::Result<Option<Storage>> {
+fn open_submission_db(
+    path: &Path,
+    submission: &EmbeddingSubmission,
+) -> anyhow::Result<Option<Storage>> {
     if Storage::embedding_db_id_at(path)?.as_deref() != Some(submission.archive_id.as_str()) {
         return Ok(None);
     }
@@ -675,7 +678,8 @@ mod tests {
         } else {
             &["default"]
         };
-        let submitted = storage.submit_embedding_jobs(&config.db_path.to_string_lossy(), slots, 1)?;
+        let submitted =
+            storage.submit_embedding_jobs(&config.db_path.to_string_lossy(), slots, 1)?;
         for (&slot, id) in slots.iter().zip(submitted.job_ids) {
             assert!(storage.claim_embedding_job(id, 1, &submitted.archive_id)?);
             let stage = storage.stage_embedding_slot(slot, true)?;
@@ -757,12 +761,18 @@ mod tests {
         handle.shutdown().await?;
         worker.run().await;
         let untouched = replacement.get_embedding_job(old_id)?.unwrap();
-        assert_eq!(untouched.status, crate::storage::EmbeddingJobStatus::Pending);
+        assert_eq!(
+            untouched.status,
+            crate::storage::EmbeddingJobStatus::Pending
+        );
         assert!(!config.index_path.exists());
 
         EmbeddingWorker::process_job(&config, &new)?;
         let finished = replacement.get_embedding_job(old_id)?.unwrap();
-        assert_eq!(finished.status, crate::storage::EmbeddingJobStatus::Completed);
+        assert_eq!(
+            finished.status,
+            crate::storage::EmbeddingJobStatus::Completed
+        );
         Ok(())
     }
 
@@ -775,7 +785,9 @@ mod tests {
         let id = job.job_ids[0];
         assert!(old.claim_embedding_job(id, 1, &job.archive_id)?);
         let stage = old.stage_embedding_slot("default", false)?;
-        stage.storage().store_embedding("stale", "tweet", &[1.0, 0.0], None)?;
+        stage
+            .storage()
+            .store_embedding("stale", "tweet", &[1.0, 0.0], None)?;
 
         // Keep the worker's open connection while its configured path names
         // another database, as it would after an on-disk replacement.
@@ -797,7 +809,12 @@ mod tests {
             fast_ready: false,
         };
         assert!(pass.publish_index(stage, "hash-fnv1a-384").is_err());
-        assert!(!config.index_path.join(crate::vector::VECTOR_INDEX_FILENAME).exists());
+        assert!(
+            !config
+                .index_path
+                .join(crate::vector::VECTOR_INDEX_FILENAME)
+                .exists()
+        );
         assert_eq!(old.embedding_count_for_model("default")?, 0);
         assert!(old.embedding_job_is_running(id)?);
         Ok(())

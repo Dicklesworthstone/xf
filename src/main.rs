@@ -5597,7 +5597,7 @@ where
     let mut config = xf::daemon::DaemonConfig::load_with_env(start_args.config.as_ref(), get_env)?;
 
     if let Some(socket) = &start_args.socket {
-        config.socket_path.clone_from(socket);
+        config.set_socket_path(socket.clone());
     }
     if let Some(timeout_secs) = start_args.idle_timeout {
         if timeout_secs > 0 {
@@ -5679,12 +5679,35 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
                 let mut cmd = std::process::Command::new(std::env::current_exe()?);
                 cmd.args(build_daemon_spawn_args(start_args));
 
-                cmd.stdin(std::process::Stdio::null())
+                let mut child = cmd
+                    .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .spawn()?;
-
-                output.print("[green]✓[/] Daemon spawned");
+                let pid = child.id().to_string();
+                let timeout = xf::daemon::ClientConfig::default().spawn_wait;
+                let started = Instant::now();
+                loop {
+                    if let Some(status) = child.try_wait()? {
+                        anyhow::bail!(
+                            "Daemon exited during startup ({status}). Check whether another daemon is running or start with --foreground for details."
+                        );
+                    }
+                    if config.socket_path.exists()
+                        && fs::read_to_string(&config.pid_path)
+                            .is_ok_and(|owner| owner.trim() == pid)
+                    {
+                        break;
+                    }
+                    if started.elapsed() >= timeout {
+                        anyhow::bail!(
+                            "Daemon process {pid} has not reported ready on {}",
+                            config.socket_path.display()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                output.print("[green]✓[/] Daemon started");
             }
         }
 
@@ -5728,7 +5751,10 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
             } else {
                 (
                     None,
-                    config.semantic.effective_model(model.as_deref()).map(str::to_string),
+                    config
+                        .semantic
+                        .effective_model(model.as_deref())
+                        .map(str::to_string),
                 )
             };
             for name in fast.iter().chain(&quality) {
@@ -5738,7 +5764,13 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
                 );
             }
             let job = tokio::runtime::Runtime::new()?
-                .block_on(try_background_embedding(&db_path, &index_path, *two_tier, fast, quality))
+                .block_on(try_background_embedding(
+                    &db_path,
+                    &index_path,
+                    *two_tier,
+                    fast,
+                    quality,
+                ))
                 .context("Could not queue embeddings. Start the worker with xf daemon start")?;
             let result = serde_json::json!({
                 "job_id": job.job_id,
@@ -5748,7 +5780,10 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
                 output,
                 &cli.format,
                 result,
-                &format!("Queued job #{} for {} documents.", job.job_id, job.estimated_docs),
+                &format!(
+                    "Queued job #{} for {} documents.",
+                    job.job_id, job.estimated_docs
+                ),
             )?;
         }
         DaemonCommand::Cancel { slot } => {

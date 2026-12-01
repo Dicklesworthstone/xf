@@ -27,22 +27,6 @@ fn job_path(path: &str) -> anyhow::Result<String> {
         .map_err(|_| anyhow::anyhow!("Embedding job path is not valid UTF-8"))
 }
 
-/// Default socket path template (uses $USER for uniqueness).
-fn default_socket_path() -> PathBuf {
-    let user_id = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "default".to_string());
-    PathBuf::from(format!("/tmp/xf-daemon-{user_id}.sock"))
-}
-
-/// Default PID file path template.
-fn default_pid_path() -> PathBuf {
-    let user_id = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "default".to_string());
-    PathBuf::from(format!("/tmp/xf-daemon-{user_id}.pid"))
-}
-
 /// Client configuration.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -64,10 +48,13 @@ pub struct ClientConfig {
 
 impl Default for ClientConfig {
     fn default() -> Self {
+        let mut paths = super::DaemonConfig::default();
+        if let Some(socket) = std::env::var_os("XF_DAEMON_SOCK") {
+            paths.set_socket_path(PathBuf::from(socket));
+        }
         Self {
-            socket_path: std::env::var("XF_DAEMON_SOCK")
-                .map_or_else(|_| default_socket_path(), PathBuf::from),
-            pid_path: default_pid_path(),
+            socket_path: paths.socket_path,
+            pid_path: paths.pid_path,
             connect_timeout: Duration::from_secs(2),
             request_timeout: Duration::from_secs(30),
             max_retries: 3,
@@ -81,6 +68,9 @@ impl ClientConfig {
     /// Create config with custom socket path.
     #[must_use]
     pub fn with_socket_path(mut self, path: PathBuf) -> Self {
+        if self.pid_path == super::DaemonConfig::pid_path_for_socket(&self.socket_path) {
+            self.pid_path = super::DaemonConfig::pid_path_for_socket(&path);
+        }
         self.socket_path = path;
         self
     }
@@ -702,6 +692,7 @@ mod tests {
             .without_auto_spawn();
 
         assert_eq!(config.socket_path, PathBuf::from("/tmp/test.sock"));
+        assert_eq!(config.pid_path, PathBuf::from("/tmp/test.sock.pid"));
         assert!(!config.auto_spawn);
     }
 
@@ -713,8 +704,9 @@ mod tests {
 
     #[test]
     fn test_default_paths() {
-        let socket = default_socket_path();
-        let pid = default_pid_path();
+        let paths = crate::daemon::DaemonConfig::default();
+        let socket = paths.socket_path;
+        let pid = paths.pid_path;
 
         assert!(socket.to_string_lossy().contains("xf-daemon"));
         assert!(pid.to_string_lossy().contains("xf-daemon"));

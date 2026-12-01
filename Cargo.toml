@@ -122,6 +122,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "ansi"]
 [build-dependencies]
 vergen-gix = { version = "9", features = ["build", "cargo", "rustc"] }
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", features = ["signal", "process"] }
+
 [dev-dependencies]
 assert_cmd = "2.0"
 predicates = "3.1"
@@ -129,7 +132,6 @@ criterion = { version = "0.8", features = ["html_reports"] }
 proptest = "1.5"
 futures = "0.3"
 which = "8.0"
-nix = { version = "0.32", features = ["signal", "process"] }
 tokio-test = "0.4"
 serial_test = "4.0"
 

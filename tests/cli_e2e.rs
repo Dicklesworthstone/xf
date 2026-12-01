@@ -2264,7 +2264,9 @@ fn daemon_cancel_scopes_by_archive_and_slot_without_starting_a_daemon() {
     let db = dir.path().join("archive.db");
     let index = dir.path().join("index");
     let storage = xf::storage::Storage::open(&db).unwrap();
-    let fast = storage.upsert_embedding_job("old/path", "fast", 10).unwrap();
+    let fast = storage
+        .upsert_embedding_job("old/path", "fast", 10)
+        .unwrap();
     let quality = storage
         .upsert_embedding_job("old/path", "quality", 10)
         .unwrap();

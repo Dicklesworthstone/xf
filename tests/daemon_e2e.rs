@@ -22,8 +22,7 @@
 //!
 //! # Running Tests
 //!
-//! **Important**: These tests must run serially because they share the global
-//! PID file at `/tmp/xf-daemon-$USER.pid`.
+//! Each test daemon has its own socket and PID file in a temporary directory.
 //!
 //! ```bash
 //! # Run all daemon E2E tests (serially)
@@ -80,11 +79,7 @@ impl DaemonProcess {
         let temp_dir = TempDir::new()?;
         let socket_path = temp_dir.path().join("daemon.sock");
 
-        // PID file uses default location based on USER env var
-        let user_id = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .unwrap_or_else(|_| "default".to_string());
-        let pid_path = PathBuf::from(format!("/tmp/xf-daemon-{user_id}.pid"));
+        let pid_path = xf::daemon::DaemonConfig::pid_path_for_socket(&socket_path);
 
         let xf_binary = find_xf_binary()?;
 
@@ -141,10 +136,7 @@ impl DaemonProcess {
         let temp_dir = TempDir::new()?;
         let socket_path = temp_dir.path().join("daemon.sock");
 
-        let user_id = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .unwrap_or_else(|_| "default".to_string());
-        let pid_path = PathBuf::from(format!("/tmp/xf-daemon-{user_id}.pid"));
+        let pid_path = xf::daemon::DaemonConfig::pid_path_for_socket(&socket_path);
 
         let xf_binary = find_xf_binary()?;
 
@@ -190,14 +182,13 @@ impl DaemonProcess {
 
     /// Spawn a daemon with default configuration (5 minute idle timeout).
     async fn spawn_default() -> anyhow::Result<Self> {
-        let temp_dir = TempDir::new()?;
+        Self::spawn_in(TempDir::new()?).await
+    }
+
+    async fn spawn_in(temp_dir: TempDir) -> anyhow::Result<Self> {
         let socket_path = temp_dir.path().join("daemon.sock");
 
-        // PID file uses default location based on USER env var
-        let user_id = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .unwrap_or_else(|_| "default".to_string());
-        let pid_path = PathBuf::from(format!("/tmp/xf-daemon-{user_id}.pid"));
+        let pid_path = xf::daemon::DaemonConfig::pid_path_for_socket(&socket_path);
 
         let xf_binary = find_xf_binary()?;
 
@@ -417,7 +408,11 @@ async fn daemon_submit_embeds_existing_database() -> anyhow::Result<()> {
         .arg(&index)
         .args(["daemon", "submit", "--model", "hash", "--format", "json"])
         .output()?;
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let response: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(response["estimated_docs"], 1);
     let id = response["job_id"].as_i64().expect("numeric job ID");
@@ -486,8 +481,10 @@ async fn test_daemon_graceful_stop() {
         socket_path.display()
     );
 
-    // Note: PID file at /tmp/xf-daemon-$USER.pid is shared globally
-    // and may not be cleaned up if other tests are running
+    assert!(
+        !daemon.pid_path.exists(),
+        "PID file should be removed after stop"
+    );
 
     tracing::info!("Graceful stop and cleanup verified");
 }
@@ -836,95 +833,54 @@ async fn test_pid_file_contains_correct_process_id() {
     );
 }
 
-/// Test that starting a second daemon on the same socket path is handled.
-///
-/// The current implementation removes stale sockets on startup, which means
-/// the second daemon will take over. This test documents this behavior.
-/// A proper lock file implementation would prevent the second daemon from starting.
+/// A second start must preserve the original daemon's listener and PID.
+#[cfg(unix)]
 #[tokio::test]
 #[serial]
-async fn test_second_daemon_on_same_socket_takes_over() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("xf=debug,daemon_e2e=debug")
-        .try_init();
+async fn second_daemon_cannot_replace_a_live_listener() -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
 
-    // Create a shared temp directory for both daemons
-    let temp_dir = tempfile::TempDir::new().expect("create temp dir");
-    let socket_path = temp_dir.path().join("shared.sock");
-
-    // Spawn first daemon
-    let xf_binary = find_xf_binary().expect("find xf binary");
-    let mut cmd1 = Command::new(&xf_binary);
-    cmd1.arg("daemon")
-        .arg("start")
-        .arg("--foreground")
-        .arg("--socket")
-        .arg(&socket_path)
-        .env("XF_DAEMON_SOCK", &socket_path)
-        .env("RUST_LOG", "xf=debug")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child1 = cmd1.spawn().expect("spawn first daemon");
-    wait_for_socket(&socket_path, Duration::from_secs(10))
-        .await
-        .expect("first socket");
-
-    let pid1 = child1.id();
-    tracing::info!(pid1, "First daemon started");
-
-    // Try to spawn second daemon on same socket
-    // This should either fail or take over (current behavior: takes over)
-    let mut cmd2 = Command::new(&xf_binary);
-    cmd2.arg("daemon")
-        .arg("start")
-        .arg("--foreground")
-        .arg("--socket")
-        .arg(&socket_path)
-        .env("XF_DAEMON_SOCK", &socket_path)
-        .env("RUST_LOG", "xf=debug")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child2 = cmd2.spawn().expect("spawn second daemon");
-    let pid2 = child2.id();
-
-    // Wait for the second daemon to potentially take over the socket
-    // The socket file gets removed and recreated, so wait for it to reappear
-    sleep(Duration::from_millis(500)).await;
-
-    // The second daemon removes the socket, breaking the first daemon's listener.
-    // This documents the current "last writer wins" behavior.
-    // A proper implementation would use advisory locks to prevent this.
-    tracing::info!(
-        pid1,
-        pid2,
-        "Second daemon spawned (may have taken over socket)"
+    let mut first = DaemonProcess::spawn().await?;
+    let mut client = DaemonClient::with_config(
+        ClientConfig::default()
+            .with_socket_path(first.socket_path.clone())
+            .without_auto_spawn(),
     );
-
-    // Verify the socket is still operational (second daemon took over)
-    if socket_path.exists() {
-        let mut client = DaemonClient::with_socket_path(socket_path.clone());
-        match client.health().await {
-            Ok(health) => {
-                tracing::info!(
-                    uptime = health.uptime_secs,
-                    "Socket operational after takeover"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "Socket not responding after takeover");
-            }
+    client.health().await?;
+    let original = std::fs::metadata(&first.socket_path)?;
+    let pid = first.child.id().to_string();
+    for foreground in [true, false] {
+        let mut command = Command::new(find_xf_binary()?);
+        command
+            .args(["daemon", "start", "--socket"])
+            .arg(&first.socket_path);
+        if foreground {
+            command.arg("--foreground");
         }
+        let mut second = command
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = second.try_wait()? {
+                break status;
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = second.kill();
+                let _ = second.wait();
+                anyhow::bail!("duplicate daemon startup did not return");
+            }
+            sleep(Duration::from_millis(20)).await;
+        };
+        assert!(!status.success(), "duplicate daemon start reported success");
+        let after = std::fs::metadata(&first.socket_path)?;
+        assert_eq!((after.dev(), after.ino()), (original.dev(), original.ino()));
+        assert_eq!(std::fs::read_to_string(&first.pid_path)?.trim(), pid);
+        client.health().await?;
     }
-
-    // Clean up both processes
-    let _ = child1.kill();
-    let _ = child1.wait();
-    let _ = child2.kill();
-    let _ = child2.wait();
-
-    tracing::info!("Socket takeover behavior documented");
+    first.stop().await?;
+    Ok(())
 }
 
 /// Test that a stale PID file (pointing to non-existent process) doesn't prevent startup.
@@ -936,11 +892,8 @@ async fn test_stale_pid_file_does_not_block_startup() {
         .with_env_filter("xf=debug,daemon_e2e=debug")
         .try_init();
 
-    // Get the default PID path
-    let user_id = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "default".to_string());
-    let pid_path = PathBuf::from(format!("/tmp/xf-daemon-{user_id}.pid"));
+    let dir = TempDir::new().expect("test directory");
+    let pid_path = xf::daemon::DaemonConfig::pid_path_for_socket(&dir.path().join("daemon.sock"));
 
     // Create a stale PID file with a non-existent PID
     // Using 4194304 (max PID + 1 on most Linux systems) ensures it doesn't exist
@@ -948,9 +901,7 @@ async fn test_stale_pid_file_does_not_block_startup() {
     std::fs::write(&pid_path, stale_pid.to_string()).expect("write stale PID");
     tracing::info!(stale_pid, "Created stale PID file");
 
-    // Daemon should start despite stale PID file
-    // (PID file is overwritten, not checked)
-    let daemon = DaemonProcess::spawn()
+    let daemon = DaemonProcess::spawn_in(dir)
         .await
         .expect("spawn daemon with stale PID");
 
