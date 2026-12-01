@@ -17,6 +17,16 @@ use tokio::net::UnixStream;
 
 use super::protocol::{Envelope, PROTOCOL_VERSION, Request, Response};
 
+/// Job paths cross a process boundary. Resolve relative paths while they
+/// still refer to the submitting client's working directory.
+fn job_path(path: &str) -> anyhow::Result<String> {
+    let absolute = std::path::absolute(path)?;
+    absolute
+        .into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("Embedding job path is not valid UTF-8"))
+}
+
 /// Default socket path template (uses $USER for uniqueness).
 fn default_socket_path() -> PathBuf {
     let user_id = std::env::var("USER")
@@ -429,8 +439,8 @@ impl DaemonClient {
         quality_model: Option<String>,
     ) -> anyhow::Result<EmbeddingJobSubmitResult> {
         let request = Request::SubmitEmbeddingJob {
-            db_path: db_path.to_string(),
-            index_path: index_path.to_string(),
+            db_path: job_path(db_path)?,
+            index_path: job_path(index_path)?,
             model_id: if two_tier {
                 "two_tier".to_string()
             } else {
@@ -465,7 +475,7 @@ impl DaemonClient {
         db_path: Option<&str>,
     ) -> anyhow::Result<Vec<super::protocol::EmbeddingJobInfo>> {
         let request = Request::EmbeddingJobStatus {
-            db_path: db_path.map(str::to_string),
+            db_path: db_path.map(job_path).transpose()?,
         };
 
         match self.send(request).await? {
@@ -487,7 +497,7 @@ impl DaemonClient {
         model_id: Option<&str>,
     ) -> anyhow::Result<usize> {
         let request = Request::CancelEmbeddingJob {
-            db_path: db_path.to_string(),
+            db_path: job_path(db_path)?,
             model_id: model_id.map(str::to_string),
         };
 
@@ -615,6 +625,65 @@ impl Default for InferenceMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn embedding_requests_send_paths_relative_to_the_client() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let socket = dir.path().join("jobs.sock");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let mut client = DaemonClient::with_config(
+            ClientConfig::default()
+                .with_socket_path(socket)
+                .without_auto_spawn(),
+        );
+        let server = tokio::spawn(async move {
+            let cwd = std::env::current_dir()?;
+            let db = cwd.join("example.db");
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await?;
+                let mut bytes = vec![0; stream.read_u32().await? as usize];
+                stream.read_exact(&mut bytes).await?;
+                let envelope: Envelope = rmp_serde::from_slice(&bytes)?;
+                let response = match envelope.to_request()? {
+                    Request::SubmitEmbeddingJob {
+                        db_path,
+                        index_path,
+                        ..
+                    } => {
+                        assert_eq!(PathBuf::from(db_path), db);
+                        assert_eq!(PathBuf::from(index_path), cwd.join("index"));
+                        Response::JobSubmitted {
+                            job_id: 1,
+                            estimated_docs: 10,
+                        }
+                    }
+                    Request::EmbeddingJobStatus {
+                        db_path: Some(path),
+                    } => {
+                        assert_eq!(PathBuf::from(path), db);
+                        Response::JobStatus { jobs: Vec::new() }
+                    }
+                    Request::CancelEmbeddingJob { db_path, .. } => {
+                        assert_eq!(PathBuf::from(db_path), db);
+                        Response::JobCancelled { cancelled_count: 1 }
+                    }
+                    other => panic!("unexpected job request {other:?}"),
+                };
+                let bytes = rmp_serde::to_vec(&Envelope::from_response(envelope.id, &response)?)?;
+                stream.write_u32(u32::try_from(bytes.len())?).await?;
+                stream.write_all(&bytes).await?;
+            }
+            anyhow::Ok(())
+        });
+        client
+            .submit_embedding_job("example.db", "./index", false, None, None)
+            .await?;
+        client.embedding_job_status(Some("example.db")).await?;
+        client.cancel_embedding_job("example.db", None).await?;
+        server.await??;
+        Ok(())
+    }
 
     #[test]
     fn test_default_config() {

@@ -900,8 +900,12 @@ async fn try_background_embedding(
 
     client
         .submit_embedding_job(
-            &db_path.to_string_lossy(),
-            &index_path.to_string_lossy(),
+            db_path
+                .to_str()
+                .context("Database path is not valid UTF-8")?,
+            index_path
+                .to_str()
+                .context("Index path is not valid UTF-8")?,
             two_tier,
             fast_model,
             quality_model,
@@ -5725,44 +5729,56 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
             let runtime = tokio::runtime::Runtime::new()?;
 
             match runtime.block_on(client.status()) {
-                Ok(status) => match cli.format {
-                    OutputFormat::Json | OutputFormat::Jsonl => {
-                        output.print_json(&status)?;
-                    }
-                    OutputFormat::JsonPretty => {
-                        output.print_json_pretty(&status)?;
-                    }
-                    OutputFormat::Toon => {
-                        let json = serde_json::to_value(&status)?;
-                        output.print_data(&toon_rust::encode(json, None));
-                    }
-                    _ => {
-                        output.print("[bold underline]Daemon Status[/]");
-                        output.print("");
-                        output.print(&format!("  Uptime:          {}s", status.uptime_secs));
-                        output.print(&format!("  Memory (RSS):    {:.1} MB", status.rss_mb));
-                        output.print(&format!("  Requests served: {}", status.requests_served));
-                        output.print(&format!("  In-flight:       {}", status.in_flight));
-                        output.print(&format!("  Queue length:    {}", status.queue_len));
-                        output.print("");
-                        output.print("[bold underline]Loaded Models[/]");
-                        output.print("");
-
-                        if status.models.is_empty() {
-                            output.print("  No models loaded.");
-                        } else {
-                            for model in &status.models {
-                                output.print(&format!(
-                                    "  [cyan]{}[/] ({}) - {} requests",
-                                    model.name, model.model_type, model.requests_served
-                                ));
+                Ok(status) => {
+                    let jobs = embedding_jobs_for_status(&mut client, &runtime, &get_db_path(cli))
+                        .inspect_err(|error| {
+                            output.eprint(&format!("Embedding job status unavailable: {error}"));
+                        })
+                        .ok();
+                    match cli.format {
+                        OutputFormat::Json
+                        | OutputFormat::Jsonl
+                        | OutputFormat::JsonPretty
+                        | OutputFormat::Toon => {
+                            let mut json = serde_json::to_value(&status)?;
+                            json["embedding_jobs"] = serde_json::to_value(&jobs)?;
+                            match cli.format {
+                                OutputFormat::Toon => {
+                                    output.print_data(&toon_rust::encode(json, None));
+                                }
+                                OutputFormat::JsonPretty => output.print_json_pretty(&json)?,
+                                _ => output.print_json(&json)?,
                             }
                         }
+                        _ => {
+                            output.print("[bold underline]Daemon Status[/]");
+                            output.print("");
+                            output.print(&format!("  Uptime:          {}s", status.uptime_secs));
+                            output.print(&format!("  Memory (RSS):    {:.1} MB", status.rss_mb));
+                            output.print(&format!("  Requests served: {}", status.requests_served));
+                            output.print(&format!("  In-flight:       {}", status.in_flight));
+                            output.print(&format!("  Queue length:    {}", status.queue_len));
+                            output.print("");
+                            output.print("[bold underline]Loaded Models[/]");
+                            output.print("");
 
-                        // Show embedding job status if available
-                        show_embedding_job_status(&mut client, &runtime, output);
+                            if status.models.is_empty() {
+                                output.print("  No models loaded.");
+                            } else {
+                                for model in &status.models {
+                                    output.print(&format!(
+                                        "  [cyan]{}[/] ({}) - {} requests",
+                                        model.name, model.model_type, model.requests_served
+                                    ));
+                                }
+                            }
+
+                            if let Some(jobs) = &jobs {
+                                show_embedding_job_status(jobs, output);
+                            }
+                        }
                     }
-                },
+                }
                 Err(e) => {
                     if e.to_string().contains("not running")
                         || e.to_string().contains("No such file")
@@ -5779,60 +5795,59 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
     Ok(())
 }
 
-/// Show embedding job status from the daemon.
-fn show_embedding_job_status(
+/// Fetch jobs for the archive selected by the CLI without creating a new database.
+fn embedding_jobs_for_status(
     client: &mut xf::daemon::DaemonClient,
     runtime: &tokio::runtime::Runtime,
-    output: &Output,
-) {
-    use xf::daemon::EmbeddingJobInfo;
+    db_path: &Path,
+) -> Result<Vec<xf::daemon::EmbeddingJobInfo>> {
+    if !db_path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let path = db_path
+        .to_str()
+        .context("Database path is not valid UTF-8")?;
+    runtime.block_on(client.embedding_job_status(Some(path)))
+}
 
-    // Try to get job status from the default database
-    // Since we don't know which DB to query, we query for all jobs by passing None
-    // But the daemon needs a DB path, so we check the default database
-    let db_path = get_db_path(&Cli::parse_from::<[_; 1], &str>(["xf"]));
+fn show_embedding_job_status(jobs: &[xf::daemon::EmbeddingJobInfo], output: &Output) {
+    if jobs.is_empty() {
+        return;
+    }
+    output.print("");
+    output.print("[bold underline]Embedding Jobs[/]");
+    output.print("");
 
-    if let Ok(jobs) = runtime
-        .block_on(client.embedding_job_status(Some(&db_path.to_string_lossy())))
-        as Result<Vec<EmbeddingJobInfo>, _>
-    {
-        if !jobs.is_empty() {
-            output.print("");
-            output.print("[bold underline]Embedding Jobs[/]");
-            output.print("");
+    for job in jobs {
+        let status_icon = match job.status.as_str() {
+            "pending" => "[yellow]○[/]",
+            "in_progress" => "[cyan]⟳[/]",
+            "completed" => "[green]✓[/]",
+            "failed" => "[red]✗[/]",
+            _ => "?",
+        };
 
-            for job in &jobs {
-                let status_icon = match job.status.as_str() {
-                    "pending" => "[yellow]○[/]",
-                    "in_progress" => "[cyan]⟳[/]",
-                    "completed" => "[green]✓[/]",
-                    "failed" => "[red]✗[/]",
-                    _ => "?",
-                };
+        let progress = if job.total_docs > 0 {
+            format!("{:.1}%", job.progress_pct)
+        } else {
+            "0%".to_string()
+        };
 
-                let progress = if job.total_docs > 0 {
-                    format!("{:.1}%", job.progress_pct)
-                } else {
-                    "0%".to_string()
-                };
+        #[allow(clippy::cast_sign_loss)]
+        let completed = job.completed_docs as u64;
+        #[allow(clippy::cast_sign_loss)]
+        let total = job.total_docs as u64;
+        output.print(&format!(
+            "  {} [bold]{}[/] — {} ({}/{})",
+            status_icon,
+            job.model_id,
+            progress,
+            format_number_u64(completed),
+            format_number_u64(total)
+        ));
 
-                #[allow(clippy::cast_sign_loss)]
-                let completed = job.completed_docs as u64;
-                #[allow(clippy::cast_sign_loss)]
-                let total = job.total_docs as u64;
-                output.print(&format!(
-                    "  {} [bold]{}[/] — {} ({}/{})",
-                    status_icon,
-                    job.model_id,
-                    progress,
-                    format_number_u64(completed),
-                    format_number_u64(total)
-                ));
-
-                if let Some(ref err) = job.error_message {
-                    output.print(&format!("    [red]Error:[/] {err}"));
-                }
-            }
+        if let Some(ref err) = job.error_message {
+            output.print(&format!("    [red]Error:[/] {err}"));
         }
     }
 }
