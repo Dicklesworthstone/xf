@@ -5797,8 +5797,11 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
             )?;
         }
         DaemonCommand::Status => {
-            let mut client =
-                DaemonClient::with_config(xf::daemon::ClientConfig::default().without_auto_spawn());
+            let client_config = xf::daemon::ClientConfig::default().without_auto_spawn();
+            if !client_config.socket_path.try_exists()? {
+                return show_stopped_daemon_status(cli, output);
+            }
+            let mut client = DaemonClient::with_config(client_config);
             let runtime = tokio::runtime::Runtime::new()?;
 
             match runtime.block_on(client.status()) {
@@ -5814,6 +5817,7 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
                         | OutputFormat::JsonPretty
                         | OutputFormat::Toon => {
                             let mut json = serde_json::to_value(&status)?;
+                            json["running"] = serde_json::Value::Bool(true);
                             json["embedding_jobs"] = serde_json::to_value(&jobs)?;
                             match cli.format {
                                 OutputFormat::Toon => {
@@ -5853,13 +5857,15 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
                     }
                 }
                 Err(e) => {
-                    if e.to_string().contains("not running")
-                        || e.to_string().contains("No such file")
-                    {
-                        output.eprint("[yellow]⚠[/] Daemon is not running");
-                    } else {
-                        return Err(e.context("Failed to get daemon status"));
+                    if e.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        )
+                    }) {
+                        return show_stopped_daemon_status(cli, output);
                     }
+                    return Err(e.context("Failed to get daemon status"));
                 }
             }
         }
@@ -5879,6 +5885,33 @@ fn print_daemon_job_result(
         OutputFormat::JsonPretty => output.print_json_pretty(&result)?,
         OutputFormat::Toon => output.print_data(&toon_rust::encode(result, None)),
         _ => output.print(message),
+    }
+    Ok(())
+}
+
+/// A stopped daemon has no process metrics. Its archive still records job history.
+fn show_stopped_daemon_status(cli: &Cli, output: &Output) -> Result<()> {
+    let path = get_db_path(cli);
+    let jobs: Vec<xf::daemon::EmbeddingJobInfo> = if path.try_exists()? {
+        Storage::embedding_job_history(&path)?
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    match cli.format {
+        OutputFormat::Json
+        | OutputFormat::Jsonl
+        | OutputFormat::JsonPretty
+        | OutputFormat::Toon => {
+            let result = serde_json::json!({ "running": false, "embedding_jobs": jobs });
+            print_daemon_job_result(output, &cli.format, result, "Daemon is not running")?;
+        }
+        _ => {
+            output.eprint("[yellow]⚠[/] Daemon is not running");
+            show_embedding_job_status(&jobs, output);
+        }
     }
     Ok(())
 }
@@ -5926,9 +5959,11 @@ fn show_embedding_job_status(jobs: &[xf::daemon::EmbeddingJobInfo], output: &Out
         #[allow(clippy::cast_sign_loss)]
         let total = job.total_docs as u64;
         output.print(&format!(
-            "  {} [bold]{}[/] — {} ({}/{})",
+            "  {} #{} [bold]{}[/] — {} — {} ({}/{})",
             status_icon,
+            job.id,
             job.model_id,
+            job.status,
             progress,
             format_number_u64(completed),
             format_number_u64(total)

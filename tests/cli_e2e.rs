@@ -2318,6 +2318,49 @@ fn index_preserves_unknown_daemon_submission() {
 }
 
 #[test]
+fn daemon_status_reads_persisted_jobs_without_a_running_process() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    let socket = dir.path().join("stopped.sock");
+    let status = || {
+        let output = xf_cmd_with_isolated_models(&db, &index)
+            .env("XF_DAEMON_SOCK", &socket)
+            .args(["daemon", "status", "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let empty = status();
+    assert_eq!(empty["running"], false);
+    assert_eq!(empty["embedding_jobs"], serde_json::json!([]));
+    assert!(!db.exists() && !socket.exists());
+
+    let storage = xf::storage::Storage::open(&db).unwrap();
+    let id = storage
+        .upsert_embedding_job("archive.db", "fast", 10)
+        .unwrap();
+    storage.start_embedding_job(id).unwrap();
+    storage.update_job_progress(id, 4).unwrap();
+    storage.set_meta("schema_version", "1").unwrap();
+    let report = status();
+    assert_eq!(report["running"], false);
+    assert_eq!(report["embedding_jobs"][0]["id"], id);
+    assert_eq!(report["embedding_jobs"][0]["status"], "in_progress");
+    assert_eq!(report["embedding_jobs"][0]["progress_pct"], 40.0);
+    assert_eq!(
+        storage.get_meta("schema_version").unwrap().as_deref(),
+        Some("1")
+    );
+    assert!(!socket.exists());
+}
+
+#[test]
 fn daemon_cancel_scopes_by_archive_and_slot_without_starting_a_daemon() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("archive.db");

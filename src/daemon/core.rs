@@ -30,6 +30,30 @@ const DEFAULT_MAX_MODELS: usize = 4;
 /// Maximum concurrent in-flight requests before returning overload error.
 const MAX_IN_FLIGHT: usize = 64;
 
+impl From<crate::storage::EmbeddingJob> for EmbeddingJobInfo {
+    fn from(job: crate::storage::EmbeddingJob) -> Self {
+        #[allow(clippy::cast_precision_loss)]
+        let progress_pct = if job.total_docs > 0 {
+            (job.completed_docs as f32 / job.total_docs as f32) * 100.0
+        } else {
+            0.0
+        };
+        Self {
+            id: job.id,
+            db_path: job.db_path,
+            model_id: job.model_id,
+            status: job.status.as_str().to_string(),
+            total_docs: job.total_docs,
+            completed_docs: job.completed_docs,
+            progress_pct,
+            created_at: job.created_at.timestamp(),
+            started_at: job.started_at.map_or(0, |t| t.timestamp()),
+            completed_at: job.completed_at.map_or(0, |t| t.timestamp()),
+            error_message: job.error_message,
+        }
+    }
+}
+
 /// Daemon configuration.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -851,59 +875,26 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
         Request::EmbeddingJobStatus { db_path } => {
             state.lock().await.touch();
 
-            let jobs = match db_path {
-                Some(path) => {
-                    let storage = match crate::storage::Storage::open_existing(&path) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            return Response::error(
-                                error_codes::DB_NOT_FOUND,
-                                format!("Failed to open database: {e}"),
-                            );
-                        }
-                    };
-                    match storage.get_all_jobs() {
-                        Ok(jobs) => jobs,
-                        Err(e) => {
-                            return Response::error(
-                                error_codes::INTERNAL,
-                                format!("Failed to get job status: {e}"),
-                            );
-                        }
+            let jobs = if let Some(path) = db_path {
+                let path = std::path::Path::new(&path);
+                match crate::storage::Storage::embedding_job_history(path) {
+                    Ok(jobs) => jobs,
+                    Err(error) => {
+                        let code = if path.try_exists().is_ok_and(|exists| !exists) {
+                            error_codes::DB_NOT_FOUND
+                        } else {
+                            error_codes::INTERNAL
+                        };
+                        return Response::error(
+                            code,
+                            format!("Failed to read job history: {error}"),
+                        );
                     }
                 }
-                None => {
-                    // No way to get all jobs without knowing which databases exist
-                    // Return empty list
-                    Vec::new()
-                }
+            } else {
+                Vec::new()
             };
-
-            let job_infos: Vec<EmbeddingJobInfo> = jobs
-                .into_iter()
-                .map(|j| {
-                    #[allow(clippy::cast_precision_loss)]
-                    let progress_pct = if j.total_docs > 0 {
-                        (j.completed_docs as f32 / j.total_docs as f32) * 100.0
-                    } else {
-                        0.0
-                    };
-                    EmbeddingJobInfo {
-                        id: j.id,
-                        db_path: j.db_path,
-                        model_id: j.model_id,
-                        status: j.status.as_str().to_string(),
-                        total_docs: j.total_docs,
-                        completed_docs: j.completed_docs,
-                        progress_pct,
-                        created_at: j.created_at.timestamp(),
-                        started_at: j.started_at.map_or(0, |t| t.timestamp()),
-                        completed_at: j.completed_at.map_or(0, |t| t.timestamp()),
-                        error_message: j.error_message,
-                    }
-                })
-                .collect();
-
+            let job_infos = jobs.into_iter().map(EmbeddingJobInfo::from).collect();
             Response::JobStatus { jobs: job_infos }
         }
 

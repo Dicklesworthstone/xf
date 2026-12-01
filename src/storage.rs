@@ -4215,6 +4215,36 @@ impl Storage {
         )?)
     }
 
+    /// Read an archive's recorded jobs without migrating it or creating a missing database.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the archive is unreadable or its schema is unsupported.
+    pub fn embedding_job_history(path: &Path) -> Result<Vec<EmbeddingJob>> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("Failed to read job history from {}", path.display()))?;
+        let storage = Self { conn };
+        let version = storage.get_schema_version()?;
+        anyhow::ensure!(
+            version <= SCHEMA_VERSION,
+            "Database schema {version} is newer than supported schema {SCHEMA_VERSION}"
+        );
+        if version < SCHEMA_VERSION {
+            let has_jobs: bool = storage.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'embedding_jobs')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_jobs {
+                return Ok(Vec::new());
+            }
+        }
+        storage.get_all_jobs()
+    }
+
     /// Get all jobs (for status display).
     ///
     /// # Errors
@@ -4246,8 +4276,7 @@ impl Storage {
             })
         })?;
 
-        let result: Vec<_> = jobs.filter_map(std::result::Result::ok).collect();
-        Ok(result)
+        Ok(jobs.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }
 
