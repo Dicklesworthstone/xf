@@ -10,7 +10,7 @@ use crate::model::{
 use crate::{format_bytes_i64, format_number};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tracing::info;
@@ -208,7 +208,19 @@ impl Storage {
 
     /// Run database migrations
     fn migrate(&self) -> Result<()> {
-        let current_version = self.get_schema_version();
+        if self.get_schema_version()? == SCHEMA_VERSION {
+            return Ok(());
+        }
+
+        // Another xf process can finish the upgrade while this one waits for
+        // the writer lock. Read the version again inside the same transaction
+        // that changes the tables and stamps the new version.
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let current_version = self.get_schema_version()?;
+        anyhow::ensure!(
+            current_version <= SCHEMA_VERSION,
+            "Database schema {current_version} is newer than supported schema {SCHEMA_VERSION}"
+        );
 
         if current_version < SCHEMA_VERSION {
             info!(
@@ -219,7 +231,7 @@ impl Storage {
             // Embeddings are derived data. For schema updates we drop/recreate to
             // guarantee a clean, consistent layout.
             if current_version < 3 {
-                self.conn.execute("DROP TABLE IF EXISTS embeddings", [])?;
+                tx.execute("DROP TABLE IF EXISTS embeddings", [])?;
             }
 
             // v4: Add model_id column to embeddings table BEFORE create_schema(),
@@ -236,22 +248,27 @@ impl Storage {
 
             self.set_schema_version(SCHEMA_VERSION)?;
         }
-
+        tx.commit()?;
         Ok(())
     }
 
-    fn get_schema_version(&self) -> i32 {
-        let result: Result<i32, _> = self.conn.query_row(
-            "SELECT value FROM meta WHERE key = 'schema_version'",
+    fn get_schema_version(&self) -> Result<i32> {
+        let (has_meta, empty): (bool, bool) = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'meta'),
+                    NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')",
             [],
-            |row| {
-                let value: String = row.get(0)?;
-                Ok(value.parse().unwrap_or(0))
-            },
-        );
-
-        // Treat missing schema table as version 0.
-        result.unwrap_or_default()
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if !has_meta {
+            anyhow::ensure!(empty, "Existing database has no xf schema metadata");
+            return Ok(0);
+        }
+        let value = self
+            .get_meta("schema_version")?
+            .context("Database is missing its schema_version")?;
+        let version: i32 = value.parse().context("Invalid database schema_version")?;
+        anyhow::ensure!(version >= 0, "Invalid database schema_version {version}");
+        Ok(version)
     }
 
     fn set_schema_version(&self, version: i32) -> Result<()> {
@@ -621,19 +638,9 @@ impl Storage {
         }
 
         info!("Migrating embeddings table: adding model_id column");
+        // The v7 table rebuild below installs the final composite key.
         self.conn.execute_batch(
-            r"
-            -- Add model_id column with default value
-            ALTER TABLE embeddings ADD COLUMN model_id TEXT NOT NULL DEFAULT 'default';
-
-            -- Drop old primary key index and create new composite one
-            DROP INDEX IF EXISTS sqlite_autoindex_embeddings_1;
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_embeddings_pk
-                ON embeddings(doc_id, doc_type, model_id);
-
-            -- Add model_id index for filtered queries
-            CREATE INDEX IF NOT EXISTS idx_embeddings_model ON embeddings(model_id);
-            ",
+            "ALTER TABLE embeddings ADD COLUMN model_id TEXT NOT NULL DEFAULT 'default';",
         )?;
 
         Ok(())
@@ -641,8 +648,7 @@ impl Storage {
 
     /// Preserve existing vectors as chunk zero while extending their key.
     fn migrate_v7_embedding_chunks(&self) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute_batch(
+        self.conn.execute_batch(
             "CREATE TABLE embeddings_v7 (
                 doc_id TEXT NOT NULL, doc_type TEXT NOT NULL,
                 embedding BLOB NOT NULL, content_hash BLOB, created_at TEXT NOT NULL,
@@ -659,7 +665,6 @@ impl Storage {
             CREATE INDEX idx_embeddings_hash ON embeddings(content_hash);
             CREATE INDEX idx_embeddings_model ON embeddings(model_id);",
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -1719,12 +1724,12 @@ impl Storage {
 
     fn check_schema_version(&self) -> HealthCheck {
         let current = self.get_schema_version();
-        if current == SCHEMA_VERSION {
+        if matches!(current, Ok(SCHEMA_VERSION)) {
             HealthCheck {
                 category: CheckCategory::Database,
                 name: "Schema version".to_string(),
                 status: CheckStatus::Pass,
-                message: format!("schema_version={current}"),
+                message: format!("schema_version={SCHEMA_VERSION}"),
                 suggestion: None,
             }
         } else {
@@ -1732,7 +1737,10 @@ impl Storage {
                 category: CheckCategory::Database,
                 name: "Schema version".to_string(),
                 status: CheckStatus::Error,
-                message: format!("schema_version={current}, expected={SCHEMA_VERSION}"),
+                message: current.map_or_else(
+                    |error| error.to_string(),
+                    |version| format!("schema_version={version}, expected={SCHEMA_VERSION}"),
+                ),
                 suggestion: Some(
                     "Run 'xf index --force' to rebuild the database and embeddings.".to_string(),
                 ),
@@ -5469,8 +5477,59 @@ mod tests {
     #[test]
     fn test_schema_version() {
         let storage = Storage::open_memory().unwrap();
-        let version = storage.get_schema_version();
+        let version = storage.get_schema_version().unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn v3_upgrade_is_atomic_and_preserves_vectors_on_retry() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta VALUES ('schema_version','3');
+             CREATE TABLE embeddings (
+                doc_id TEXT NOT NULL, doc_type TEXT NOT NULL, embedding BLOB NOT NULL,
+                content_hash BLOB, created_at TEXT NOT NULL, PRIMARY KEY(doc_id,doc_type));
+             INSERT INTO embeddings VALUES ('original','tweet',X'003C',NULL,'old');
+             CREATE TRIGGER stop_upgrade BEFORE INSERT ON meta
+                BEGIN SELECT RAISE(ABORT, 'version write failed'); END;",
+        )?;
+        let storage = Storage { conn };
+        let err = storage.migrate().unwrap_err();
+        assert!(err.to_string().contains("version write failed"), "{err}");
+        assert_eq!(storage.get_schema_version()?, 3);
+        assert!(
+            storage
+                .conn
+                .prepare("SELECT model_id FROM embeddings")
+                .is_err()
+        );
+        storage.conn.execute_batch("DROP TRIGGER stop_upgrade")?;
+        storage.migrate()?;
+        assert_eq!(storage.get_schema_version()?, SCHEMA_VERSION);
+        assert_eq!(storage.get_embedding("original", "tweet")?, Some(vec![1.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn refuse_invalid_or_future_schema_without_reinitializing_embeddings() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        storage.store_embedding("original", "tweet", &[1.0], None)?;
+        for version in ["invalid", "-1", "999"] {
+            storage.set_meta("schema_version", version)?;
+            assert!(storage.migrate().is_err());
+            assert_eq!(storage.get_embedding("original", "tweet")?, Some(vec![1.0]));
+            assert_eq!(
+                storage.get_meta("schema_version")?.as_deref(),
+                Some(version)
+            );
+        }
+        storage
+            .conn
+            .execute("DELETE FROM meta WHERE key = 'schema_version'", [])?;
+        assert!(storage.migrate().is_err());
+        assert_eq!(storage.get_embedding("original", "tweet")?, Some(vec![1.0]));
+        Ok(())
     }
 
     #[test]
@@ -5541,7 +5600,7 @@ mod tests {
         let storage = Storage { conn };
         storage.migrate().unwrap();
 
-        let version = storage.get_schema_version();
+        let version = storage.get_schema_version().unwrap();
         assert_eq!(version, SCHEMA_VERSION);
 
         let schema_sql: String = storage
@@ -6299,7 +6358,7 @@ mod tests {
         // tracks SCHEMA_VERSION at the top of this file; bump both
         // together when adding a new migration.
         let storage = Storage::open_memory().unwrap();
-        let version = storage.get_schema_version();
+        let version = storage.get_schema_version().unwrap();
         assert_eq!(version, SCHEMA_VERSION);
 
         // Store with model_id should work
