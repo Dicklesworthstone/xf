@@ -650,11 +650,14 @@ xf models benchmark --count 100
 
 ### `xf daemon`
 
-Manage the background model server (`start`, `stop`, `status`).
+Manage the background model server and its embedding jobs. Use `--db` to select the archive. With the daemon running, `submit` builds vectors directly from the indexed database, including after an import with `--no-embeddings`. A new submission supersedes unfinished passes for that archive. `cancel` also works after the daemon exits.
 
 ```bash
 xf daemon status
 xf daemon start
+xf --db archive.db --index archive-index daemon submit --two-tier
+xf --db archive.db daemon cancel --slot quality  # Keep the fast pass running
+xf --db archive.db daemon cancel                 # Cancel all active passes for this archive
 xf daemon stop
 ```
 

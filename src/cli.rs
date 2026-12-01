@@ -528,6 +528,8 @@ pub struct ModelsInfoArgs {
   xf daemon start --foreground       # Run in foreground (blocks until shutdown)
   xf daemon stop                     # Stop the running daemon
   xf daemon status                   # Show daemon status and loaded models
+  xf daemon submit --two-tier        # Embed the indexed archive in the background
+  xf daemon cancel --slot quality    # Cancel only the quality embedding pass
 "#)]
 pub struct DaemonArgs {
     #[command(subcommand)]
@@ -544,6 +546,24 @@ pub enum DaemonCommand {
 
     /// Show daemon status
     Status,
+
+    /// Generate embeddings from the indexed database using the running daemon
+    Submit {
+        /// Model for a single embedding pass
+        #[arg(long, conflicts_with = "two_tier")]
+        model: Option<String>,
+
+        /// Generate the configured fast and quality slots
+        #[arg(long)]
+        two_tier: bool,
+    },
+
+    /// Cancel queued or running embedding jobs in the selected archive
+    Cancel {
+        /// Cancel only this embedding slot (defaults to all slots)
+        #[arg(long, value_parser = ["default", "fast", "quality"])]
+        slot: Option<String>,
+    },
 }
 
 #[derive(Args, Debug)]

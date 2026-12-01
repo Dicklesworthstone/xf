@@ -2259,6 +2259,43 @@ fn test_primary_embedding_slot_controls_files_fallback_and_repair() {
 }
 
 #[test]
+fn daemon_cancel_scopes_by_archive_and_slot_without_starting_a_daemon() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    let storage = xf::storage::Storage::open(&db).unwrap();
+    let fast = storage.upsert_embedding_job("old/path", "fast", 10).unwrap();
+    let quality = storage
+        .upsert_embedding_job("old/path", "quality", 10)
+        .unwrap();
+    storage.start_embedding_job(quality).unwrap();
+
+    let cancel = |args: &[&str]| {
+        let output = xf_cmd_with_isolated_models(&db, &index)
+            .args(["daemon", "cancel", "--format", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        response["cancelled_count"].as_u64().unwrap()
+    };
+    assert_eq!(cancel(&["--slot", "quality"]), 1);
+    assert_eq!(cancel(&["--slot", "quality"]), 0);
+    let fast_job = storage.get_embedding_job(fast).unwrap().unwrap();
+    assert_eq!(fast_job.status.as_str(), "pending");
+    assert_eq!(cancel(&[]), 1);
+    assert_eq!(cancel(&[]), 0);
+
+    let missing = dir.path().join("missing.db");
+    xf_cmd_with_isolated_models(&missing, &index)
+        .args(["daemon", "cancel"])
+        .assert()
+        .failure();
+    assert!(!missing.exists());
+}
+
+#[test]
 fn indexing_bookmarks_before_text_sources_resolves_both_tweets_and_likes() {
     let (_archive, archive_path) = create_minimal_archive();
     fs::write(

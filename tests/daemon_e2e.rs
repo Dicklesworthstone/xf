@@ -390,6 +390,53 @@ fn find_xf_binary() -> anyhow::Result<PathBuf> {
 // Lifecycle Tests
 // =============================================================================
 
+/// Queue embeddings from an indexed SQLite archive without the original export.
+#[tokio::test]
+#[serial]
+async fn daemon_submit_embeds_existing_database() -> anyhow::Result<()> {
+    use xf::model::Like;
+    use xf::storage::{EmbeddingJobStatus, Storage};
+
+    let daemon = DaemonProcess::spawn().await?;
+    let dir = TempDir::new()?;
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    let mut storage = Storage::open(&db)?;
+    storage.store_likes(&[Like {
+        tweet_id: "42".into(),
+        full_text: Some("semantic retrieval".into()),
+        expanded_url: None,
+    }])?;
+    let output = Command::new(find_xf_binary()?)
+        .env("XF_DAEMON_SOCK", &daemon.socket_path)
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env_remove("XF_DIMS")
+        .arg("--db")
+        .arg(&db)
+        .arg("--index")
+        .arg(&index)
+        .args(["daemon", "submit", "--model", "hash", "--format", "json"])
+        .output()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(response["estimated_docs"], 1);
+    let id = response["job_id"].as_i64().expect("numeric job ID");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let job = storage.get_embedding_job(id)?.expect("submitted job");
+            match job.status {
+                EmbeddingJobStatus::Completed => return anyhow::Ok(()),
+                EmbeddingJobStatus::Failed => anyhow::bail!("job failed: {:?}", job.error_message),
+                _ => sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await??;
+    assert_eq!(storage.embedding_count_for_model("default")?, 1);
+    assert!(index.join(xf::vector::VECTOR_INDEX_FILENAME).exists());
+    Ok(())
+}
+
 /// Test that daemon starts and responds to health checks.
 #[tokio::test]
 #[serial]

@@ -5691,7 +5691,8 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
         DaemonCommand::Stop => {
             output.print("[blue]ℹ[/] Stopping daemon...");
 
-            let mut client = DaemonClient::new();
+            let mut client =
+                DaemonClient::with_config(xf::daemon::ClientConfig::default().without_auto_spawn());
             let runtime = tokio::runtime::Runtime::new()?;
 
             match runtime.block_on(client.shutdown()) {
@@ -5706,8 +5707,66 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
             }
         }
 
+        DaemonCommand::Submit { model, two_tier } => {
+            let db_path = get_db_path(cli);
+            let index_path = get_index_path(cli);
+            let storage = Storage::open_existing(&db_path)?;
+            if index_path.join("meta.json").try_exists()? {
+                SearchEngine::open(&index_path)?.check_database_account(&storage)?;
+            }
+            drop(storage);
+            let config = Config::load();
+            anyhow::ensure!(
+                config.semantic.effective_dimensions(None).is_none(),
+                "Custom embedding dimensions require synchronous indexing with xf index"
+            );
+            let (fast, quality) = if *two_tier {
+                (
+                    config.semantic.two_tier.fast_model,
+                    config.semantic.two_tier.quality_model,
+                )
+            } else {
+                (
+                    None,
+                    config.semantic.effective_model(model.as_deref()).map(str::to_string),
+                )
+            };
+            for name in fast.iter().chain(&quality) {
+                anyhow::ensure!(
+                    xf::model_registry::ModelRegistry::canonical_name(name).is_some(),
+                    "Unknown embedding model: {name}"
+                );
+            }
+            let job = tokio::runtime::Runtime::new()?
+                .block_on(try_background_embedding(&db_path, &index_path, *two_tier, fast, quality))
+                .context("Could not queue embeddings. Start the worker with xf daemon start")?;
+            let result = serde_json::json!({
+                "job_id": job.job_id,
+                "estimated_docs": job.estimated_docs,
+            });
+            print_daemon_job_result(
+                output,
+                &cli.format,
+                result,
+                &format!("Queued job #{} for {} documents.", job.job_id, job.estimated_docs),
+            )?;
+        }
+        DaemonCommand::Cancel { slot } => {
+            // The worker observes this database transaction even if it is busy.
+            // Interrupted jobs can also be cancelled after the daemon exits.
+            let storage = Storage::open_existing(get_db_path(cli))?;
+            let count = storage.cancel_archive_embedding_jobs(slot.as_deref())?;
+            let result = serde_json::json!({ "cancelled_count": count });
+            print_daemon_job_result(
+                output,
+                &cli.format,
+                result,
+                &format!("Cancelled {count} embedding job(s)."),
+            )?;
+        }
         DaemonCommand::Status => {
-            let mut client = DaemonClient::new();
+            let mut client =
+                DaemonClient::with_config(xf::daemon::ClientConfig::default().without_auto_spawn());
             let runtime = tokio::runtime::Runtime::new()?;
 
             match runtime.block_on(client.status()) {
@@ -5774,6 +5833,21 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
         }
     }
 
+    Ok(())
+}
+
+fn print_daemon_job_result(
+    output: &Output,
+    format: &OutputFormat,
+    result: serde_json::Value,
+    message: &str,
+) -> Result<()> {
+    match format {
+        OutputFormat::Json | OutputFormat::Jsonl => output.print_json(&result)?,
+        OutputFormat::JsonPretty => output.print_json_pretty(&result)?,
+        OutputFormat::Toon => output.print_data(&toon_rust::encode(result, None)),
+        _ => output.print(message),
+    }
     Ok(())
 }
 
