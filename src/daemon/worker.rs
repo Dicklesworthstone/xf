@@ -11,7 +11,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
-use crate::storage::{EmbeddingSourceChanged, EmbeddingStage, Storage};
+use crate::storage::{EmbeddingSourceChanged, EmbeddingStage, EmbeddingSubmission, Storage};
 
 /// Configuration for an embedding job.
 #[derive(Debug, Clone)]
@@ -34,7 +34,7 @@ pub enum WorkerMessage {
     /// Process the immutable job IDs created by one submission, in pass order.
     SubmitRegistered {
         config: EmbeddingJobConfig,
-        job_ids: Vec<i64>,
+        submission: EmbeddingSubmission,
         activity: EmbeddingJobActivity,
     },
     /// Shutdown the worker.
@@ -77,16 +77,20 @@ impl EmbeddingWorkerHandle {
         &self,
         permit: mpsc::Permit<'_, WorkerMessage>,
         config: EmbeddingJobConfig,
-        job_ids: Vec<i64>,
+        submission: EmbeddingSubmission,
     ) {
-        permit.send(self.registered_message(config, job_ids));
+        permit.send(self.registered_message(config, submission));
     }
 
-    fn registered_message(&self, config: EmbeddingJobConfig, job_ids: Vec<i64>) -> WorkerMessage {
+    fn registered_message(
+        &self,
+        config: EmbeddingJobConfig,
+        submission: EmbeddingSubmission,
+    ) -> WorkerMessage {
         self.active_jobs.fetch_add(1, Ordering::AcqRel);
         WorkerMessage::SubmitRegistered {
             config,
-            job_ids,
+            submission,
             activity: EmbeddingJobActivity(Arc::clone(&self.active_jobs)),
         }
     }
@@ -104,12 +108,12 @@ impl EmbeddingWorkerHandle {
             } else {
                 &["default"]
             };
-            let job_ids = storage.submit_embedding_jobs(
+            let submission = storage.submit_embedding_jobs(
                 &config.db_path.to_string_lossy(),
                 slots,
                 storage.embeddable_document_count()?,
             )?;
-            permit.send(handle.registered_message(config, job_ids));
+            permit.send(handle.registered_message(config, submission));
             Ok(())
         })
         .await?
@@ -141,7 +145,10 @@ impl EmbeddingWorker {
     pub fn new() -> (Self, EmbeddingWorkerHandle) {
         let (sender, receiver) = mpsc::channel(32);
         let worker = Self { receiver };
-        let handle = EmbeddingWorkerHandle { sender, active_jobs: Arc::new(AtomicUsize::new(0)) };
+        let handle = EmbeddingWorkerHandle {
+            sender,
+            active_jobs: Arc::new(AtomicUsize::new(0)),
+        };
         (worker, handle)
     }
 
@@ -151,16 +158,29 @@ impl EmbeddingWorker {
 
         while let Some(msg) = self.receiver.recv().await {
             match msg {
-                WorkerMessage::SubmitRegistered { config, job_ids, activity } => {
+                WorkerMessage::SubmitRegistered {
+                    config,
+                    submission,
+                    activity,
+                } => {
                     let db_path = config.db_path.clone();
-                    let submitted = job_ids.clone();
-                    let result = tokio::task::spawn_blocking(move || Self::process_job(&config, &job_ids)).await;
-                    if let Err(error) = result.map_err(anyhow::Error::from).and_then(std::convert::identity) {
+                    let attempt = submission.clone();
+                    let result =
+                        tokio::task::spawn_blocking(move || Self::process_job(&config, &attempt))
+                            .await
+                            .map_err(anyhow::Error::from)
+                            .flatten();
+                    if let Err(error) = result {
                         error!("Embedding job failed: {error}");
-                        if let Ok(storage) = Storage::open_existing(&db_path) {
-                            for id in submitted {
-                                if let Err(err) = storage.fail_embedding_job(id, &error.to_string()) {
-                                    error!("Failed to record failure for embedding job {id}: {err}");
+                        if let Ok(Some(storage)) = open_submission_db(&db_path, &submission) {
+                            let message = error.to_string();
+                            for id in submission.job_ids {
+                                if let Err(err) = storage.fail_submitted_embedding_job(
+                                    id,
+                                    &message,
+                                    &submission.archive_id,
+                                ) {
+                                    error!("Cannot mark embedding job {id} failed: {err}");
                                 }
                             }
                         }
@@ -179,7 +199,11 @@ impl EmbeddingWorker {
 
     /// Process only jobs registered by this submission. A fresh submission
     /// atomically retires interrupted attempts and supplies fresh IDs.
-    fn process_job(config: &EmbeddingJobConfig, job_ids: &[i64]) -> anyhow::Result<()> {
+    fn process_job(
+        config: &EmbeddingJobConfig,
+        submission: &EmbeddingSubmission,
+    ) -> anyhow::Result<()> {
+        let job_ids = &submission.job_ids;
         let db_path_str = config.db_path.to_string_lossy().to_string();
         let start = Instant::now();
 
@@ -216,8 +240,11 @@ impl EmbeddingWorker {
 
         anyhow::ensure!(job_ids.len() == passes.len(), "Missing embedding pass IDs");
         for ((model_id, model_name, use_semantic), &job_id) in passes.into_iter().zip(job_ids) {
-            let storage = Storage::open_existing(&config.db_path)?;
-            if !storage.claim_embedding_job(job_id, storage.embeddable_document_count()?)? {
+            let Some(storage) = open_submission_db(&config.db_path, submission)? else {
+                return Ok(());
+            };
+            let count = storage.embeddable_document_count()?;
+            if !storage.claim_embedding_job(job_id, count, &submission.archive_id)? {
                 continue;
             }
             // Only fall back to the fast slot populated by this submission.
@@ -226,17 +253,26 @@ impl EmbeddingWorker {
                     job.status == crate::storage::EmbeddingJobStatus::Completed
                 });
             info!("Processing {model_id} pass (model: {model_name}) for {db_path_str}");
+            let pass = EmbeddingPass {
+                storage: &storage,
+                config,
+                model_id,
+                job_id,
+                archive_id: &submission.archive_id,
+                fast_ready,
+            };
             // A different connection can update an unrelated slot while this
             // stage is open. Re-read the archive once if this attempt still owns the slot.
             for retry in [false, true] {
                 if !storage.embedding_job_is_running(job_id)? {
                     break;
                 }
-                match Self::generate_embeddings_with_progress_sync(
-                    &storage, &config.index_path, model_id, &model_name, use_semantic, job_id, fast_ready,
-                ) {
+                match pass.generate_embeddings_with_progress_sync(&model_name, use_semantic) {
                     Err(err) if !retry && err.is::<EmbeddingSourceChanged>() => continue,
-                    result => { result?; break; }
+                    result => {
+                        result?;
+                        break;
+                    }
                 }
             }
         }
@@ -250,19 +286,34 @@ impl EmbeddingWorker {
 
         Ok(())
     }
+}
 
+/// Inspect identity without running migrations on a replacement at the same path.
+fn open_submission_db(path: &Path, submission: &EmbeddingSubmission) -> anyhow::Result<Option<Storage>> {
+    if Storage::embedding_db_id_at(path)?.as_deref() != Some(submission.archive_id.as_str()) {
+        return Ok(None);
+    }
+    Storage::open_existing(path).map(Some)
+}
+
+struct EmbeddingPass<'a> {
+    storage: &'a Storage,
+    config: &'a EmbeddingJobConfig,
+    model_id: &'a str,
+    job_id: i64,
+    archive_id: &'a str,
+    fast_ready: bool,
+}
+
+impl EmbeddingPass<'_> {
     /// Generate embeddings with progress tracking.
     ///
     /// All inference and staging run on the blocking worker thread.
     #[allow(clippy::too_many_lines)]
     fn generate_embeddings_with_progress_sync(
-        storage: &Storage,
-        index_path: &Path,
-        model_id: &str,
+        &self,
         model_name: &str,
         use_semantic: bool,
-        job_id: i64,
-        fast_ready: bool,
     ) -> anyhow::Result<()> {
         use crate::canonicalize::{canonicalize_for_embedding, content_hash};
         use crate::embedder::Embedder;
@@ -274,11 +325,17 @@ impl EmbeddingWorker {
         const EMBED_CHUNK_SIZE: usize = 1000;
         const PROGRESS_UPDATE_INTERVAL: usize = 100;
 
+        let Self {
+            storage,
+            model_id,
+            job_id,
+            ..
+        } = *self;
         let stage = storage.stage_embedding_slot(model_id, true)?;
         if storage.embeddable_document_count()? == 0 {
             stage.storage().clear_embeddings()?;
             let model_name = ModelRegistry::canonical_name(model_name).unwrap_or(model_name);
-            return Self::publish_job_index(storage, stage, index_path, model_id, model_name, job_id, fast_ready);
+            return self.publish_index(stage, model_name);
         }
 
         // Create the embedder
@@ -346,7 +403,7 @@ impl EmbeddingWorker {
 
         if docs.is_empty() {
             staged_storage.clear_embeddings()?;
-            return Self::publish_job_index(storage, stage, index_path, model_id, embedder.model_name(), job_id, fast_ready);
+            return self.publish_index(stage, embedder.model_name());
         }
 
         let embed_cfg = crate::EmbeddingConfig {
@@ -495,20 +552,20 @@ impl EmbeddingWorker {
             }
         }
 
-        Self::publish_job_index(storage, stage, index_path, model_id, &target_model_name, job_id, fast_ready)
+        self.publish_index(stage, &target_model_name)
     }
 
     /// Build the cache privately, then install the finished file and select
     /// its slot while SQLite holds the job ownership and generation checks.
-    fn publish_job_index(
-        storage: &Storage,
-        stage: EmbeddingStage<'_>,
-        index_path: &Path,
-        model_id: &str,
-        model_name: &str,
-        job_id: i64,
-        fast_ready: bool,
-    ) -> anyhow::Result<()> {
+    fn publish_index(&self, stage: EmbeddingStage<'_>, model_name: &str) -> anyhow::Result<()> {
+        let Self {
+            storage,
+            model_id,
+            job_id,
+            fast_ready,
+            ..
+        } = *self;
+        let index_path = &self.config.index_path;
         if !storage.embedding_job_is_running(job_id)? {
             return Ok(());
         }
@@ -516,10 +573,22 @@ impl EmbeddingWorker {
         let temporary = tempfile::tempdir_in(index_path)?;
         let filename = crate::vector::vector_index_filename(model_id)?;
         let stats = crate::vector::write_vector_index_named(
-            temporary.path(), stage.storage(), filename, Some(model_id),
+            temporary.path(),
+            stage.storage(),
+            filename,
+            Some(model_id),
         )?;
         storage.publish_embedding_job_slot(stage, model_id, model_name, job_id, || {
-            let primary = if fast_ready && stats.record_count == 0 { "fast" } else { model_id };
+            let current_archive_id = Storage::embedding_db_id_at(&self.config.db_path)?;
+            anyhow::ensure!(
+                current_archive_id.as_deref() == Some(self.archive_id),
+                "Archive database was replaced while generating embeddings"
+            );
+            let primary = if fast_ready && stats.record_count == 0 {
+                "fast"
+            } else {
+                model_id
+            };
             storage.set_primary_embedding_model_id(primary)?;
             if stats.record_count > 0 {
                 std::fs::rename(temporary.path().join(filename), index_path.join(filename))?;
@@ -572,27 +641,25 @@ mod tests {
             } else {
                 &["default"]
             };
-            let mut submitted = Vec::new();
             for slot in slots {
                 storage.store_embedding_with_model("stale", "tweet", &[1.0, 0.0], None, slot)?;
-                submitted.push(storage.upsert_embedding_job(
-                    &db_path.to_string_lossy(),
-                    slot,
-                    0,
-                )?);
             }
-            EmbeddingWorker::process_job(&EmbeddingJobConfig {
+            let submitted = storage.submit_embedding_jobs(&db_path.to_string_lossy(), slots, 0)?;
+            EmbeddingWorker::process_job(
+                &EmbeddingJobConfig {
                     db_path: db_path.clone(),
                     index_path: directory.path().join("index"),
                     two_tier,
                     fast_model: None,
                     quality_model: None,
-                }, &submitted)?;
+                },
+                &submitted,
+            )?;
             assert_eq!(
                 storage.primary_embedding_model_id()?,
                 if two_tier { "fast" } else { "default" }
             );
-            for id in submitted {
+            for id in submitted.job_ids {
                 let job = storage.get_embedding_job(id)?.unwrap();
                 assert_eq!(job.status, crate::storage::EmbeddingJobStatus::Completed);
                 assert_eq!((job.completed_docs, job.total_docs), (0, 0));
@@ -603,13 +670,27 @@ mod tests {
     }
 
     fn publish_fixture_slots(storage: &Storage, config: &EmbeddingJobConfig) -> anyhow::Result<()> {
-        let slots: &[&str] = if config.two_tier { &["fast", "quality"] } else { &["default"] };
-        let ids = storage.submit_embedding_jobs(&config.db_path.to_string_lossy(), slots, 1)?;
-        for (&slot, id) in slots.iter().zip(ids) {
-            assert!(storage.claim_embedding_job(id, 1)?);
+        let slots: &[&str] = if config.two_tier {
+            &["fast", "quality"]
+        } else {
+            &["default"]
+        };
+        let submitted = storage.submit_embedding_jobs(&config.db_path.to_string_lossy(), slots, 1)?;
+        for (&slot, id) in slots.iter().zip(submitted.job_ids) {
+            assert!(storage.claim_embedding_job(id, 1, &submitted.archive_id)?);
             let stage = storage.stage_embedding_slot(slot, true)?;
-            let name = storage.get_embedding_model(slot)?.unwrap_or_else(|| "hash-fnv1a-384".into());
-            EmbeddingWorker::publish_job_index(storage, stage, &config.index_path, slot, &name, id, slot == "quality")?;
+            let name = storage
+                .get_embedding_model(slot)?
+                .unwrap_or_else(|| "hash-fnv1a-384".into());
+            EmbeddingPass {
+                storage,
+                config,
+                model_id: slot,
+                job_id: id,
+                archive_id: &submitted.archive_id,
+                fast_ready: slot == "quality",
+            }
+            .publish_index(stage, &name)?;
         }
         Ok(())
     }
@@ -620,8 +701,11 @@ mod tests {
         let db_path = directory.path().join("archive.db");
         let storage = Storage::open(&db_path)?;
         let config = EmbeddingJobConfig {
-            db_path: db_path.clone(), index_path: directory.path().join("index"),
-            two_tier: false, fast_model: None, quality_model: None,
+            db_path: db_path.clone(),
+            index_path: directory.path().join("index"),
+            two_tier: false,
+            fast_model: None,
+            quality_model: None,
         };
         let (worker, handle) = EmbeddingWorker::new();
         handle.submit(config.clone()).await?;
@@ -630,24 +714,103 @@ mod tests {
         // A submission accepted just behind the shutdown message still drains.
         handle.shutdown().await?;
         handle.submit(config).await?;
-        let replacement = storage.get_job_status(&db_path.to_string_lossy())?
-            .into_iter().find(|job| job.id != cancelled).unwrap().id;
+        let replacement = storage
+            .get_job_status(&db_path.to_string_lossy())?
+            .into_iter()
+            .find(|job| job.id != cancelled)
+            .unwrap()
+            .id;
         assert!(handle.has_active_work());
         worker.run().await;
         assert!(!handle.has_active_work());
-        assert_eq!(storage.get_embedding_job(replacement)?.unwrap().status, crate::storage::EmbeddingJobStatus::Completed);
+        assert_eq!(
+            storage.get_embedding_job(replacement)?.unwrap().status,
+            crate::storage::EmbeddingJobStatus::Completed
+        );
         // The replaced job ID cannot claim or alter the current attempt.
-        assert!(!storage.claim_embedding_job(cancelled, 0)?);
+        let archive_id = Storage::embedding_db_id_at(&db_path)?.unwrap();
+        assert!(!storage.claim_embedding_job(cancelled, 0, &archive_id)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_job_cannot_claim_identical_id_in_rebuilt_archive() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("archive.db");
+        let storage = Storage::open(&db_path)?;
+        let config = EmbeddingJobConfig {
+            db_path: db_path.clone(),
+            index_path: directory.path().join("index"),
+            two_tier: false,
+            fast_model: None,
+            quality_model: None,
+        };
+        let (worker, handle) = EmbeddingWorker::new();
+        handle.submit(config.clone()).await?;
+        let old_id = storage.get_job_status(&db_path.to_string_lossy())?[0].id;
+        drop(storage);
+        std::fs::rename(&db_path, directory.path().join("retired.db"))?;
+
+        let replacement = Storage::open(&db_path)?;
+        let new = replacement.submit_embedding_jobs(&db_path.to_string_lossy(), &["default"], 0)?;
+        assert_eq!(new.job_ids[0], old_id);
+        handle.shutdown().await?;
+        worker.run().await;
+        let untouched = replacement.get_embedding_job(old_id)?.unwrap();
+        assert_eq!(untouched.status, crate::storage::EmbeddingJobStatus::Pending);
+        assert!(!config.index_path.exists());
+
+        EmbeddingWorker::process_job(&config, &new)?;
+        let finished = replacement.get_embedding_job(old_id)?.unwrap();
+        assert_eq!(finished.status, crate::storage::EmbeddingJobStatus::Completed);
         Ok(())
     }
 
     #[test]
-    fn cancelling_fast_does_not_promote_its_stale_vectors_for_empty_quality() -> anyhow::Result<()> {
+    fn detached_worker_rolls_back_before_installing_vector_file() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let old_path = dir.path().join("detached.db");
+        let old = Storage::open(&old_path)?;
+        let job = old.submit_embedding_jobs(&old_path.to_string_lossy(), &["default"], 1)?;
+        let id = job.job_ids[0];
+        assert!(old.claim_embedding_job(id, 1, &job.archive_id)?);
+        let stage = old.stage_embedding_slot("default", false)?;
+        stage.storage().store_embedding("stale", "tweet", &[1.0, 0.0], None)?;
+
+        // Keep the worker's open connection while its configured path names
+        // another database, as it would after an on-disk replacement.
+        let config = EmbeddingJobConfig {
+            db_path: dir.path().join("archive.db"),
+            index_path: dir.path().join("index"),
+            two_tier: false,
+            fast_model: None,
+            quality_model: None,
+        };
+        let replacement = Storage::open(&config.db_path)?;
+        replacement.submit_embedding_jobs(&config.db_path.to_string_lossy(), &["default"], 1)?;
+        let pass = EmbeddingPass {
+            storage: &old,
+            config: &config,
+            model_id: "default",
+            job_id: id,
+            archive_id: &job.archive_id,
+            fast_ready: false,
+        };
+        assert!(pass.publish_index(stage, "hash-fnv1a-384").is_err());
+        assert!(!config.index_path.join(crate::vector::VECTOR_INDEX_FILENAME).exists());
+        assert_eq!(old.embedding_count_for_model("default")?, 0);
+        assert!(old.embedding_job_is_running(id)?);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_quality_does_not_promote_cancelled_fast_pass() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let db_path = directory.path().join("archive.db");
         let storage = Storage::open(&db_path)?;
         storage.store_embedding_with_model("stale", "tweet", &[1.0, 0.0], None, "fast")?;
-        let ids = storage.submit_embedding_jobs(&db_path.to_string_lossy(), &["fast", "quality"], 0)?;
+        let ids =
+            storage.submit_embedding_jobs(&db_path.to_string_lossy(), &["fast", "quality"], 0)?;
         storage.cancel_embedding_jobs(&db_path.to_string_lossy(), Some("fast"))?;
         let config = EmbeddingJobConfig {
             db_path,

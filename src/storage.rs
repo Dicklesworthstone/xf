@@ -41,6 +41,14 @@ pub struct Storage {
     conn: Connection,
 }
 
+/// Identifies queued passes in the archive that registered them. Rebuilding an
+/// archive at the same path can reuse SQLite row IDs.
+#[derive(Clone, Debug)]
+pub struct EmbeddingSubmission {
+    pub(crate) archive_id: String,
+    pub(crate) job_ids: Vec<i64>,
+}
+
 /// A concurrent write made the staged view of the archive obsolete.
 #[derive(Debug, thiserror::Error)]
 #[error("Archive changed during embedding generation; retry embedding generation")]
@@ -3897,9 +3905,15 @@ impl Storage {
         db_path: &str,
         model_ids: &[&str],
         total_docs: i64,
-    ) -> Result<Vec<i64>> {
+    ) -> Result<EmbeddingSubmission> {
         anyhow::ensure!(!model_ids.is_empty(), "No embedding slots requested");
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('embedding_job_archive', lower(hex(randomblob(16))))
+             ON CONFLICT(key) DO NOTHING",
+            [],
+        )?;
+        let archive_id = self.get_meta("embedding_job_archive")?.context("Missing archive identity")?;
         self.cancel_archive_embedding_jobs(None)?;
         let mut ids = Vec::with_capacity(model_ids.len());
         for (index, &model_id) in model_ids.iter().enumerate() {
@@ -3911,15 +3925,43 @@ impl Storage {
             ids.push(self.upsert_embedding_job(db_path, model_id, total_docs)?);
         }
         tx.commit()?;
-        Ok(ids)
+        Ok(EmbeddingSubmission { archive_id, job_ids: ids })
+    }
+
+    /// Read the identity at a pathname without initializing or modifying it.
+    /// Workers recheck this under the source writer lock before installing files.
+    pub(crate) fn embedding_db_id_at(path: &Path) -> Result<Option<String>> {
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let has_meta: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'meta' AND type = 'table')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_meta {
+            return Ok(None);
+        }
+        Ok(conn.query_row(
+            "SELECT value FROM meta WHERE key = 'embedding_job_archive'",
+            [],
+            |row| row.get(0),
+        ).optional()?)
     }
 
     /// Claim an exact queued pass, refreshing the document count at execution.
-    pub(crate) fn claim_embedding_job(&self, job_id: i64, total_docs: i64) -> Result<bool> {
+    pub(crate) fn claim_embedding_job(
+        &self, job_id: i64, total_docs: i64, archive_id: &str,
+    ) -> Result<bool> {
         let changed = self.conn.execute(
             "UPDATE embedding_jobs SET status = 'in_progress', started_at = ?, total_docs = ?
-             WHERE id = ? AND status = 'pending'",
-            params![Utc::now().to_rfc3339(), total_docs, job_id],
+             WHERE id = ? AND status = 'pending'
+                AND ? = (SELECT value FROM meta WHERE key = 'embedding_job_archive')",
+            params![Utc::now().to_rfc3339(), total_docs, job_id, archive_id],
         )?;
         Ok(changed == 1)
     }
@@ -3984,11 +4026,26 @@ impl Storage {
     ///
     /// Returns an error if the database operation fails.
     pub fn fail_embedding_job(&self, job_id: i64, error_message: &str) -> Result<()> {
+        self.record_job_failure(job_id, error_message, None)
+    }
+
+    /// Record a worker failure after reopening an archive, only if this is
+    /// still the database that registered the failed task.
+    pub(crate) fn fail_submitted_embedding_job(
+        &self, job_id: i64, error_message: &str, archive_id: &str,
+    ) -> Result<()> {
+        self.record_job_failure(job_id, error_message, Some(archive_id))
+    }
+
+    fn record_job_failure(
+        &self, job_id: i64, error_message: &str, archive_id: Option<&str>,
+    ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "UPDATE embedding_jobs SET status = 'failed', completed_at = ?, error_message = ?
-             WHERE id = ? AND status IN ('pending', 'in_progress')",
-            params![now, error_message, job_id],
+             WHERE id = ? AND status IN ('pending', 'in_progress')
+                AND (?4 IS NULL OR ?4 = (SELECT value FROM meta WHERE key = 'embedding_job_archive'))",
+            params![now, error_message, job_id, archive_id],
         )?;
         Ok(())
     }
@@ -6666,9 +6723,9 @@ mod tests {
         let control = Storage::open(&path)?;
         let db = "archive";
         let jobs = control.submit_embedding_jobs(db, &["fast", "quality"], 2)?;
-        let (fast, quality) = (jobs[0], jobs[1]);
-        assert!(storage.claim_embedding_job(fast, 2)?);
-        assert!(!storage.claim_embedding_job(fast, 2)?);
+        let (fast, quality) = (jobs.job_ids[0], jobs.job_ids[1]);
+        assert!(storage.claim_embedding_job(fast, 2, &jobs.archive_id)?);
+        assert!(!storage.claim_embedding_job(fast, 2, &jobs.archive_id)?);
         let stage = storage.stage_embedding_slot("fast", false)?;
         stage.storage().store_embedding_with_model(
             "obsolete", "tweet", &[1.0], None, "fast",
@@ -6687,11 +6744,12 @@ mod tests {
         assert_eq!(stopped.completed_docs, 0);
         assert_eq!(storage.embedding_count_for_model("fast")?, 0);
 
-        assert!(storage.claim_embedding_job(quality, 2)?);
+        assert!(storage.claim_embedding_job(quality, 2, &jobs.archive_id)?);
         let stage = storage.stage_embedding_slot("quality", false)?;
-        let replacement = control.submit_embedding_jobs(db, &["quality"], 3)?[0];
+        let new = control.submit_embedding_jobs(db, &["quality"], 3)?;
+        let replacement = new.job_ids[0];
         assert_ne!(quality, replacement);
-        assert!(storage.claim_embedding_job(replacement, 3)?);
+        assert!(storage.claim_embedding_job(replacement, 3, &new.archive_id)?);
         storage.fail_embedding_job(quality, "old submission")?;
         assert!(!storage.publish_embedding_job_slot(stage, "quality", "test", quality, || {
             panic!("replaced pass tried to install its index")
@@ -6704,8 +6762,9 @@ mod tests {
     fn job_publication_commits_vectors_generation_pointer_and_status_together() -> Result<()> {
         let storage = Storage::open_memory()?;
         storage.set_primary_embedding_model_id("default")?;
-        let id = storage.submit_embedding_jobs("db", &["fast"], 1)?[0];
-        assert!(storage.claim_embedding_job(id, 1)?);
+        let submission = storage.submit_embedding_jobs("db", &["fast"], 1)?;
+        let id = submission.job_ids[0];
+        assert!(storage.claim_embedding_job(id, 1, &submission.archive_id)?);
         for fail in [true, false] {
             let stage = storage.stage_embedding_slot("fast", false)?;
             stage.storage().store_embedding_with_model(
@@ -6742,8 +6801,9 @@ mod tests {
         let storage = Storage::open(&path)?;
         std::os::unix::fs::symlink(&path, &alias)?;
         let alias_storage = Storage::open(&alias)?;
-        let original = storage.submit_embedding_jobs(path.to_str().unwrap(), &["fast"], 1)?[0];
-        assert!(storage.claim_embedding_job(original, 1)?);
+        let first = storage.submit_embedding_jobs(path.to_str().unwrap(), &["fast"], 1)?;
+        let original = first.job_ids[0];
+        assert!(storage.claim_embedding_job(original, 1, &first.archive_id)?);
         let stage = storage.stage_embedding_slot("fast", false)?;
         let next = alias_storage.submit_embedding_jobs(
             alias.to_str().unwrap(), &["fast", "quality"], 1,
@@ -6751,18 +6811,50 @@ mod tests {
         assert!(!storage.publish_embedding_job_slot(stage, "fast", "old", original, || {
             panic!("superseded alias tried to publish")
         })?);
-        assert!(alias_storage.claim_embedding_job(next[0], 1)?);
+        assert_eq!(next.archive_id, first.archive_id);
+        assert!(alias_storage.claim_embedding_job(next.job_ids[0], 1, &next.archive_id)?);
         assert_eq!(storage.cancel_archive_embedding_jobs(Some("quality"))?, 1);
-        assert!(storage.embedding_job_is_running(next[0])?);
-        assert!(!alias_storage.claim_embedding_job(next[1], 1)?);
+        assert!(storage.embedding_job_is_running(next.job_ids[0])?);
+        assert!(!alias_storage.claim_embedding_job(next.job_ids[1], 1, &next.archive_id)?);
+        Ok(())
+    }
+
+    #[test]
+    fn rebuilt_archive_rejects_queued_claims_and_cleanup_with_reused_ids() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("jobs.db");
+        let previous = dir.path().join("previous.db");
+        let db = path.to_str().unwrap();
+        assert!(Storage::embedding_db_id_at(&path)?.is_none());
+        assert!(!path.exists());
+
+        let old = Storage::open(&path)?.submit_embedding_jobs(db, &["default"], 1)?;
+        std::fs::rename(&path, &previous)?;
+        let rebuilt = Storage::open(&path)?;
+        assert!(Storage::embedding_db_id_at(&path)?.is_none());
+        let new = rebuilt.submit_embedding_jobs(db, &["default"], 2)?;
+        assert_eq!(old.job_ids, new.job_ids);
+        assert_ne!(old.archive_id, new.archive_id);
+        assert_eq!(Storage::embedding_db_id_at(&previous)?.as_deref(), Some(old.archive_id.as_str()));
+        assert_eq!(Storage::embedding_db_id_at(&path)?.as_deref(), Some(new.archive_id.as_str()));
+
+        let id = new.job_ids[0];
+        assert!(!rebuilt.claim_embedding_job(id, 1, &old.archive_id)?);
+        rebuilt.fail_submitted_embedding_job(id, "stale queued failure", &old.archive_id)?;
+        assert!(rebuilt.claim_embedding_job(id, 2, &new.archive_id)?);
+        rebuilt.fail_submitted_embedding_job(id, "stale cleanup", &old.archive_id)?;
+        assert!(rebuilt.embedding_job_is_running(id)?);
+        rebuilt.fail_submitted_embedding_job(id, "current failure", &new.archive_id)?;
+        assert_eq!(rebuilt.get_embedding_job(id)?.unwrap().error_message.as_deref(), Some("current failure"));
         Ok(())
     }
 
     #[test]
     fn failed_multi_pass_submission_preserves_previous_jobs() -> Result<()> {
         let storage = Storage::open_memory()?;
-        let old = storage.submit_embedding_jobs("db", &["default"], 1)?[0];
-        assert!(storage.claim_embedding_job(old, 1)?);
+        let first = storage.submit_embedding_jobs("db", &["default"], 1)?;
+        let old = first.job_ids[0];
+        assert!(storage.claim_embedding_job(old, 1, &first.archive_id)?);
         assert!(storage.submit_embedding_jobs("db", &["fast", "fast"], 2).is_err());
         assert!(storage.embedding_job_is_running(old)?);
         assert_eq!(storage.get_job_status("db")?.len(), 1);

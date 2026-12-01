@@ -674,7 +674,7 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
             } else {
                 &["default"]
             };
-            let job_ids =
+            let submission =
                 match storage.submit_embedding_jobs(&db_path.to_string_lossy(), slots, doc_count) {
                     Ok(ids) => ids,
                     Err(e) => {
@@ -684,7 +684,7 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
                         );
                     }
                 };
-            let Some(&job_id) = job_ids.last() else {
+            let Some(&job_id) = submission.job_ids.last() else {
                 return Response::error(error_codes::INTERNAL, "Missing registered embedding job");
             };
             let config = EmbeddingJobConfig {
@@ -694,7 +694,7 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
                 fast_model,
                 quality_model,
             };
-            handle.enqueue_reserved(permit, config, job_ids);
+            handle.enqueue_reserved(permit, config, submission);
 
             Response::JobSubmitted {
                 job_id,
@@ -968,7 +968,9 @@ mod tests {
             fast_model: None,
             quality_model: None,
         };
-        handle.enqueue_reserved(handle.try_reserve_submission().unwrap(), config, vec![1]);
+        let storage = crate::storage::Storage::open_memory().unwrap();
+        let submission = storage.submit_embedding_jobs("archive.db", &["default"], 0).unwrap();
+        handle.enqueue_reserved(handle.try_reserve_submission().unwrap(), config, submission);
         assert_eq!(state.remaining_idle_time(timeout), Some(timeout));
         drop(worker);
         assert_eq!(state.remaining_idle_time(timeout), None);
