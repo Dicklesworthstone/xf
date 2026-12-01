@@ -27,6 +27,11 @@ fn job_path(path: &str) -> anyhow::Result<String> {
         .map_err(|_| anyhow::anyhow!("Embedding job path is not valid UTF-8"))
 }
 
+/// A mutating request was sent, but its result could not be confirmed.
+#[derive(Debug, thiserror::Error)]
+#[error("The daemon may have applied the request. Check `xf daemon status` before retrying")]
+pub struct UnconfirmedDaemonRequest;
+
 /// Client configuration.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -147,13 +152,16 @@ impl DaemonClient {
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Socket doesn't exist - daemon not running
                 if !self.config.auto_spawn {
-                    anyhow::bail!("daemon not running and auto-spawn disabled");
+                    return Err(
+                        anyhow::Error::new(e).context("daemon not running and auto-spawn disabled")
+                    );
                 }
             }
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
                 // Stale socket - daemon crashed
                 if !self.config.auto_spawn {
-                    anyhow::bail!("daemon not responding and auto-spawn disabled");
+                    return Err(anyhow::Error::new(e)
+                        .context("daemon not responding and auto-spawn disabled"));
                 }
             }
             Ok(Err(e)) => return Err(e.into()),
@@ -238,6 +246,7 @@ impl DaemonClient {
 
             match self.try_send(&request).await {
                 Ok(response) => return Ok(response),
+                Err(e) if e.is::<UnconfirmedDaemonRequest>() => return Err(e),
                 Err(e) => {
                     tracing::warn!(attempt, error = %e, "request failed");
                     last_error = Some(e);
@@ -270,7 +279,23 @@ impl DaemonClient {
         stream.write_u32(bytes.len() as u32).await?;
         stream.write_all(&bytes).await?;
 
-        // Read response
+        // The daemon dispatches only complete frames. After this write, a lost
+        // acknowledgement must not replay a mutation or trigger local fallback.
+        let reply = self.read_response(&mut stream, id).await;
+        match request {
+            Request::SubmitEmbeddingJob { .. }
+            | Request::CancelEmbeddingJob { .. }
+            | Request::Shutdown => reply.map_err(|error| error.context(UnconfirmedDaemonRequest)),
+            Request::Health
+            | Request::Status
+            | Request::Embed { .. }
+            | Request::Rerank { .. }
+            | Request::EmbeddingJobStatus { .. } => reply,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn read_response(&self, stream: &mut UnixStream, id: u64) -> anyhow::Result<Response> {
         let resp_len = tokio::time::timeout(self.config.request_timeout, stream.read_u32())
             .await
             .map_err(|_| anyhow::anyhow!("response timeout"))?? as usize;
@@ -297,8 +322,21 @@ impl DaemonClient {
             );
         }
 
-        // Decode response
-        let response: Response = rmp_serde::from_slice(&resp_envelope.payload)?;
+        let response = resp_envelope.to_response()?;
+        // An overloaded daemon rejects the connection before reading its request ID.
+        let rejected_at_accept = resp_envelope.id == 0
+            && matches!(
+                response,
+                Response::Error {
+                    code: super::protocol::error_codes::OVERLOADED,
+                    ..
+                }
+            );
+        anyhow::ensure!(
+            resp_envelope.id == id || rejected_at_accept,
+            "response ID mismatch: got {}, expected {id}",
+            resp_envelope.id
+        );
         Ok(response)
     }
 
@@ -412,7 +450,10 @@ impl DaemonClient {
             Response::Error { code, message } => {
                 anyhow::bail!("shutdown error {code}: {message}")
             }
-            other => anyhow::bail!("unexpected response: {other:?}"),
+            other => {
+                Err(anyhow::anyhow!("unexpected response: {other:?}")
+                    .context(UnconfirmedDaemonRequest))
+            }
         }
     }
 
@@ -452,7 +493,10 @@ impl DaemonClient {
             Response::Error { code, message } => {
                 anyhow::bail!("job submit error {code}: {message}")
             }
-            other => anyhow::bail!("unexpected response: {other:?}"),
+            other => {
+                Err(anyhow::anyhow!("unexpected response: {other:?}")
+                    .context(UnconfirmedDaemonRequest))
+            }
         }
     }
 
@@ -496,7 +540,10 @@ impl DaemonClient {
             Response::Error { code, message } => {
                 anyhow::bail!("job cancel error {code}: {message}")
             }
-            other => anyhow::bail!("unexpected response: {other:?}"),
+            other => {
+                Err(anyhow::anyhow!("unexpected response: {other:?}")
+                    .context(UnconfirmedDaemonRequest))
+            }
         }
     }
 }
@@ -671,6 +718,85 @@ mod tests {
             .await?;
         client.embedding_job_status(Some("example.db")).await?;
         client.cancel_embedding_job("example.db", None).await?;
+        server.await??;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lost_daemon_reply_retries_only_read_requests() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let socket = dir.path().join("lost-reply.sock");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let mut client = DaemonClient::with_config(
+            ClientConfig::default()
+                .with_socket_path(socket)
+                .without_auto_spawn(),
+        );
+
+        let server = tokio::spawn(async move {
+            for step in 0..6 {
+                let (mut stream, _) = listener.accept().await?;
+                let mut bytes = vec![0; stream.read_u32().await? as usize];
+                stream.read_exact(&mut bytes).await?;
+                let envelope: Envelope = rmp_serde::from_slice(&bytes)?;
+                let (id, response) = match (step, envelope.to_request()?) {
+                    // Drop the stream after consuming the entire request.
+                    (0, Request::SubmitEmbeddingJob { .. })
+                    | (1, Request::CancelEmbeddingJob { .. })
+                    | (2, Request::Shutdown)
+                    | (3, Request::Health) => continue,
+                    (4, Request::Health) => (
+                        envelope.id,
+                        Response::Health {
+                            uptime_secs: 42,
+                            models_loaded: 0,
+                        },
+                    ),
+                    (5, Request::SubmitEmbeddingJob { .. }) => (
+                        0,
+                        Response::error(
+                            crate::daemon::error_codes::OVERLOADED,
+                            "server overloaded",
+                        ),
+                    ),
+                    other => panic!("unexpected request or replay: {other:?}"),
+                };
+                let bytes = rmp_serde::to_vec(&Envelope::from_response(id, &response)?)?;
+                stream.write_u32(u32::try_from(bytes.len())?).await?;
+                stream.write_all(&bytes).await?;
+            }
+            anyhow::Ok(())
+        });
+
+        assert!(
+            client
+                .submit_embedding_job("archive.db", "index", false, None, None)
+                .await
+                .unwrap_err()
+                .is::<UnconfirmedDaemonRequest>()
+        );
+        assert!(
+            client
+                .cancel_embedding_job("archive.db", None)
+                .await
+                .unwrap_err()
+                .is::<UnconfirmedDaemonRequest>()
+        );
+        assert!(
+            client
+                .shutdown()
+                .await
+                .unwrap_err()
+                .is::<UnconfirmedDaemonRequest>()
+        );
+        assert_eq!(client.health().await?.uptime_secs, 42);
+        let rejected = client
+            .submit_embedding_job("archive.db", "index", false, None, None)
+            .await
+            .unwrap_err();
+        assert!(rejected.to_string().contains("server overloaded"));
+        assert!(!rejected.is::<UnconfirmedDaemonRequest>());
         server.await??;
         Ok(())
     }

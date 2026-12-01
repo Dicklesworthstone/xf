@@ -2258,6 +2258,65 @@ fn test_primary_embedding_slot_controls_files_fallback_and_repair() {
     assert_selected("1234567890123456789");
 }
 
+#[cfg(unix)]
+#[test]
+fn daemon_submit_refuses_stale_socket() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    drop(Storage::open(&db).unwrap());
+    let socket = dir.path().join("stale.sock");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+
+    xf_cmd_with_isolated_models(&db, &index)
+        .env("XF_DAEMON_SOCK", &socket)
+        .args(["daemon", "submit"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("auto-spawn disabled"));
+}
+
+#[cfg(unix)]
+#[test]
+fn index_preserves_unknown_daemon_submission() {
+    use std::io::Read;
+
+    let (_archive, archive_path) = create_minimal_archive();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    let socket = dir.path().join("jobs.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut size = [0; 4];
+        stream.read_exact(&mut size).unwrap();
+        let mut frame = vec![0; u32::from_be_bytes(size) as usize];
+        stream.read_exact(&mut frame).unwrap();
+        let envelope: xf::daemon::Envelope = rmp_serde::from_slice(&frame).unwrap();
+        assert!(matches!(
+            envelope.to_request().unwrap(),
+            xf::daemon::Request::SubmitEmbeddingJob { .. }
+        ));
+    });
+
+    xf_cmd_with_isolated_models(&db, &index)
+        .env("XF_DAEMON_SOCK", &socket)
+        .arg("index")
+        .arg(&archive_path)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("xf daemon status"));
+    server.join().unwrap();
+    assert_eq!(
+        Storage::open(&db)
+            .unwrap()
+            .embedding_count_for_model("default")
+            .unwrap(),
+        0
+    );
+}
+
 #[test]
 fn daemon_cancel_scopes_by_archive_and_slot_without_starting_a_daemon() {
     let dir = TempDir::new().unwrap();

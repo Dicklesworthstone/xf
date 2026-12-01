@@ -889,13 +889,11 @@ async fn try_background_embedding(
     fast_model: Option<String>,
     quality_model: Option<String>,
 ) -> Result<xf::daemon::EmbeddingJobSubmitResult> {
-    use xf::daemon::DaemonClient;
+    use xf::daemon::{ClientConfig, DaemonClient};
 
-    let mut client = DaemonClient::new();
-
-    // Check if daemon is running (don't auto-spawn just for job submission)
+    let mut client = DaemonClient::with_config(ClientConfig::default().without_auto_spawn());
     if !client.is_daemon_running() {
-        anyhow::bail!("daemon not running");
+        anyhow::bail!("Daemon is not running. Start it with `xf daemon start`");
     }
 
     client
@@ -1683,6 +1681,7 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                     );
                 }
             }
+            Err(e) if e.is::<xf::daemon::UnconfirmedDaemonRequest>() => return Err(e),
             Err(e) => {
                 // Daemon not available, fall back to sync
                 if !cli.quiet {
@@ -5763,15 +5762,13 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
                     "Unknown embedding model: {name}"
                 );
             }
-            let job = tokio::runtime::Runtime::new()?
-                .block_on(try_background_embedding(
-                    &db_path,
-                    &index_path,
-                    *two_tier,
-                    fast,
-                    quality,
-                ))
-                .context("Could not queue embeddings. Start the worker with xf daemon start")?;
+            let job = tokio::runtime::Runtime::new()?.block_on(try_background_embedding(
+                &db_path,
+                &index_path,
+                *two_tier,
+                fast,
+                quality,
+            ))?;
             let result = serde_json::json!({
                 "job_id": job.job_id,
                 "estimated_docs": job.estimated_docs,
