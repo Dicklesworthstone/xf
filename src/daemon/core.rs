@@ -156,7 +156,7 @@ struct DaemonState {
     start_time: Instant,
     last_request: Instant,
     counters: Arc<DaemonCounters>,
-    shutdown_requested: bool,
+    shutdown_signal: Arc<tokio::sync::Notify>,
     /// Handle to the background embedding worker.
     worker_handle: Option<EmbeddingWorkerHandle>,
     /// System memory pressure monitor.
@@ -181,11 +181,25 @@ impl DaemonState {
                 requests_served: AtomicU64::new(0),
                 in_flight: AtomicU64::new(0),
             }),
-            shutdown_requested: false,
+            shutdown_signal: Arc::new(tokio::sync::Notify::new()),
             worker_handle: None,
             memory_monitor: MemoryMonitor::default(),
             memory_limit_mb,
         }
+    }
+
+    fn remaining_idle_time(&self, timeout: Duration) -> Option<Duration> {
+        let busy = self.counters.in_flight.load(Ordering::Acquire) != 0
+            || self
+                .worker_handle
+                .as_ref()
+                .is_some_and(EmbeddingWorkerHandle::has_active_work);
+        if busy {
+            return Some(timeout);
+        }
+        timeout
+            .checked_sub(self.last_request.elapsed())
+            .filter(|left| !left.is_zero())
     }
 
     fn uptime_secs(&self) -> u64 {
@@ -254,7 +268,7 @@ impl ModelDaemon {
     }
 
     /// Initialize and spawn the background embedding worker.
-    async fn init_worker(&self) {
+    async fn init_worker(&self) -> tokio::task::JoinHandle<()> {
         let (worker, worker_handle) = EmbeddingWorker::new();
 
         // Store handle in state
@@ -263,12 +277,8 @@ impl ModelDaemon {
             state.worker_handle = Some(worker_handle);
         }
 
-        // Spawn the worker task
-        tokio::spawn(async move {
-            worker.run().await;
-        });
-
         tracing::info!("Embedding worker initialized");
+        tokio::spawn(worker.run())
     }
 
     /// Run the daemon, accepting connections until shutdown.
@@ -279,9 +289,6 @@ impl ModelDaemon {
     pub async fn run(&self) -> anyhow::Result<()> {
         // Apply resource settings (nice, ionice, memory limits, thread pools)
         apply_resource_settings(&self.config.resources)?;
-
-        // Initialize the background embedding worker
-        self.init_worker().await;
 
         // Clean up stale socket if it exists
         if self.config.socket_path.exists() {
@@ -313,18 +320,14 @@ impl ModelDaemon {
             "daemon ready"
         );
 
-        // Accept loop with idle timeout
+        let worker = self.init_worker().await;
+        let shutdown_signal = Arc::clone(&self.state.lock().await.shutdown_signal);
         loop {
-            let idle_timeout = {
-                let state = self.state.lock().await;
-                if state.shutdown_requested {
-                    tracing::info!("shutdown requested, exiting accept loop");
-                    break;
-                }
-                let elapsed = state.last_request.elapsed();
-                drop(state); // Release lock early
-                self.config.idle_timeout.checked_sub(elapsed)
-            };
+            let idle_timeout = self
+                .state
+                .lock()
+                .await
+                .remaining_idle_time(self.config.idle_timeout);
 
             let Some(remaining) = idle_timeout else {
                 tracing::info!("idle timeout reached, shutting down");
@@ -335,6 +338,7 @@ impl ModelDaemon {
                 result = listener.accept() => {
                     match result {
                         Ok((stream, _addr)) => {
+                            self.state.lock().await.touch();
                             let state = Arc::clone(&self.state);
                             tokio::spawn(async move {
                                 if let Err(e) = handle_connection(stream, state).await {
@@ -347,10 +351,8 @@ impl ModelDaemon {
                         }
                     }
                 }
-                () = tokio::time::sleep(remaining) => {
-                    tracing::info!("idle timeout reached, shutting down");
-                    break;
-                }
+                () = tokio::time::sleep(remaining) => continue,
+                () = shutdown_signal.notified() => break,
                 _ = tokio::signal::ctrl_c() => {
                     tracing::info!("received SIGINT, shutting down");
                     break;
@@ -358,8 +360,12 @@ impl ModelDaemon {
             }
         }
 
-        // Cleanup
+        // Closing the last sender drains accepted jobs before the runtime exits.
+        // A request that already acquired its own sender can finish enqueueing.
+        drop(self.state.lock().await.worker_handle.take());
+        let drained = worker.await;
         self.cleanup().await;
+        drained?;
         Ok(())
     }
 
@@ -478,9 +484,17 @@ async fn handle_connection(
     // Send response
     let resp_envelope = Envelope::from_response(envelope.id, &response)?;
     let bytes = rmp_serde::to_vec(&resp_envelope)?;
-    stream.write_u32(bytes.len() as u32).await?;
-    stream.write_all(&bytes).await?;
-
+    let sent = async {
+        stream.write_u32(bytes.len() as u32).await?;
+        stream.write_all(&bytes).await
+    }
+    .await;
+    if matches!(response, Response::Shutdown { ok: true }) {
+        // Wake the accept loop after attempting the acknowledgement, including
+        // when the requesting client disconnected before reading the reply.
+        state.lock().await.shutdown_signal.notify_one();
+    }
+    sent?;
     Ok(())
 }
 
@@ -605,7 +619,6 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
         Request::Shutdown => {
             let mut s = state.lock().await;
             s.touch();
-            s.shutdown_requested = true;
             Response::Shutdown { ok: true }
         }
 
@@ -804,7 +817,6 @@ mod tests {
     fn test_daemon_state_new() {
         let state = DaemonState::new(4);
         assert_eq!(state.models.total_models(), 0);
-        assert!(!state.shutdown_requested);
         assert_eq!(state.counters.requests_served.load(Ordering::Relaxed), 0);
     }
 
@@ -921,23 +933,45 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn test_handle_shutdown_request() {
-        let state = Arc::new(Mutex::new(DaemonState::new(4)));
+    async fn shutdown_wakes_the_listener_after_acknowledgement() -> anyhow::Result<()> {
+        let state = Arc::new(Mutex::new(DaemonState::new(1)));
+        let signal = Arc::clone(&state.lock().await.shutdown_signal);
+        let (mut client, server) = UnixStream::pair()?;
+        let handler = tokio::spawn(handle_connection(server, state));
+        let request = rmp_serde::to_vec(&Envelope::from_request(7, &Request::Shutdown)?)?;
+        client.write_u32(u32::try_from(request.len())?).await?;
+        client.write_all(&request).await?;
+        tokio::time::timeout(Duration::from_secs(2), signal.notified()).await?;
+        let mut reply = vec![0; client.read_u32().await? as usize];
+        client.read_exact(&mut reply).await?;
+        let envelope: Envelope = rmp_serde::from_slice(&reply)?;
+        assert_eq!(envelope.id, 7);
+        assert!(matches!(envelope.to_response()?, Response::Shutdown { ok: true }));
+        handler.await??;
+        Ok(())
+    }
 
-        let response = handle_request(Request::Shutdown, &state).await;
-
-        match response {
-            Response::Shutdown { ok } => {
-                assert!(ok);
-            }
-            _ => panic!("expected Shutdown response"),
-        }
-
-        // Verify shutdown was requested
-        let s = state.lock().await;
-        assert!(s.shutdown_requested);
-        drop(s);
+    #[test]
+    fn idle_timeout_preserves_queued_background_work() {
+        let mut state = DaemonState::new(1);
+        state.last_request = Instant::now() - Duration::from_secs(5);
+        let timeout = Duration::from_secs(1);
+        assert_eq!(state.remaining_idle_time(timeout), None);
+        let (worker, handle) = EmbeddingWorker::new();
+        state.worker_handle = Some(handle.clone());
+        let config = EmbeddingJobConfig {
+            db_path: PathBuf::from("archive.db"),
+            index_path: PathBuf::from("index"),
+            two_tier: false,
+            fast_model: None,
+            quality_model: None,
+        };
+        handle.enqueue_reserved(handle.try_reserve_submission().unwrap(), config, vec![1]);
+        assert_eq!(state.remaining_idle_time(timeout), Some(timeout));
+        drop(worker);
+        assert_eq!(state.remaining_idle_time(timeout), None);
     }
 
     #[tokio::test]
