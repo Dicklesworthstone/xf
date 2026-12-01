@@ -563,6 +563,8 @@ xf search "meeting" --types dm --context --format json
 | `semantic` | Similar wording | Vector similarity (`XFVI` mmap + SIMD `f16` dot product) |
 | `two-tier` | Progressive refinement | Blends fast embeddings (`vector.fast.idx`) with quality embeddings (`vector.quality.idx`) |
 
+Run `xf config --set search.fuzzy=true` to match unquoted terms within one character edit, including adjacent transpositions. This applies to Tantivy keyword matching in both `xf search` and `xf shell`. Queries containing double quotes retain exact phrase matching. The SQLite FTS5 fallback uses its usual keyword matching.
+
 **Query syntax:**
 - Simple terms: `machine learning`
 - Phrases: `"exact phrase"`

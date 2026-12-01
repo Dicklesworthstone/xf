@@ -319,6 +319,7 @@ pub struct SearchEngine {
     schema: Schema,
     reader: IndexReader,
     index_path: Option<PathBuf>,
+    fuzzy: bool,
 }
 
 impl SearchEngine {
@@ -351,6 +352,7 @@ impl SearchEngine {
             schema,
             reader,
             index_path: Some(index_path.to_path_buf()),
+            fuzzy: false,
         })
     }
 
@@ -373,6 +375,7 @@ impl SearchEngine {
             schema,
             reader,
             index_path: None,
+            fuzzy: false,
         })
     }
 
@@ -380,6 +383,12 @@ impl SearchEngine {
     #[must_use]
     pub fn index_path(&self) -> Option<&Path> {
         self.index_path.as_deref()
+    }
+
+    /// Allow a single edit (including a transposition) in unquoted text queries.
+    /// Prefixes and structured fields such as document IDs remain exact.
+    pub const fn set_fuzzy(&mut self, enabled: bool) {
+        self.fuzzy = enabled;
     }
 
     /// Account ID published with the indexed documents. Older indexes have no payload.
@@ -800,7 +809,10 @@ impl SearchEngine {
             } else {
                 vec![text_field, prefix_field]
             };
-            let query_parser = QueryParser::for_index(&self.index, fields);
+            let mut query_parser = QueryParser::for_index(&self.index, fields);
+            if self.fuzzy && !has_phrase {
+                query_parser.set_field_fuzzy(text_field, false, 1, true);
+            }
             query_parser
                 .parse_query(trimmed)
                 .map_err(|e| anyhow::anyhow!("Invalid search query: {e}"))?
@@ -1604,6 +1616,42 @@ mod tests {
 
         let results = engine.search("xq", None, 10).unwrap();
         assert!(results.is_empty());
+    }
+
+    #[test]
+    fn typo_tolerance_is_opt_in_and_respects_phrase_and_type_constraints() {
+        let mut engine = SearchEngine::open_memory().unwrap();
+        let mut writer = engine.writer(15_000_000).unwrap();
+        let tweets = [
+            create_test_tweet("1", "Rust indexing"),
+            create_test_tweet("2", "Rust retrieval"),
+        ];
+        engine.index_tweets(&mut writer, &tweets).unwrap();
+        writer.commit().unwrap();
+        engine.reload().unwrap();
+
+        let query = "Ruts AND indexing";
+        assert!(engine.search(query, None, 10).unwrap().is_empty());
+        engine.set_fuzzy(true);
+        let matches = engine.search(query, None, 10).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, "1");
+        assert!(
+            engine
+                .search(query, Some(&[DocType::Like]), 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            engine
+                .search(r#""Ruts indexing""#, None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            engine.search(r#""Rust indexing""#, None, 10).unwrap().len(),
+            1
+        );
     }
 
     #[test]

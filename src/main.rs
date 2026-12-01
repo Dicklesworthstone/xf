@@ -1814,10 +1814,13 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         validate_output_fields(fields)?;
     }
 
-    let (search_engine, total_indexed_docs) =
+    let (mut search_engine, total_indexed_docs) =
         open_lexical_index(&index_path, || storage.indexable_document_count())?;
-    if let Some(engine) = &search_engine {
+    if let Some(engine) = &mut search_engine {
         engine.check_database_account(&storage)?;
+        engine.set_fuzzy(config.search.fuzzy);
+    } else if config.search.fuzzy && !matches!(effective_mode, SearchMode::Semantic) {
+        warn!("Typo tolerance requires a Tantivy index; using exact SQLite FTS5 search");
     }
 
     // Convert data types to search doc types
@@ -5306,7 +5309,7 @@ fn cmd_shell(cli: &Cli, args: &cli::ShellArgs, _output: &Output) -> Result<()> {
         "Starting REPL shell"
     );
 
-    let (search, _) = open_lexical_index(&index_path, || {
+    let (mut search, _) = open_lexical_index(&index_path, || {
         // The shell can browse likes and bookmarks even when they have no text.
         let stats = storage.get_stats()?;
         Ok(stats.tweets_count
@@ -5316,8 +5319,12 @@ fn cmd_shell(cli: &Cli, args: &cli::ShellArgs, _output: &Output) -> Result<()> {
             + stats.bookmarks_count)
     })?;
 
-    if let Some(engine) = &search {
+    let fuzzy = Config::load().search.fuzzy;
+    if let Some(engine) = &mut search {
         engine.check_database_account(&storage)?;
+        engine.set_fuzzy(fuzzy);
+    } else if fuzzy {
+        warn!("Typo tolerance requires a Tantivy index; using exact SQLite FTS5 search");
     }
     let config = repl::ReplConfig {
         prompt: args.prompt.clone(),
