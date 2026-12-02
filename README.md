@@ -495,6 +495,10 @@ xf import ~/Downloads/twitter-archive.zip --no-index
 
 Index an X data archive directory (or `.zip` file directly). Each database and search index pair belongs to one account. To keep another account searchable separately, pass a different pair of `--db` and `--index` paths when indexing and searching.
 
+When an existing database is paired with a missing or empty search index, `xf`
+restores every retained searchable record. `--only` and `--skip` still apply to
+the incoming archive records; previously indexed types remain searchable.
+
 ```bash
 xf index ~/Downloads/x-archive
 

@@ -2883,6 +2883,114 @@ fn test_index_partial_archives_preserve_existing_search_results() {
     );
 }
 
+#[test]
+fn test_index_reconstructs_missing_and_empty_indexes_from_retained_database() {
+    let dms = r#"window.YTD.direct_message.part0 = [{"dmConversation":{
+        "conversationId":"alice-bob","messages":[{"messageCreate":{
+            "id":"retained-dm","senderId":"alice","recipientId":"bob",
+            "text":"retainedconversation","createdAt":"2025-01-08T12:00:00Z"
+        }}]
+    }}]"#;
+    let (_original, original) = create_test_archive(
+        Some(SAMPLE_TWEETS),
+        Some(SAMPLE_LIKES),
+        None,
+        None,
+        Some(dms),
+    );
+    fs::write(
+        original.join("data/grok-chat-item.js"),
+        r#"window.YTD.grok.part0 = [{"grokChatItem":{
+            "chatId":"retained-chat","sender":"user","createdAt":"2025-01-08T12:00:00Z",
+            "message":"retainedgrok"
+        }}]"#,
+    )
+    .unwrap();
+    fs::write(
+        original.join("data/bookmark.js"),
+        r#"window.YTD.bookmark.part0 = [{"bookmark":{"tweetId":"1234567890123456790"}}]"#,
+    )
+    .unwrap();
+    let (_delta, delta) = create_test_archive(
+        Some(
+            r#"window.YTD.tweets.part0 = [
+            {"tweet":{"id_str":"1234567890123456789","created_at":"Wed Jan 08 12:00:00 +0000 2025",
+                      "full_text":"updatedmarker replaces hello"}},
+            {"tweet":{"id_str":"new-tweet","created_at":"Fri Jan 10 12:00:00 +0000 2025",
+                      "full_text":"newmarker additional post"}}
+        ]"#,
+        ),
+        Some(
+            r#"window.YTD.like.part0 = [{"like":{"tweetId":"excluded-like","fullText":"excludedmarker"}}]"#,
+        ),
+        None,
+        None,
+        None,
+    );
+    let outputs = TempDir::new().unwrap();
+    let db = outputs.path().join("archive.db");
+    let initial = outputs.path().join("initial-index");
+    xf_cmd_with_isolated_models(&db, &initial)
+        .arg("index")
+        .arg(&original)
+        .arg("--no-embeddings")
+        .assert()
+        .success();
+    let missing = outputs.path().join("missing-index");
+    let empty = outputs.path().join("empty-index");
+    {
+        let engine = SearchEngine::open(&empty).unwrap();
+        let mut writer = engine.writer(15_000_000).unwrap();
+        let mut commit = writer.prepare_commit().unwrap();
+        commit.set_payload("999999999");
+        commit.commit().unwrap();
+    }
+    for index in [&missing, &empty] {
+        for _ in 0..2 {
+            xf_cmd_with_isolated_models(&db, index)
+                .arg("index")
+                .arg(&delta)
+                .args(["--only", "tweet", "--no-embeddings"])
+                .assert()
+                .success();
+            let storage = Storage::open(&db).unwrap();
+            let engine = SearchEngine::open(index).unwrap();
+            assert_eq!(engine.doc_count(), 9);
+            assert_eq!(storage.indexable_document_count().unwrap(), 9);
+            assert_eq!(engine.account_id().unwrap().as_deref(), Some("999999999"));
+            let keys = |results: Vec<SearchResult>| {
+                results
+                    .into_iter()
+                    .map(|result| (result.result_type.to_string(), result.id, result.text))
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            assert_eq!(
+                keys(engine.search("", None, 100).unwrap()),
+                keys(storage.search_fts("", None, 100).unwrap())
+            );
+            assert!(
+                engine
+                    .search("excludedmarker", None, 10)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(engine.search("updatedmarker", None, 10).unwrap().len(), 1);
+            let output = xf_cmd_with_isolated_models(&db, index)
+                .args([
+                    "search",
+                    "retainedconversation",
+                    "--mode",
+                    "lexical",
+                    "--format",
+                    "json",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(parse_search_results(&output)[0].id, "retained-dm");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn test_issue_15_broken_pipe_exits_cleanly() {

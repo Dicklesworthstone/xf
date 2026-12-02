@@ -1235,6 +1235,44 @@ fn force_index_files(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// Restore a missing lexical index from one complete database snapshot.
+/// An incoming archive may contain only a subset of the records kept here.
+fn rebuild_lexical_index_from_storage(
+    storage: &Storage,
+    engine: &SearchEngine,
+    writer: &mut tantivy::IndexWriter,
+) -> Result<usize> {
+    let snapshot = storage.connection().unchecked_transaction()?;
+    let expected = usize::try_from(storage.indexable_document_count()?)?;
+    let mut indexed = engine.index_tweets(writer, &storage.get_all_tweets(None)?)?;
+    indexed += engine.index_likes(writer, &storage.get_all_likes(None)?)?;
+    {
+        let mut conversations: HashMap<String, Vec<xf::DirectMessage>> = HashMap::new();
+        for message in storage.get_all_dms(None)? {
+            conversations
+                .entry(message.conversation_id.clone())
+                .or_default()
+                .push(message);
+        }
+        let conversations: Vec<_> = conversations
+            .into_iter()
+            .map(|(conversation_id, messages)| xf::DmConversation {
+                conversation_id,
+                messages,
+            })
+            .collect();
+        indexed += engine.index_dms(writer, &conversations)?;
+    }
+    indexed += engine.index_grok_messages(writer, &storage.get_all_grok_messages(None)?)?;
+    indexed += engine.index_bookmarks(writer, &storage.get_all_bookmarks(None)?)?;
+    anyhow::ensure!(
+        indexed == expected,
+        "Could not rebuild the complete search index: loaded {indexed} of {expected} stored documents"
+    );
+    snapshot.commit()?;
+    Ok(indexed)
+}
+
 #[allow(clippy::too_many_lines)]
 fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     // Use provided path or fall back to config/default
@@ -1437,6 +1475,11 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
         .max(15)
         .saturating_mul(1_000_000);
     let mut writer = search_engine.writer(buffer_bytes)?;
+    // Another writer may have published between opening the reader and taking
+    // this lock. Decide whether to restore records using the committed index.
+    search_engine.reload()?;
+    let rebuild_lexical_index =
+        search_engine.doc_count() == 0 && storage.indexable_document_count()? > 0;
 
     // Parse and store manifest, account, and profile metadata
     // Hold the writer lock while checking ownership. Both paths are independently configurable.
@@ -1484,7 +1527,9 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                 pb.set_message("tweets");
                 let tweets = parser.parse_tweets()?;
                 storage.store_tweets(&tweets)?;
-                search_engine.index_tweets(&mut writer, &tweets)?;
+                if !rebuild_lexical_index {
+                    search_engine.index_tweets(&mut writer, &tweets)?;
+                }
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
                     &format!(
@@ -1498,7 +1543,9 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                 pb.set_message("likes");
                 let likes = parser.parse_likes()?;
                 storage.store_likes(&likes)?;
-                search_engine.index_likes(&mut writer, &likes)?;
+                if !rebuild_lexical_index {
+                    search_engine.index_likes(&mut writer, &likes)?;
+                }
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
                     &format!(
@@ -1513,7 +1560,9 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                 let convos = parser.parse_direct_messages()?;
                 let msg_count: usize = convos.iter().map(|c| c.messages.len()).sum();
                 storage.store_dm_conversations(&convos)?;
-                search_engine.index_dms(&mut writer, &convos)?;
+                if !rebuild_lexical_index {
+                    search_engine.index_dms(&mut writer, &convos)?;
+                }
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
                     &format!(
@@ -1528,7 +1577,9 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                 pb.set_message("Grok");
                 let messages = parser.parse_grok_messages()?;
                 storage.store_grok_messages(&messages)?;
-                search_engine.index_grok_messages(&mut writer, &messages)?;
+                if !rebuild_lexical_index {
+                    search_engine.index_grok_messages(&mut writer, &messages)?;
+                }
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
                     &format!(
@@ -1543,7 +1594,9 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                 let mut bookmarks = parser.parse_bookmarks(&HashMap::new())?;
                 storage.hydrate_bookmarks(&mut bookmarks)?;
                 storage.store_bookmarks(&bookmarks)?;
-                search_engine.index_bookmarks(&mut writer, &bookmarks)?;
+                if !rebuild_lexical_index {
+                    search_engine.index_bookmarks(&mut writer, &bookmarks)?;
+                }
                 let with_text = bookmarks.iter().filter(|b| b.full_text.is_some()).count();
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
@@ -1615,6 +1668,14 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     }
 
     pb.finish_and_clear();
+
+    if rebuild_lexical_index {
+        let restored = rebuild_lexical_index_from_storage(&storage, &search_engine, &mut writer)?;
+        output.print(&format!(
+            "  [green]✓[/] Restored search index from {} stored documents",
+            format_number_usize(restored)
+        ));
+    }
 
     // Commit search index
     let commit_timer = xf::perf::Timer::start(xf::perf::INDEX_COMMIT);
