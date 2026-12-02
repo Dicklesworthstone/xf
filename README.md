@@ -302,6 +302,7 @@ x-archive/
 ├── Your archive.html      # Browser viewer (open this to explore manually)
 ├── data/
 │   ├── tweets.js          # All your tweets
+│   ├── deleted-tweets.js  # Deleted posts retained in the export (if any)
 │   ├── like.js            # Tweets you've liked
 │   ├── direct-messages.js # DM conversations
 │   ├── follower.js        # Your followers
@@ -1568,7 +1569,11 @@ Yes, if they're in your archive. X includes all your tweets in the data export.
 
 ### What about deleted tweets?
 
-X includes recently deleted tweets (within the last 30 days) in a separate file. `xf` can index these too.
+`xf` indexes deleted posts when their text is present in `deleted-tweets.js`,
+`deleted-tweet.js`, or their numbered `-partN.js` files. They use the same tweet
+search, export, and embedding paths as timeline and Community posts. If a live
+and deleted copy share an ID in one export, the live copy takes precedence.
+Header-only deletion records contain no post text and are not indexed.
 
 ### How do I update?
 

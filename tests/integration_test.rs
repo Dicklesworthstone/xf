@@ -210,6 +210,120 @@ fn test_combined_storage_and_search() {
 }
 
 #[test]
+fn deleted_posts_survive_folder_and_zip_indexing_with_search_and_bookmarks() {
+    use std::io::Write;
+    use std::process::Command;
+
+    let archive = TempDir::new().unwrap();
+    let archive_path = create_test_archive(&archive);
+    let data = archive_path.join("data");
+    std::fs::write(
+        data.join("manifest.js"),
+        r#"window.YTD.manifest = {"userInfo":{"accountId":"1","userName":"test"}};"#,
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("deleted-tweets-part1.js"),
+        r#"window.YTD.deleted_tweets.part1 = [
+            {"tweet":{"id_str":"1234567892","created_at":"Fri Jan 10 12:00:00 +0000 2025",
+                      "full_text":"deletedmarker retained in my local archive 🦀","favorite_count":"17"}},
+            {"tweet":{"id_str":"1234567890","created_at":"Wed Jan 08 12:00:00 +0000 2025",
+                      "full_text":"obsoletecopy must not overwrite the live tweet"}}
+        ];"#,
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("bookmarks.js"),
+        r#"window.YTD.bookmark.part0 = [{"bookmark":{"tweetId":"1234567892"}}];"#,
+    )
+    .unwrap();
+
+    let output = TempDir::new().unwrap();
+    let zip_path = output.path().join("archive.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for name in [
+        "manifest.js",
+        "tweets.js",
+        "deleted-tweets-part1.js",
+        "bookmarks.js",
+    ] {
+        zip.start_file(format!("export/data/{name}"), options)
+            .unwrap();
+        zip.write_all(&std::fs::read(data.join(name)).unwrap())
+            .unwrap();
+    }
+    zip.finish().unwrap();
+
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    for source in [&archive_path, &zip_path] {
+        let result = Command::new(env!("CARGO_BIN_EXE_xf"))
+            .env("XDG_CONFIG_HOME", output.path().join("config"))
+            .env_remove("XF_DIMS")
+            .env("XF_DAEMON", "0")
+            .arg("--db")
+            .arg(&db)
+            .arg("--index")
+            .arg(&index)
+            .arg("index")
+            .arg(source)
+            .args([
+                "--only",
+                "tweet,bookmark",
+                "--sync-embeddings",
+                "--model",
+                "hash",
+                "--quiet",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let storage = Storage::open(&db).unwrap();
+        let engine = SearchEngine::open(&index).unwrap();
+        assert_eq!(storage.get_stats().unwrap().tweets_count, 3);
+        assert_eq!(engine.doc_count(), 4);
+        let deleted = storage.get_tweet("1234567892").unwrap().unwrap();
+        assert_eq!(deleted.favorite_count, 17);
+        assert_eq!(
+            storage.search_tweets("deletedmarker", 10).unwrap()[0].id,
+            deleted.id
+        );
+        let primary = engine.search("deletedmarker", None, 10).unwrap();
+        let fallback = storage.search_fts("deletedmarker", None, 10).unwrap();
+        assert_eq!(primary.len(), 2);
+        assert_eq!(fallback.len(), 2);
+        assert!(primary.iter().any(|result| result.id == deleted.id));
+        assert!(
+            primary
+                .iter()
+                .any(|result| result.result_type == SearchResultType::Bookmark)
+        );
+        assert!(engine.search("obsoletecopy", None, 10).unwrap().is_empty());
+        assert_eq!(
+            storage
+                .get_tweet("1234567890")
+                .unwrap()
+                .unwrap()
+                .favorite_count,
+            42
+        );
+        assert!(
+            storage
+                .get_embedding(&deleted.id, "tweet")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(storage.embedding_count().unwrap(), 4);
+    }
+}
+
+#[test]
 fn test_empty_archive() {
     let temp_dir = TempDir::new().unwrap();
     let data_dir = temp_dir.path().join("data");

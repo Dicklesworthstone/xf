@@ -16,7 +16,16 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 use walkdir::WalkDir;
 
-const TWEET_STEMS: &[&str] = &["tweets", "tweet", "community-tweet", "community_tweet"];
+// Prefer a live timeline or Community copy when an export also includes an
+// overlapping deleted record. The same discovery list drives archive checks.
+const TWEET_STEMS: &[&str] = &[
+    "tweets",
+    "tweet",
+    "community-tweet",
+    "community_tweet",
+    "deleted-tweets",
+    "deleted-tweet",
+];
 
 /// Parser for X archive data
 pub struct ArchiveParser {
@@ -121,7 +130,7 @@ impl ArchiveParser {
         })
     }
 
-    /// Parse timeline and Community posts, including numbered archive parts.
+    /// Parse timeline, Community, and deleted posts, including numbered parts.
     ///
     /// # Errors
     ///
@@ -736,6 +745,104 @@ mod tests {
         assert_eq!(media.len(), 2);
         assert_eq!(media[0].media_type, "video");
         assert_eq!(media[1].id, "2");
+    }
+
+    #[test]
+    fn deleted_posts_join_timeline_and_community_without_overwriting_live_copies() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let post = |id: &str, text: &str| {
+            serde_json::json!({"tweet": {
+                "id_str": id, "full_text": text,
+                "created_at": "Fri Jan 09 15:12:21 +0000 2026",
+                "favorite_count": "42",
+                "in_reply_to_status_id_str": "parent",
+                "entities": {"hashtags": [{"text": "preserved"}]}
+            }})
+        };
+        for (filename, records) in [
+            ("tweets.js", vec![post("timeline", "live timeline")]),
+            (
+                "community-tweet.js",
+                vec![post("community", "live community")],
+            ),
+            (
+                "deleted-tweets.js",
+                vec![
+                    post("timeline", "stale timeline"),
+                    post("base", "removed base"),
+                ],
+            ),
+            (
+                "deleted-tweets-part2.js",
+                vec![
+                    post("community", "stale community"),
+                    post("split", "removed é 🦀"),
+                ],
+            ),
+            (
+                "deleted-tweets-part10.js",
+                vec![post("split", "later duplicate")],
+            ),
+            (
+                "deleted-tweet-part1.js",
+                vec![post("singular", "removed alias")],
+            ),
+            (
+                "deleted-tweet-headers.js",
+                vec![post("headers", "must not become a post")],
+            ),
+            (
+                "deleted-tweets-part-notes.js",
+                vec![post("notes", "must not become a post")],
+            ),
+        ] {
+            write_part(&data, filename, &serde_json::json!(records));
+        }
+
+        let parser = ArchiveParser::new(archive.path());
+        let tweets = parser.parse_tweets().unwrap();
+        let identities: Vec<_> = tweets
+            .iter()
+            .map(|tweet| (tweet.id.as_str(), tweet.full_text.as_str()))
+            .collect();
+        assert_eq!(
+            identities,
+            [
+                ("timeline", "live timeline"),
+                ("community", "live community"),
+                ("base", "removed base"),
+                ("split", "removed é 🦀"),
+                ("singular", "removed alias"),
+            ]
+        );
+        assert_eq!(tweets[3].favorite_count, 42);
+        assert_eq!(tweets[3].in_reply_to_status_id.as_deref(), Some("parent"));
+        assert_eq!(tweets[3].hashtags, ["preserved"]);
+        // Diagnostics retain the raw overlapping records for duplicate checks.
+        assert_eq!(parser.parse_tweet_records().unwrap().len(), 8);
+        assert_eq!(parser.tweet_files().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn deleted_only_archive_accepts_parts_and_reports_malformed_later_parts() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        write_part(
+            &data,
+            "deleted-tweets-part1.js",
+            &serde_json::json!([{"tweet": {
+                "id_str": "deleted", "full_text": "retained in export",
+                "created_at": "Fri Jan 09 15:12:21 +0000 2026"
+            }}]),
+        );
+        let parser = ArchiveParser::new(archive.path());
+        assert_eq!(parser.parse_tweets().unwrap()[0].id, "deleted");
+        write_part(&data, "deleted-tweets-part20.js", &serde_json::json!({}));
+        let error = parser.parse_tweets().unwrap_err();
+        assert!(error.to_string().contains("deleted-tweets-part20.js"));
     }
 
     #[test]
