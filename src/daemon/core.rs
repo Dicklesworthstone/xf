@@ -12,10 +12,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
+use anyhow::Context;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
+#[cfg(unix)]
+use tokio::sync::watch;
+#[cfg(unix)]
+use tokio::task::JoinSet;
 
 use super::models::ModelManager;
 use super::protocol::{
@@ -29,6 +35,10 @@ const DEFAULT_MAX_MODELS: usize = 4;
 
 /// Maximum concurrent in-flight requests before returning overload error.
 const MAX_IN_FLIGHT: usize = 64;
+
+/// Bound stalled socket I/O without imposing a deadline on model inference.
+#[cfg(unix)]
+const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl From<crate::storage::EmbeddingJob> for EmbeddingJobInfo {
     fn from(job: crate::storage::EmbeddingJob) -> Self {
@@ -204,6 +214,9 @@ struct DaemonState {
     last_request: Instant,
     counters: Arc<DaemonCounters>,
     shutdown_signal: Arc<tokio::sync::Notify>,
+    /// Stop connections that have not finished receiving a request on shutdown.
+    #[cfg(unix)]
+    shutdown_readers: watch::Sender<bool>,
     /// Handle to the background embedding worker.
     worker_handle: Option<EmbeddingWorkerHandle>,
     /// System memory pressure monitor.
@@ -229,6 +242,8 @@ impl DaemonState {
                 in_flight: AtomicU64::new(0),
             }),
             shutdown_signal: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(unix)]
+            shutdown_readers: watch::channel(false).0,
             worker_handle: None,
             memory_monitor: MemoryMonitor::default(),
             memory_limit_mb,
@@ -269,7 +284,7 @@ impl DaemonState {
         self.check_and_evict_under_pressure(rss_mb, system_pressure)
     }
 
-    /// Evaluate RSS limit and system pressure signals and evict all loaded models if triggered.
+    /// Evict idle models under pressure, preserving handles used by active requests.
     #[allow(clippy::cast_precision_loss)]
     fn check_and_evict_under_pressure(&mut self, rss_mb: f64, system_pressure: bool) -> usize {
         let loaded = self.models.total_models();
@@ -280,15 +295,16 @@ impl DaemonState {
         let rss_exceeded = self.memory_limit_mb > 0 && rss_mb > self.memory_limit_mb as f64;
 
         if rss_exceeded || system_pressure {
+            let evicted = self.models.evict_idle();
             tracing::warn!(
                 rss_mb,
                 memory_limit_mb = self.memory_limit_mb,
                 available_mb = self.memory_monitor.available_mb(),
-                evicted_models = loaded,
-                "evicting loaded daemon models due to memory pressure"
+                evicted_models = evicted,
+                retained_models = loaded - evicted,
+                "evicting idle daemon models due to memory pressure"
             );
-            self.models.unload_all();
-            return loaded;
+            return evicted;
         }
 
         0
@@ -510,6 +526,7 @@ impl ModelDaemon {
 
         let worker = self.init_worker().await;
         let shutdown_signal = Arc::clone(&self.state.lock().await.shutdown_signal);
+        let mut connections = JoinSet::new();
         loop {
             let idle_timeout = self
                 .state
@@ -528,7 +545,7 @@ impl ModelDaemon {
                         Ok((stream, _addr)) => {
                             self.state.lock().await.touch();
                             let state = Arc::clone(&self.state);
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 if let Err(e) = handle_connection(stream, state).await {
                                     tracing::warn!(error = %e, "connection error");
                                 }
@@ -537,6 +554,11 @@ impl ModelDaemon {
                         Err(e) => {
                             tracing::error!(error = %e, "accept error");
                         }
+                    }
+                }
+                completed = connections.join_next(), if !connections.is_empty() => {
+                    if let Some(Err(error)) = completed {
+                        tracing::warn!(%error, "connection task failed");
                     }
                 }
                 () = tokio::time::sleep(remaining) => continue,
@@ -550,8 +572,9 @@ impl ModelDaemon {
 
         // Stop accepting connections. The endpoint locks remain held through the drain.
         drop(listener);
+        drain_connections(&self.state, &mut connections).await;
         // Closing the last sender drains accepted jobs before the runtime exits.
-        // A request that already acquired its own sender can finish enqueueing.
+        // Accepted requests have finished enqueueing before the sender is dropped.
         drop(self.state.lock().await.worker_handle.take());
         let drained = worker.await;
         self.state.lock().await.models.unload_all();
@@ -567,6 +590,18 @@ impl ModelDaemon {
     #[cfg(not(unix))]
     pub async fn run(&self) -> anyhow::Result<()> {
         anyhow::bail!("daemon is not supported on Windows (requires Unix Domain Sockets)")
+    }
+}
+
+/// Cancel incomplete reads, then wait for accepted requests and their responses.
+/// The caller retains endpoint ownership and the worker sender until this completes.
+#[cfg(unix)]
+async fn drain_connections(state: &Arc<Mutex<DaemonState>>, connections: &mut JoinSet<()>) {
+    state.lock().await.shutdown_readers.send_replace(true);
+    while let Some(result) = connections.join_next().await {
+        if let Err(error) = result {
+            tracing::warn!(%error, "connection task failed while shutting down");
+        }
     }
 }
 
@@ -603,7 +638,6 @@ impl Drop for InFlightGuard {
 
 /// Handle a single client connection.
 #[cfg(unix)]
-#[allow(clippy::cast_possible_truncation)] // Message size is validated < 10MB
 async fn handle_connection(
     mut stream: UnixStream,
     state: Arc<Mutex<DaemonState>>,
@@ -611,22 +645,31 @@ async fn handle_connection(
     // Acquire in-flight guard
     let Some(_guard) = InFlightGuard::acquire(&state).await else {
         let response = Response::error(error_codes::OVERLOADED, "server overloaded");
-        let envelope = Envelope::from_response(0, &response)?;
-        let bytes = rmp_serde::to_vec(&envelope)?;
-        stream.write_u32(bytes.len() as u32).await?;
-        stream.write_all(&bytes).await?;
+        send_response(&mut stream, 0, &response).await?;
         return Ok(());
     };
 
-    // Read length-prefixed message
-    let len = stream.read_u32().await?;
-    if len > 10 * 1024 * 1024 {
-        // 10MB limit
-        anyhow::bail!("message too large: {len} bytes");
-    }
-
-    let mut buf = vec![0u8; len as usize];
-    stream.read_exact(&mut buf).await?;
+    let buf = {
+        let mut shutdown = state.lock().await.shutdown_readers.subscribe();
+        let read_request = async {
+            let len = stream.read_u32().await?;
+            if len > 10 * 1024 * 1024 {
+                anyhow::bail!("message too large: {len} bytes");
+            }
+            let mut buf = vec![0u8; usize::try_from(len)?];
+            stream.read_exact(&mut buf).await?;
+            Ok::<_, anyhow::Error>(buf)
+        };
+        tokio::select! {
+            // A completed frame wins if shutdown is also ready. Incomplete
+            // frames are safe to discard when the connection closes.
+            biased;
+            result = tokio::time::timeout(CONNECTION_IO_TIMEOUT, read_request) => {
+                result.context("timed out reading daemon request")??
+            }
+            _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
+        }
+    };
 
     // Decode envelope
     let envelope: Envelope = rmp_serde::from_slice(&buf)?;
@@ -640,10 +683,7 @@ async fn handle_connection(
                 envelope.version
             ),
         );
-        let resp_envelope = Envelope::from_response(envelope.id, &response)?;
-        let bytes = rmp_serde::to_vec(&resp_envelope)?;
-        stream.write_u32(bytes.len() as u32).await?;
-        stream.write_all(&bytes).await?;
+        send_response(&mut stream, envelope.id, &response).await?;
         return Ok(());
     }
 
@@ -651,14 +691,7 @@ async fn handle_connection(
     let request: Request = rmp_serde::from_slice(&envelope.payload)?;
     let response = handle_request(request, &state).await;
 
-    // Send response
-    let resp_envelope = Envelope::from_response(envelope.id, &response)?;
-    let bytes = rmp_serde::to_vec(&resp_envelope)?;
-    let sent = async {
-        stream.write_u32(bytes.len() as u32).await?;
-        stream.write_all(&bytes).await
-    }
-    .await;
+    let sent = send_response(&mut stream, envelope.id, &response).await;
     if matches!(response, Response::Shutdown { ok: true }) {
         // Wake the accept loop after attempting the acknowledgement, including
         // when the requesting client disconnected before reading the reply.
@@ -668,8 +701,39 @@ async fn handle_connection(
     Ok(())
 }
 
+/// Bound writes so a client that stops receiving cannot stall daemon shutdown.
+#[cfg(unix)]
+async fn send_response(
+    stream: &mut UnixStream,
+    request_id: u64,
+    response: &Response,
+) -> anyhow::Result<()> {
+    let envelope = Envelope::from_response(request_id, response)?;
+    let bytes = rmp_serde::to_vec(&envelope)?;
+    let len = u32::try_from(bytes.len())?;
+    tokio::time::timeout(CONNECTION_IO_TIMEOUT, async {
+        stream.write_u32(len).await?;
+        stream.write_all(&bytes).await
+    })
+    .await
+    .context("timed out sending daemon response")??;
+    Ok(())
+}
+
+/// Run CPU-bound inference outside Tokio's executor threads. Model handles
+/// acquired by the operation outlive cache eviction and release shared state
+/// before inference begins, keeping control requests responsive.
+async fn run_inference(operation: impl FnOnce() -> Response + Send + 'static) -> Response {
+    match tokio::task::spawn_blocking(operation).await {
+        Ok(response) => response,
+        Err(error) => Response::error(
+            error_codes::INTERNAL,
+            format!("Inference task failed: {error}"),
+        ),
+    }
+}
+
 /// Handle a decoded request.
-#[allow(clippy::significant_drop_tightening)] // Lock must be held while accessing model references
 #[allow(clippy::too_many_lines)]
 async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
     match request {
@@ -683,54 +747,58 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
         }
 
         Request::Embed { texts, model, dims } => {
-            let mut s = state.lock().await;
-            s.touch();
-            s.enforce_memory_pressure();
+            let state = Arc::clone(state);
+            run_inference(move || {
+                let embedder = {
+                    let mut s = state.blocking_lock();
+                    s.touch();
+                    s.enforce_memory_pressure();
+                    match s.models.get_embedder(&model) {
+                        Ok(embedder) => embedder,
+                        Err(error) => {
+                            return Response::error(
+                                error_codes::MODEL_LOAD_FAILED,
+                                error.to_string(),
+                            );
+                        }
+                    }
+                };
+                let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+                let embeddings = match embedder.embed_batch(&text_refs) {
+                    Ok(embeddings) => embeddings,
+                    Err(error) => {
+                        return Response::error(error_codes::EMBEDDING_FAILED, error.to_string());
+                    }
+                };
 
-            // Get embedder
-            let embedder = match s.models.get_embedder(&model) {
-                Ok(e) => e,
-                Err(e) => {
-                    return Response::error(error_codes::MODEL_LOAD_FAILED, e.to_string());
-                }
-            };
-
-            // Convert texts to &str references
-            let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-
-            // Embed
-            let embeddings = match embedder.embed_batch(&text_refs) {
-                Ok(e) => e,
-                Err(e) => {
-                    return Response::error(error_codes::EMBEDDING_FAILED, e.to_string());
-                }
-            };
-
-            // Apply MRL truncation if requested
-            if let Some(target_dim) = dims {
-                if target_dim == embedder.dimension() {
+                if let Some(target_dim) = dims {
+                    if target_dim == embedder.dimension() {
+                        Response::Embeddings {
+                            vectors: embeddings,
+                        }
+                    } else if embedder.supports_mrl() {
+                        match embedder.truncate_batch(&embeddings, target_dim) {
+                            Ok(vectors) => Response::Embeddings { vectors },
+                            Err(error) => {
+                                Response::error(error_codes::EMBEDDING_FAILED, error.to_string())
+                            }
+                        }
+                    } else {
+                        Response::error(
+                            error_codes::INVALID_REQUEST,
+                            format!(
+                                "model {} does not support MRL truncation",
+                                embedder.model_name()
+                            ),
+                        )
+                    }
+                } else {
                     Response::Embeddings {
                         vectors: embeddings,
                     }
-                } else if embedder.supports_mrl() {
-                    match embedder.truncate_batch(&embeddings, target_dim) {
-                        Ok(t) => Response::Embeddings { vectors: t },
-                        Err(e) => Response::error(error_codes::EMBEDDING_FAILED, e.to_string()),
-                    }
-                } else {
-                    Response::error(
-                        error_codes::INVALID_REQUEST,
-                        format!(
-                            "model {} does not support MRL truncation",
-                            embedder.model_name()
-                        ),
-                    )
                 }
-            } else {
-                Response::Embeddings {
-                    vectors: embeddings,
-                }
-            }
+            })
+            .await
         }
 
         Request::Rerank {
@@ -738,33 +806,35 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
             documents,
             model,
         } => {
-            let mut s = state.lock().await;
-            s.touch();
-            s.enforce_memory_pressure();
-
-            // Get reranker
-            let reranker = match s.models.get_reranker(&model) {
-                Ok(Some(r)) => r,
-                Ok(None) => {
-                    return Response::error(error_codes::UNKNOWN_MODEL, "reranker 'none' selected");
+            let state = Arc::clone(state);
+            run_inference(move || {
+                let reranker = {
+                    let mut s = state.blocking_lock();
+                    s.touch();
+                    s.enforce_memory_pressure();
+                    match s.models.get_reranker(&model) {
+                        Ok(Some(reranker)) => reranker,
+                        Ok(None) => {
+                            return Response::error(
+                                error_codes::UNKNOWN_MODEL,
+                                "reranker 'none' selected",
+                            );
+                        }
+                        Err(error) => {
+                            return Response::error(
+                                error_codes::MODEL_LOAD_FAILED,
+                                error.to_string(),
+                            );
+                        }
+                    }
+                };
+                let doc_refs: Vec<&str> = documents.iter().map(String::as_str).collect();
+                match reranker.rerank(&query, &doc_refs) {
+                    Ok(scores) => Response::Scores { scores },
+                    Err(error) => Response::error(error_codes::RERANK_FAILED, error.to_string()),
                 }
-                Err(e) => {
-                    return Response::error(error_codes::MODEL_LOAD_FAILED, e.to_string());
-                }
-            };
-
-            // Convert documents to &str references
-            let doc_refs: Vec<&str> = documents.iter().map(String::as_str).collect();
-
-            // Rerank
-            let scores = match reranker.rerank(&query, &doc_refs) {
-                Ok(s) => s,
-                Err(e) => {
-                    return Response::error(error_codes::RERANK_FAILED, e.to_string());
-                }
-            };
-
-            Response::Scores { scores }
+            })
+            .await
         }
 
         Request::Status => {
@@ -930,6 +1000,251 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct BlockingModel {
+        started: tokio::sync::Notify,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl BlockingModel {
+        fn wait_for_release(&self) -> Result<(), String> {
+            self.started.notify_one();
+            self.release
+                .lock()
+                .map_err(|error| error.to_string())?
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    impl crate::embedder::Embedder for BlockingModel {
+        fn embed(&self, _text: &str) -> crate::embedder::EmbedderResult<Vec<f32>> {
+            self.wait_for_release()
+                .map_err(crate::embedder::EmbedderError::EmbeddingFailed)?;
+            Ok(vec![1.0, 0.0])
+        }
+
+        fn dimension(&self) -> usize {
+            2
+        }
+
+        fn id(&self) -> &str {
+            "blocking-test"
+        }
+
+        fn is_semantic(&self) -> bool {
+            false
+        }
+    }
+
+    impl crate::reranker::Reranker for BlockingModel {
+        fn rerank(
+            &self,
+            _query: &str,
+            documents: &[&str],
+        ) -> crate::reranker::RerankerResult<Vec<f32>> {
+            self.wait_for_release()
+                .map_err(crate::reranker::RerankerError::RerankFailed)?;
+            Ok(vec![1.0; documents.len()])
+        }
+
+        fn model_name(&self) -> &str {
+            "blocking-test"
+        }
+
+        fn max_length(&self) -> usize {
+            512
+        }
+    }
+
+    // A current-thread runtime makes executor starvation observable. The
+    // explicit gate proves controls finish before inference is released.
+    #[tokio::test]
+    async fn inference_keeps_controls_responsive_and_survives_cache_eviction() -> anyhow::Result<()>
+    {
+        for request in [
+            Request::Embed {
+                texts: vec!["message".to_string()],
+                model: "blocking-test".to_string(),
+                dims: None,
+            },
+            Request::Rerank {
+                query: "query".to_string(),
+                documents: vec!["message".to_string()],
+                model: "blocking-test".to_string(),
+            },
+        ] {
+            let (release, receiver) = std::sync::mpsc::channel();
+            let model = Arc::new(BlockingModel {
+                started: tokio::sync::Notify::new(),
+                release: std::sync::Mutex::new(receiver),
+            });
+            let mut initial = DaemonState::with_memory_limit(4, 0);
+            initial.memory_monitor = MemoryMonitor::new(0.99);
+            initial
+                .models
+                .insert_test_models(model.clone(), model.clone());
+            let state = Arc::new(Mutex::new(initial));
+            let inference_state = Arc::clone(&state);
+            let inference =
+                tokio::spawn(async move { handle_request(request, &inference_state).await });
+            tokio::time::timeout(Duration::from_secs(2), model.started.notified()).await?;
+
+            let health = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle_request(Request::Health, &state),
+            )
+            .await?;
+            assert!(matches!(
+                health,
+                Response::Health {
+                    models_loaded: 2,
+                    ..
+                }
+            ));
+            let status = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle_request(Request::Status, &state),
+            )
+            .await?;
+            assert!(matches!(status, Response::Status { models, .. } if models.len() == 2));
+
+            let directory = tempfile::tempdir()?;
+            let db_path = directory.path().join("archive.db");
+            let storage = crate::storage::Storage::open(&db_path)?;
+            storage.submit_embedding_jobs("archive.db", &["default"], 1)?;
+            let cancelled = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle_request(
+                    Request::CancelEmbeddingJob {
+                        db_path: db_path.to_string_lossy().into_owned(),
+                        model_id: None,
+                    },
+                    &state,
+                ),
+            )
+            .await?;
+            assert!(matches!(
+                cancelled,
+                Response::JobCancelled { cancelled_count: 1 }
+            ));
+
+            state.lock().await.models.unload_all();
+            let other = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle_request(
+                    Request::Embed {
+                        texts: vec!["another query".to_string()],
+                        model: "hash".to_string(),
+                        dims: None,
+                    },
+                    &state,
+                ),
+            )
+            .await?;
+            assert!(matches!(other, Response::Embeddings { .. }));
+            assert!(!inference.is_finished());
+            release.send(())?;
+            let response = tokio::time::timeout(Duration::from_secs(2), inference).await??;
+            match response {
+                Response::Embeddings { vectors } => assert_eq!(vectors, [vec![1.0, 0.0]]),
+                Response::Scores { scores } => assert_eq!(scores, [1.0]),
+                other => panic!("inference failed after cache eviction: {other:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_drains_inference_and_cancels_incomplete_requests() -> anyhow::Result<()> {
+        let (release, receiver) = std::sync::mpsc::channel();
+        let model = Arc::new(BlockingModel {
+            started: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(receiver),
+        });
+        let mut initial = DaemonState::with_memory_limit(4, 0);
+        initial.memory_monitor = MemoryMonitor::new(0.99);
+        initial
+            .models
+            .insert_test_models(model.clone(), model.clone());
+        let state = Arc::new(Mutex::new(initial));
+        let counters = Arc::clone(&state.lock().await.counters);
+        let mut connections = JoinSet::new();
+        let (mut inference_client, server) = UnixStream::pair()?;
+        let connection_state = Arc::clone(&state);
+        connections.spawn(async move {
+            handle_connection(server, connection_state).await.unwrap();
+        });
+        let request = rmp_serde::to_vec(&Envelope::from_request(
+            42,
+            &Request::Embed {
+                texts: vec!["accepted before shutdown".to_string()],
+                model: "blocking-test".to_string(),
+                dims: None,
+            },
+        )?)?;
+        inference_client
+            .write_u32(u32::try_from(request.len())?)
+            .await?;
+        inference_client.write_all(&request).await?;
+        tokio::time::timeout(Duration::from_secs(2), model.started.notified()).await?;
+
+        let mut incomplete_clients = Vec::new();
+        for partial_frame in [false, true] {
+            let (mut client, server) = UnixStream::pair()?;
+            if partial_frame {
+                client.write_u32(1024).await?;
+                client.write_all(&[0]).await?;
+            }
+            let connection_state = Arc::clone(&state);
+            connections.spawn(async move {
+                handle_connection(server, connection_state).await.unwrap();
+            });
+            incomplete_clients.push(client);
+        }
+
+        let drain = tokio::spawn(async move {
+            drain_connections(&state, &mut connections).await;
+        });
+        for client in &mut incomplete_clients {
+            let mut byte = [0];
+            let read = tokio::time::timeout(Duration::from_secs(1), client.read(&mut byte)).await?;
+            match read {
+                Ok(0) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("shutdown must disconnect incomplete requests: {other:?}"),
+            }
+        }
+        assert!(
+            !drain.is_finished(),
+            "shutdown must wait for accepted inference"
+        );
+        assert_eq!(counters.in_flight.load(Ordering::Acquire), 1);
+
+        release.send(())?;
+        let envelope = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut reply = vec![0; usize::try_from(inference_client.read_u32().await?)?];
+            inference_client.read_exact(&mut reply).await?;
+            Ok::<Envelope, anyhow::Error>(rmp_serde::from_slice(&reply)?)
+        })
+        .await??;
+        assert_eq!(envelope.id, 42);
+        assert!(
+            matches!(envelope.to_response()?, Response::Embeddings { vectors }
+            if vectors == [vec![1.0, 0.0]])
+        );
+        tokio::time::timeout(Duration::from_secs(2), drain).await??;
+        assert_eq!(counters.in_flight.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inference_panic_becomes_a_protocol_error() {
+        let response = run_inference(|| panic!("test inference failure")).await;
+        assert!(matches!(response, Response::Error { code, message }
+            if code == error_codes::INTERNAL && message.contains("Inference task failed")));
+    }
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1390,6 +1705,20 @@ mod tests {
         assert!(system_pressure);
         let evicted = state.check_and_evict_under_pressure(10.0, system_pressure);
         assert_eq!(evicted, 1);
+        assert_eq!(state.models.total_models(), 0);
+    }
+
+    #[test]
+    fn memory_pressure_retains_active_model_handles_without_reloading() {
+        let mut state = DaemonState::with_memory_limit(4, 1);
+        let active = state.models.get_embedder("hash").unwrap();
+        assert_eq!(state.check_and_evict_under_pressure(4096.0, true), 0);
+        assert_eq!(state.models.total_models(), 1);
+        let cached = state.models.get_embedder("hash").unwrap();
+        assert!(Arc::ptr_eq(&active, &cached));
+        drop(cached);
+        drop(active);
+        assert_eq!(state.check_and_evict_under_pressure(4096.0, true), 1);
         assert_eq!(state.models.total_models(), 0);
     }
 

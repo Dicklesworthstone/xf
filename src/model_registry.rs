@@ -297,7 +297,7 @@ impl ModelRegistry {
 
     /// Build an embedder, allowing model downloads for explicit indexing/setup.
     pub fn embedder(&self, config: &EmbedderConfig) -> EmbedderResult<Box<dyn Embedder>> {
-        self.build_embedder(config, true)
+        Self::build_embedder(config, true)
     }
 
     /// Load an installed embedder without downloading or checking remote files.
@@ -305,11 +305,10 @@ impl ModelRegistry {
     ///
     /// Missing or incomplete model caches return an actionable availability error.
     pub fn cached_embedder(&self, config: &EmbedderConfig) -> EmbedderResult<Box<dyn Embedder>> {
-        self.build_embedder(config, false)
+        Self::build_embedder(config, false)
     }
 
     fn build_embedder(
-        &self,
         config: &EmbedderConfig,
         allow_download: bool,
     ) -> EmbedderResult<Box<dyn Embedder>> {

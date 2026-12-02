@@ -218,6 +218,19 @@ Every embedding mutation assigns a fresh generation. Cache writers put that iden
 - **Cross-Encoder Reranking (`reranker.rs`, `flashrank_reranker.rs`, `mxbai_reranker.rs`, `rerank_step.rs`)**: Optional post-retrieval reranking (`--rerank`, `--reranker`, `--rerank-top`) with deterministic zero-dependency `hash-reranker` fallback when ONNX models are not downloaded.
 - **Daemon Mode (`daemon/`)**: Background Unix domain socket server speaking length-prefixed MessagePack (`rmp_serde`) to keep embedders and rerankers warm across CLI invocations and execute background embedding jobs.
 
+Daemon embedding and reranking run on blocking worker threads. After acquiring a
+model, requests release the shared daemon state before inference, so health,
+status, job cancellation, and other model requests can proceed during scoring.
+Reference-counted model handles keep active inference valid when the cache evicts
+a model. Query inference loads installed models locally; explicit indexing can
+download a model when needed.
+
+Automatic eviction retains models still in use, and a full cache rejects new
+models while every slot is busy. Shutdown cancels incomplete request reads, then
+drains accepted requests and their responses before draining background jobs and
+releasing endpoint ownership. Socket I/O has a 30-second deadline so stalled
+clients cannot indefinitely prevent shutdown; inference itself is allowed to finish.
+
 ## Design Decisions
 
 ### Why Both Tantivy and SQLite?
