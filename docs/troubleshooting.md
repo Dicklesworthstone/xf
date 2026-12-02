@@ -322,6 +322,31 @@ Error: Search engine error: Corrupted index segment
 
 3. Run filesystem check if issues persist
 
+### Semantic Model Unavailable During Search
+
+Search, the interactive shell, and daemon inference load models from local files only.
+If a model cache is missing, incomplete, or corrupt, semantic search reports an error
+instead of trying a download. The recorded index model remains authoritative; xf does
+not replace it with an unrelated model just because the dimensions match.
+
+Install the model explicitly by indexing with the model recorded for your archive:
+
+```bash
+xf index ~/archive --model all-MiniLM-L6-v2 --sync-embeddings
+```
+
+Use the same `--db`, `--index`, and cache settings as your search commands. Indexing
+can download missing files; searching cannot. While repairing a semantic model cache,
+keyword search remains available with `xf search "query" --mode lexical`.
+
+FastEmbed downloads and offline loading share the same cache selection: `HF_HOME`
+overrides the configured cache directory, otherwise `FASTEMBED_CACHE_DIR` selects it.
+Without either variable, xf reuses an existing `.fastembed_cache` in the working
+directory or its per-user `xf/fastembed` cache. Keep the selected cache with the
+database when moving an archive to an offline machine. `xf models list` marks a
+transformer downloaded only when its active snapshot contains the model and all
+required tokenizer files.
+
 ## Environment Variables
 
 | Variable | Description | Default |

@@ -231,7 +231,7 @@ pub fn tier_query_embedder(
     let mut cfg = EmbedderConfig::new(model);
     cfg.dimensions = Some(dimension);
     cfg.show_progress = false;
-    Ok(ModelRegistry::new().embedder(&cfg)?)
+    Ok(ModelRegistry::new().cached_embedder(&cfg)?)
 }
 
 /// Resolve the default query embedder for search.
@@ -268,7 +268,7 @@ fn resolve_plan(
             let registry = ModelRegistry::new();
             let mut cfg = EmbedderConfig::new(&model);
             cfg.show_progress = false;
-            match registry.embedder(&cfg) {
+            match registry.cached_embedder(&cfg) {
                 Ok(embedder) => {
                     let how = match source {
                         PlanSource::RecordedMeta => "recorded at index time",

@@ -161,6 +161,11 @@ impl ModelRegistry {
         self.embedder(&EmbedderConfig::new(name))
     }
 
+    /// Load an installed embedder by name without accessing the network.
+    pub fn cached_embedder_by_name(&self, name: &str) -> EmbedderResult<Box<dyn Embedder>> {
+        self.cached_embedder(&EmbedderConfig::new(name))
+    }
+
     /// Create a frankensearch-compatible embedder adapter by name.
     pub fn frankensearch_embedder_by_name(
         &self,
@@ -290,8 +295,24 @@ impl ModelRegistry {
         ]
     }
 
-    /// Build an embedder from configuration.
+    /// Build an embedder, allowing model downloads for explicit indexing/setup.
     pub fn embedder(&self, config: &EmbedderConfig) -> EmbedderResult<Box<dyn Embedder>> {
+        self.build_embedder(config, true)
+    }
+
+    /// Load an installed embedder without downloading or checking remote files.
+    /// Search, the REPL, and daemon inference must use this entry point.
+    ///
+    /// Missing or incomplete model caches return an actionable availability error.
+    pub fn cached_embedder(&self, config: &EmbedderConfig) -> EmbedderResult<Box<dyn Embedder>> {
+        self.build_embedder(config, false)
+    }
+
+    fn build_embedder(
+        &self,
+        config: &EmbedderConfig,
+        allow_download: bool,
+    ) -> EmbedderResult<Box<dyn Embedder>> {
         let name = Self::canonical_embedder_name(&config.model).ok_or_else(|| {
             EmbedderError::InvalidInput(format!("unknown embedder: {}", config.model))
         })?;
@@ -307,38 +328,36 @@ impl ModelRegistry {
                     .unwrap_or_else(crate::fastembed_embedder::default_fastembed_cache_dir),
             )
         };
+        let load_transformer = |model, supports_mrl| {
+            if allow_download {
+                FastEmbedModelEmbedder::load_or_download(
+                    model,
+                    name,
+                    fastembed_cache(),
+                    config.show_progress,
+                    supports_mrl,
+                )
+            } else {
+                FastEmbedModelEmbedder::load_cached(model, name, fastembed_cache(), supports_mrl)
+            }
+        };
 
         let mut embedder: Box<dyn Embedder> = match name {
             EMBEDDER_HASH_FNV1A_384 => {
                 let dim = config.dimensions.unwrap_or(HASH_DEFAULT_DIM);
                 Box::new(HashEmbedder::new(dim))
             }
-            EMBEDDER_MINILM_L6_V2 => Box::new(FastEmbedModelEmbedder::load_or_download(
-                EmbeddingModel::AllMiniLML6V2,
-                name,
-                fastembed_cache(),
-                config.show_progress,
-                false,
-            )?),
-            EMBEDDER_BGE_SMALL_EN_V15 => Box::new(FastEmbedModelEmbedder::load_or_download(
-                EmbeddingModel::BGESmallENV15,
-                name,
-                fastembed_cache(),
-                config.show_progress,
-                false,
-            )?),
-            EMBEDDER_NOMIC_V15 => Box::new(FastEmbedModelEmbedder::load_or_download(
-                EmbeddingModel::NomicEmbedTextV15,
-                name,
-                fastembed_cache(),
-                config.show_progress,
-                true,
-            )?),
-            EMBEDDER_E5_SMALL => Box::new(FastEmbedModelEmbedder::load_or_download(
+            EMBEDDER_MINILM_L6_V2 => {
+                Box::new(load_transformer(EmbeddingModel::AllMiniLML6V2, false)?)
+            }
+            EMBEDDER_BGE_SMALL_EN_V15 => {
+                Box::new(load_transformer(EmbeddingModel::BGESmallENV15, false)?)
+            }
+            EMBEDDER_NOMIC_V15 => {
+                Box::new(load_transformer(EmbeddingModel::NomicEmbedTextV15, true)?)
+            }
+            EMBEDDER_E5_SMALL => Box::new(load_transformer(
                 EmbeddingModel::MultilingualE5Small,
-                name,
-                fastembed_cache(),
-                config.show_progress,
                 false,
             )?),
             EMBEDDER_STATIC_MRL_EN_V1 => {

@@ -154,6 +154,191 @@ mod constants {
 // Model Loading Tests (requires model files - integration tests)
 // =============================================================================
 
+mod offline_loading {
+    use super::*;
+    use predicates::prelude::*;
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn assert_no_hub_request(listener: &TcpListener) {
+        let err = listener
+            .accept()
+            .expect_err("offline model loading contacted the hub");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn registry_cache_policy_does_not_contact_hub() -> anyhow::Result<()> {
+        // Isolate environment overrides in a subprocess instead of changing the
+        // process environment while other model tests are running.
+        if let Some(expected) = std::env::var_os("XF_TEST_OFFLINE_EXPECTED_CACHE") {
+            let expected = PathBuf::from(expected);
+            let explicit =
+                PathBuf::from(std::env::var_os("XF_TEST_OFFLINE_EXPLICIT_CACHE").unwrap());
+            let registry = ModelRegistry::new();
+            for model in [
+                EMBEDDER_MINILM_L6_V2,
+                EMBEDDER_BGE_SMALL_EN_V15,
+                EMBEDDER_NOMIC_V15,
+                xf::model_registry::EMBEDDER_E5_SMALL,
+            ] {
+                let mut config = EmbedderConfig::new(model);
+                config.cache_dir = Some(explicit.clone());
+                let err = registry
+                    .cached_embedder(&config)
+                    .err()
+                    .expect("missing cached model");
+                assert!(matches!(err, xf::embedder::EmbedderError::Unavailable(_)));
+                let message = err.to_string();
+                assert!(message.contains(expected.to_str().unwrap()), "{message}");
+                assert!(
+                    message.contains("Search does not download models"),
+                    "{message}"
+                );
+                assert!(!expected.exists(), "offline load created cache directories");
+            }
+            let mut config = EmbedderConfig::new("hash");
+            config.dimensions = Some(256);
+            assert_eq!(
+                registry
+                    .cached_embedder(&config)?
+                    .embed("offline hash query")?
+                    .len(),
+                256
+            );
+            return Ok(());
+        }
+
+        let dir = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let explicit = dir.path().join("explicit-cache");
+        let override_cache = dir.path().join("hf-home-cache");
+        for hf_home in [None, Some(&override_cache)] {
+            let mut child = assert_cmd::Command::new(std::env::current_exe()?);
+            child
+                .args([
+                    "--exact",
+                    "offline_loading::registry_cache_policy_does_not_contact_hub",
+                ])
+                .env("HF_ENDPOINT", &endpoint)
+                .env("FASTEMBED_CACHE_DIR", dir.path().join("unused-default"))
+                .env("XF_TEST_OFFLINE_EXPLICIT_CACHE", &explicit)
+                .env(
+                    "XF_TEST_OFFLINE_EXPECTED_CACHE",
+                    hf_home.unwrap_or(&explicit),
+                )
+                .timeout(Duration::from_secs(15));
+            if let Some(hf_home) = hf_home {
+                child.env("HF_HOME", hf_home);
+            } else {
+                child.env_remove("HF_HOME");
+            }
+            child.assert().success();
+            assert_no_hub_request(&listener);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn search_and_shell_do_not_download_missing_models() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("archive.db");
+        let mut storage = xf::Storage::open(&db)?;
+        storage.store_likes(&[xf::Like {
+            tweet_id: "offline-like".to_string(),
+            full_text: Some("offline model search regression".to_string()),
+            expanded_url: None,
+        }])?;
+        let mut vector = vec![0.0; 384];
+        vector[0] = 1.0;
+        for slot in ["default", "fast", "quality"] {
+            storage.store_embedding_with_model("offline-like", "like", &vector, None, slot)?;
+            storage.set_embedding_model(slot, EMBEDDER_MINILM_L6_V2)?;
+        }
+        drop(storage);
+
+        let cache = dir.path().join("model-cache");
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let command = || {
+            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("xf");
+            cmd.arg("--db")
+                .arg(&db)
+                .arg("--index")
+                .arg(dir.path().join("index"))
+                .env("XDG_CONFIG_HOME", dir.path().join("config"))
+                .env("HF_HOME", &cache)
+                .env("FASTEMBED_CACHE_DIR", &cache)
+                .env("HF_ENDPOINT", &endpoint)
+                .env_remove("XF_MODEL")
+                .env_remove("XF_DIMS")
+                .env_remove("XF_TWO_TIER_FAST_MODEL")
+                .env_remove("XF_TWO_TIER_QUALITY_MODEL")
+                .env("XF_TWO_TIER_BLEND", "0.7")
+                .env("XF_RERANKER", "none")
+                .env("XF_DAEMON", "0")
+                .timeout(Duration::from_secs(15));
+            cmd
+        };
+        for mode in ["semantic", "hybrid", "two-tier"] {
+            command()
+                .args(["search", "offline model", "--mode", mode, "--no-daemon"])
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("Search does not download models"));
+            assert_no_hub_request(&listener);
+        }
+
+        // An interrupted download must not turn an offline query into a repair.
+        let repo = cache.join("models--Qdrant--all-MiniLM-L6-v2-onnx");
+        std::fs::create_dir_all(repo.join("refs"))?;
+        let snapshot = repo.join("snapshots/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        std::fs::create_dir_all(&snapshot)?;
+        std::fs::write(
+            repo.join("refs/main"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )?;
+        std::fs::write(snapshot.join("model.onnx"), b"partial model download")?;
+        command()
+            .args([
+                "search",
+                "offline model",
+                "--mode",
+                "semantic",
+                "--no-daemon",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("tokenizer.json"));
+        command()
+            .args([
+                "search",
+                "offline model",
+                "--mode",
+                "lexical",
+                "--format",
+                "json",
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("offline-like"));
+        command()
+            .args(["shell", "--no-history"])
+            .write_stdin(":mode semantic\noffline model\n:mode lexical\noffline model\nquit\n")
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("Search does not download models"))
+            .stdout(predicate::str::contains("offline model search regression"));
+        assert_no_hub_request(&listener);
+        assert!(!snapshot.join("tokenizer.json").exists());
+        Ok(())
+    }
+}
+
 mod loading {
     use super::*;
 

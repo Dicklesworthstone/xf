@@ -20,10 +20,13 @@
 //! - Batching provides ~3x throughput improvement
 //! - Thread-safe via internal Mutex
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
-use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
+use fastembed::{
+    EmbeddingModel, InitOptions, InitOptionsUserDefined, TextEmbedding, TokenizerFiles,
+    UserDefinedEmbeddingModel,
+};
 
 use crate::embedder::{Embedder, EmbedderError, EmbedderResult, l2_normalize};
 use asupersync::Cx;
@@ -89,14 +92,85 @@ pub fn default_fastembed_cache_dir() -> std::path::PathBuf {
 /// `models--Qdrant--all-MiniLM-L6-v2-onnx`).
 #[must_use]
 pub fn fastembed_model_downloaded(model: &EmbeddingModel) -> bool {
-    let Some(info) = TextEmbedding::list_supported_models()
-        .into_iter()
-        .find(|m| &m.model == model)
-    else {
-        return false;
+    cached_model_snapshot(model, &effective_fastembed_cache_dir(None)).is_ok()
+}
+
+/// Match FastEmbed's `pull_from_hf`: HF_HOME overrides even an explicit cache
+/// directory and names the cache itself, without an additional `hub` component.
+fn effective_fastembed_cache_dir(cache_dir: Option<PathBuf>) -> PathBuf {
+    std::env::var("HF_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| cache_dir.unwrap_or_else(default_fastembed_cache_dir))
+}
+
+/// Resolve one complete local Hugging Face snapshot. Capturing the reference
+/// once prevents mixing tokenizer/model files if another process updates it.
+/// No API client is constructed and incomplete downloads are never repaired here.
+fn cached_model_snapshot(model: &EmbeddingModel, cache_dir: &Path) -> anyhow::Result<PathBuf> {
+    let info = TextEmbedding::get_model_info(model)?;
+    let repo = cache_dir.join(format!("models--{}", info.model_code.replace('/', "--")));
+    let reference = repo.join("refs/main");
+    let revision = std::fs::read_to_string(&reference)
+        .map_err(|err| anyhow::anyhow!("cannot read {}: {err}", reference.display()))?;
+    let revision = revision.trim();
+    let mut components = Path::new(revision).components();
+    anyhow::ensure!(
+        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(),
+        "invalid cached model revision in {}",
+        reference.display()
+    );
+    let snapshot = repo.join("snapshots").join(revision);
+    for filename in std::iter::once(info.model_file.as_str())
+        .chain(info.additional_files.iter().map(String::as_str))
+        .chain([
+            "tokenizer.json",
+            "config.json",
+            "special_tokens_map.json",
+            "tokenizer_config.json",
+        ])
+    {
+        let path = snapshot.join(filename);
+        anyhow::ensure!(
+            path.metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() > 0),
+            "cached model file is missing or empty: {}",
+            path.display()
+        );
+    }
+    Ok(snapshot)
+}
+
+fn cached_model_definition(
+    model: &EmbeddingModel,
+    cache_dir: &Path,
+) -> anyhow::Result<UserDefinedEmbeddingModel> {
+    let snapshot = cached_model_snapshot(model, cache_dir)?;
+    let info = TextEmbedding::get_model_info(model)?;
+    let read = |filename: &str| {
+        let path = snapshot.join(filename);
+        std::fs::read(&path).map_err(|err| anyhow::anyhow!("cannot read {}: {err}", path.display()))
     };
-    let dir_name = format!("models--{}", info.model_code.replace('/', "--"));
-    default_fastembed_cache_dir().join(dir_name).is_dir()
+    let tokenizer_files = TokenizerFiles {
+        tokenizer_file: read("tokenizer.json")?,
+        config_file: read("config.json")?,
+        special_tokens_map_file: read("special_tokens_map.json")?,
+        tokenizer_config_file: read("tokenizer_config.json")?,
+    };
+    let mut definition = UserDefinedEmbeddingModel::new(read(&info.model_file)?, tokenizer_files);
+    // These must match TextEmbedding::try_new exactly: BGE uses CLS pooling,
+    // MiniLM/E5/Nomic use mean pooling, and output selection is model-specific.
+    definition.pooling = TextEmbedding::get_default_pooling_method(model);
+    definition.quantization = TextEmbedding::get_quantization_mode(model);
+    definition.output_key.clone_from(&info.output_key);
+    let model_parent = Path::new(&info.model_file)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
+    for filename in &info.additional_files {
+        let relative = Path::new(filename).strip_prefix(model_parent)?;
+        definition = definition
+            .with_external_initializer(relative.to_string_lossy().into_owned(), read(filename)?);
+    }
+    Ok(definition)
 }
 
 /// ML-based semantic embedder using MiniLM.
@@ -127,6 +201,34 @@ pub struct FastEmbedModelEmbedder {
 }
 
 impl FastEmbedModelEmbedder {
+    /// Load a complete cached model without any network access.
+    ///
+    /// Reads the same Hugging Face snapshot used by explicit model downloads.
+    /// Missing, incomplete, or invalid model files fail without downloading.
+    pub fn load_cached(
+        model: EmbeddingModel,
+        model_name: &str,
+        cache_dir: Option<PathBuf>,
+        supports_mrl: bool,
+    ) -> EmbedderResult<Self> {
+        let cache_dir = effective_fastembed_cache_dir(cache_dir);
+        let unavailable = |err| {
+            EmbedderError::Unavailable(format!(
+                "Cached model '{model_name}' is unavailable: {err}. \
+                 Search does not download models. Run \
+                 'xf index <archive_path> --model {model_name} --sync-embeddings' \
+                 to install it, or use '--mode lexical'."
+            ))
+        };
+        let definition = cached_model_definition(&model, &cache_dir).map_err(unavailable)?;
+        let embedding = TextEmbedding::try_new_from_user_defined(
+            definition,
+            InitOptionsUserDefined::from(InitOptions::new(model)),
+        )
+        .map_err(unavailable)?;
+        Self::from_model(embedding, model_name, supports_mrl)
+    }
+
     /// Load or download the specified FastEmbed model.
     ///
     /// # Errors
@@ -144,9 +246,17 @@ impl FastEmbedModelEmbedder {
             init = init.with_cache_dir(dir);
         }
 
-        let mut embedding = TextEmbedding::try_new(init)
+        let embedding = TextEmbedding::try_new(init)
             .map_err(|e| EmbedderError::Internal(format!("failed to load FastEmbed model: {e}")))?;
 
+        Self::from_model(embedding, model_name, supports_mrl)
+    }
+
+    fn from_model(
+        mut embedding: TextEmbedding,
+        model_name: &str,
+        supports_mrl: bool,
+    ) -> EmbedderResult<Self> {
         let dim = {
             // Probe a single embedding to derive dimension. fastembed 5.x
             // tightened embed() to take &mut self, so both the probe below
@@ -513,6 +623,107 @@ impl Embedder for FastEmbedModelEmbedder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_snapshot_requires_complete_selected_revision() -> anyhow::Result<()> {
+        let cache = tempfile::tempdir()?;
+        let repo = cache.path().join("models--Qdrant--all-MiniLM-L6-v2-onnx");
+        let snapshot = repo.join("snapshots/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        std::fs::create_dir_all(&snapshot)?;
+        std::fs::create_dir_all(repo.join("refs"))?;
+        let model = EmbeddingModel::AllMiniLML6V2;
+
+        // A repository directory or an unreferenced snapshot is not a model.
+        assert!(cached_model_snapshot(&model, cache.path()).is_err());
+        std::fs::write(
+            repo.join("refs/main"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        )?;
+        for filename in REQUIRED_FILES {
+            assert!(cached_model_snapshot(&model, cache.path()).is_err());
+            std::fs::write(snapshot.join(filename), filename)?;
+        }
+        assert_eq!(cached_model_snapshot(&model, cache.path())?, snapshot);
+
+        // Partial download placeholders do not count as installed files.
+        std::fs::write(snapshot.join("tokenizer.json"), "")?;
+        assert!(cached_model_snapshot(&model, cache.path()).is_err());
+        std::fs::write(snapshot.join("tokenizer.json"), "tokenizer.json")?;
+
+        // Do not scan another revision or follow a malformed reference.
+        for revision in ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "../outside", ""] {
+            std::fs::write(repo.join("refs/main"), revision)?;
+            assert!(cached_model_snapshot(&model, cache.path()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_definitions_preserve_builtin_pooling_and_model_files() -> anyhow::Result<()> {
+        for (model, folder, model_file, pooling) in [
+            (
+                EmbeddingModel::AllMiniLML6V2,
+                "Qdrant--all-MiniLM-L6-v2-onnx",
+                "model.onnx",
+                fastembed::Pooling::Mean,
+            ),
+            (
+                EmbeddingModel::BGESmallENV15,
+                "Xenova--bge-small-en-v1.5",
+                "onnx/model.onnx",
+                fastembed::Pooling::Cls,
+            ),
+            (
+                EmbeddingModel::NomicEmbedTextV15,
+                "nomic-ai--nomic-embed-text-v1.5",
+                "onnx/model.onnx",
+                fastembed::Pooling::Mean,
+            ),
+            (
+                EmbeddingModel::MultilingualE5Small,
+                "intfloat--multilingual-e5-small",
+                "onnx/model.onnx",
+                fastembed::Pooling::Mean,
+            ),
+        ] {
+            let cache = tempfile::tempdir()?;
+            let repo = cache.path().join(format!("models--{folder}"));
+            let snapshot = repo.join("snapshots/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            std::fs::create_dir_all(snapshot.join("onnx"))?;
+            std::fs::create_dir_all(repo.join("refs"))?;
+            std::fs::write(
+                repo.join("refs/main"),
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )?;
+            for filename in [
+                model_file,
+                "tokenizer.json",
+                "config.json",
+                "special_tokens_map.json",
+                "tokenizer_config.json",
+            ] {
+                std::fs::write(snapshot.join(filename), filename)?;
+            }
+
+            let definition = cached_model_definition(&model, cache.path())?;
+            assert_eq!(definition.onnx_file, model_file.as_bytes());
+            assert_eq!(definition.tokenizer_files.tokenizer_file, b"tokenizer.json");
+            assert_eq!(definition.tokenizer_files.config_file, b"config.json");
+            assert_eq!(
+                definition.tokenizer_files.special_tokens_map_file,
+                b"special_tokens_map.json"
+            );
+            assert_eq!(
+                definition.tokenizer_files.tokenizer_config_file,
+                b"tokenizer_config.json"
+            );
+            assert_eq!(definition.pooling, Some(pooling));
+            assert_eq!(definition.quantization, fastembed::QuantizationMode::None);
+            assert!(definition.output_key.is_none());
+            assert!(definition.external_initializers.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_embedder_id() {

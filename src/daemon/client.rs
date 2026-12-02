@@ -636,7 +636,9 @@ impl InferenceMode {
                             &fastembed::EmbeddingModel::AllMiniLML6V2,
                         ) {
                             crate::model_registry::ModelRegistry::new()
-                                .embedder_by_name(crate::model_registry::EMBEDDER_MINILM_L6_V2)
+                                .cached_embedder_by_name(
+                                    crate::model_registry::EMBEDDER_MINILM_L6_V2,
+                                )
                                 .unwrap_or_else(|_| {
                                     Box::new(crate::hash_embedder::HashEmbedder::default())
                                 })
