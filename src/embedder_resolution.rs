@@ -195,20 +195,23 @@ pub fn plan_query_embedder_for_model(
     QueryEmbedderPlan::HashIndex { recorded: false }
 }
 
-/// Load the query embedder for a particular tier, at the dimension actually
-/// stored in its vector file. Never score a tier with another model's vectors.
+/// Resolve a tier's query model and dimension without loading model weights.
+///
+/// Daemon clients use this plan before attempting inference, so a warm daemon
+/// does not require a second copy of the model in the searching process.
 ///
 /// # Errors
 ///
 /// Returns an error if the configured model differs from the recorded model,
-/// the tier's model cannot be determined or loaded, or the metadata query fails.
-pub fn tier_query_embedder(
+/// the tier's model cannot be determined, or the metadata query fails.
+pub fn tier_query_config(
     storage: &Storage,
     model_id: &str,
     configured: Option<&str>,
     shared_fallback: Option<&str>,
     dimension: usize,
-) -> anyhow::Result<Box<dyn Embedder>> {
+) -> anyhow::Result<EmbedderConfig> {
+    anyhow::ensure!(dimension > 0, "Query embedding dimension must be positive");
     let recorded = storage.get_embedding_model(model_id)?;
     if let (Some(model), Some(index_model)) = (configured, recorded.as_deref()) {
         anyhow::ensure!(
@@ -228,9 +231,28 @@ pub fn tier_query_embedder(
             ),
         }
     };
-    let mut cfg = EmbedderConfig::new(model);
+    let canonical = ModelRegistry::canonical_name(&model)
+        .ok_or_else(|| anyhow::anyhow!("unknown embedder: {model}"))?;
+    let mut cfg = EmbedderConfig::new(canonical);
     cfg.dimensions = Some(dimension);
     cfg.show_progress = false;
+    Ok(cfg)
+}
+
+/// Load the query embedder for a particular tier, at the dimension actually
+/// stored in its vector file. Never score a tier with another model's vectors.
+///
+/// # Errors
+///
+/// Returns an error if the tier's model cannot be resolved or loaded locally.
+pub fn tier_query_embedder(
+    storage: &Storage,
+    model_id: &str,
+    configured: Option<&str>,
+    shared_fallback: Option<&str>,
+    dimension: usize,
+) -> anyhow::Result<Box<dyn Embedder>> {
+    let cfg = tier_query_config(storage, model_id, configured, shared_fallback, dimension)?;
     Ok(ModelRegistry::new().cached_embedder(&cfg)?)
 }
 
@@ -450,6 +472,31 @@ mod tests {
                 .to_string()
                 .contains("differs from the quality index model")
         );
+    }
+
+    #[test]
+    fn tier_query_planning_does_not_load_weights() {
+        let (_dir, storage) = temp_storage();
+        // This backend cannot load locally, but a plan must still be usable
+        // by a separately provisioned daemon.
+        storage
+            .set_embedding_model("quality", "embeddinggemma-300m")
+            .unwrap();
+        let config = tier_query_config(&storage, "quality", None, Some("hash"), 768).unwrap();
+        assert_eq!(config.model, "embeddinggemma-300m");
+        assert_eq!(config.dimensions, Some(768));
+        assert!(ModelRegistry::new().cached_embedder(&config).is_err());
+        assert!(tier_query_config(&storage, "quality", Some("hash"), None, 768).is_err());
+        assert!(tier_query_config(&storage, "quality", None, None, 0).is_err());
+    }
+
+    #[test]
+    fn tier_query_planning_canonicalizes_aliases() {
+        let (_dir, storage) = temp_storage();
+        storage.set_embedding_model("fast", "hash").unwrap();
+        let config = tier_query_config(&storage, "fast", Some("fnv1a"), None, 256).unwrap();
+        assert_eq!(config.model, EMBEDDER_HASH_FNV1A_384);
+        assert_eq!(config.dimensions, Some(256));
     }
 
     #[test]

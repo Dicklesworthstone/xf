@@ -381,6 +381,321 @@ fn find_xf_binary() -> anyhow::Result<PathBuf> {
 // Lifecycle Tests
 // =============================================================================
 
+#[cfg(unix)]
+mod search_inference {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::thread::{self, JoinHandle};
+    use std::time::Instant;
+    use xf::storage::Storage;
+
+    fn fixture(slot: &str, model: &str, dimension: usize) -> anyhow::Result<TempDir> {
+        let dir = TempDir::new()?;
+        let mut storage = Storage::open(dir.path().join("archive.db"))?;
+        storage.store_likes(&[xf::model::Like {
+            tweet_id: "42".into(),
+            full_text: Some("archive needle".into()),
+            expanded_url: None,
+        }])?;
+        let mut embedding = vec![0.0; dimension];
+        embedding[0] = 1.0;
+        storage.store_embedding_with_model("42", "like", &embedding, None, slot)?;
+        storage.set_embedding_model(slot, model)?;
+        storage.set_primary_embedding_model_id(slot)?;
+        Ok(dir)
+    }
+
+    fn command(dir: &TempDir) -> Command {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("xf"));
+        cmd.current_dir(dir.path())
+            .env("XF_DAEMON_SOCK", dir.path().join("daemon.sock"))
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XF_DAEMON", "true")
+            .env("XF_RERANKER", "none")
+            .env_remove("XF_RERANK")
+            .env_remove("XF_MODEL")
+            .env_remove("XF_DIMS")
+            .env_remove("XF_TWO_TIER_FAST_MODEL")
+            .env_remove("XF_TWO_TIER_QUALITY_MODEL")
+            .env_remove("XF_TWO_TIER_BLEND")
+            .arg("--db")
+            .arg(dir.path().join("archive.db"))
+            .arg("--index")
+            .arg(dir.path().join("index"))
+            .args(["search", "needle", "--format", "json"]);
+        cmd
+    }
+
+    /// Exercise the real framed protocol without requiring downloaded ML weights.
+    fn respond_once(
+        dir: &TempDir,
+        response: Response,
+    ) -> anyhow::Result<JoinHandle<anyhow::Result<Request>>> {
+        let listener = UnixListener::bind(dir.path().join("daemon.sock"))?;
+        listener.set_nonblocking(true)?;
+        Ok(thread::spawn(move || {
+            let start = Instant::now();
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        anyhow::ensure!(
+                            start.elapsed() < Duration::from_secs(10),
+                            "No daemon request received"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+            let mut length = [0; 4];
+            stream.read_exact(&mut length)?;
+            let length = usize::try_from(u32::from_be_bytes(length))?;
+            anyhow::ensure!(length < 1024 * 1024, "Oversized test request");
+            let mut bytes = vec![0; length];
+            stream.read_exact(&mut bytes)?;
+            let envelope: Envelope = rmp_serde::from_slice(&bytes)?;
+            let request = envelope.to_request()?;
+            let reply = rmp_serde::to_vec(&Envelope::from_response(envelope.id, &response)?)?;
+            stream.write_all(&u32::try_from(reply.len())?.to_be_bytes())?;
+            stream.write_all(&reply)?;
+            Ok(request)
+        }))
+    }
+
+    #[test]
+    fn daemon_search_does_not_load_the_local_query_model() -> anyhow::Result<()> {
+        // The registry knows this model but cannot load its backend. Successful
+        // retrieval therefore proves the daemon is consulted before local loading.
+        let model = "embeddinggemma-300m";
+        for (slot, flags) in [
+            ("default", vec!["--mode", "semantic", "--daemon"]),
+            ("default", vec!["--mode", "hybrid", "--daemon"]),
+            ("quality", vec!["--quality-only", "--daemon"]),
+            ("fast", vec!["--fast-only", "--daemon"]),
+            ("default", vec!["--mode", "semantic"]),
+        ] {
+            let dir = fixture(slot, model, 768)?;
+            let mut query_vector = vec![0.0; 768];
+            query_vector[0] = 1.0;
+            let stub = respond_once(
+                &dir,
+                Response::Embeddings {
+                    vectors: vec![query_vector],
+                },
+            )?;
+            let output = command(&dir).args(&flags).output()?;
+            assert!(
+                output.status.success(),
+                "{flags:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let results: Vec<xf::SearchResult> = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(results.len(), 1, "{flags:?}");
+            assert_eq!(results[0].id, "42", "{flags:?}");
+            match stub.join().expect("daemon stub panicked")? {
+                Request::Embed {
+                    model: requested_model,
+                    dims,
+                    texts,
+                } => {
+                    assert_eq!(requested_model, model);
+                    assert_eq!(dims, Some(768));
+                    assert_eq!(texts, ["needle"]);
+                }
+                other => panic!("expected query embedding, got {other:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forced_daemon_search_propagates_errors_in_every_mode() -> anyhow::Result<()> {
+        for (slot, flags) in [
+            ("default", vec!["--mode", "semantic"]),
+            ("default", vec!["--mode", "hybrid"]),
+            ("fast", vec!["--fast-only"]),
+            ("quality", vec!["--quality-only"]),
+        ] {
+            let dir = fixture(slot, "hash", 384)?;
+            let stub = respond_once(
+                &dir,
+                Response::Error {
+                    code: 500,
+                    message: "query inference failed".into(),
+                },
+            )?;
+            let output = command(&dir).args(&flags).arg("--daemon").output()?;
+            let _ = stub.join().expect("daemon stub panicked")?;
+            assert!(
+                !output.status.success(),
+                "{flags:?}: daemon failure must not become local results"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("Required daemon query embedding failed"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("query inference failed"), "{stderr}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forced_daemon_search_rejects_invalid_query_vectors() -> anyhow::Result<()> {
+        for (vectors, expected_error) in [
+            (Vec::new(), "expected 1"),
+            (vec![vec![1.0; 384], vec![1.0; 384]], "expected 1"),
+            (vec![vec![1.0; 383]], "dimension mismatch"),
+            (vec![vec![f32::NAN; 384]], "non-finite"),
+            (vec![vec![f32::INFINITY; 384]], "non-finite"),
+        ] {
+            let dir = fixture("default", "hash", 384)?;
+            let stub = respond_once(&dir, Response::Embeddings { vectors })?;
+            let output = command(&dir)
+                .args(["--mode", "hybrid", "--daemon"])
+                .output()?;
+            let _ = stub.join().expect("daemon stub panicked")?;
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(expected_error), "{stderr}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_daemon_search_uses_the_local_model() -> anyhow::Result<()> {
+        for (model, dimension, available) in
+            [("hash", 384, true), ("embeddinggemma-300m", 768, false)]
+        {
+            let dir = fixture("default", model, dimension)?;
+            let listener = UnixListener::bind(dir.path().join("daemon.sock"))?;
+            listener.set_nonblocking(true)?;
+            let output = command(&dir)
+                .args(["--mode", "semantic", "--no-daemon"])
+                .output()?;
+            assert_eq!(
+                output.status.success(),
+                available,
+                "{model}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if available {
+                assert_eq!(
+                    serde_json::from_slice::<Vec<xf::SearchResult>>(&output.stdout)?.len(),
+                    1
+                );
+            } else {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("backend not implemented")
+                );
+            }
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_hybrid_search_keeps_lexical_results_when_inference_is_unavailable()
+    -> anyhow::Result<()> {
+        let dir = fixture("default", "embeddinggemma-300m", 768)?;
+        let stub = respond_once(
+            &dir,
+            Response::Error {
+                code: 500,
+                message: "model unavailable".into(),
+            },
+        )?;
+        let output = command(&dir).args(["--mode", "hybrid"]).output()?;
+        assert!(matches!(
+            stub.join().expect("daemon stub panicked")?,
+            Request::Embed { .. }
+        ));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let results: Vec<xf::SearchResult> = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "42");
+        Ok(())
+    }
+
+    #[test]
+    fn forced_daemon_reranking_rejects_invalid_scores() -> anyhow::Result<()> {
+        for (scores, expected_error) in [
+            (Vec::new(), "expected 1"),
+            (vec![f32::NAN], "non-finite"),
+            (vec![f32::INFINITY], "non-finite"),
+        ] {
+            let dir = fixture("default", "hash", 384)?;
+            let stub = respond_once(&dir, Response::Scores { scores })?;
+            let output = command(&dir)
+                .args([
+                    "--mode",
+                    "lexical",
+                    "--daemon",
+                    "--reranker",
+                    "hash-reranker",
+                ])
+                .output()?;
+            let _ = stub.join().expect("daemon stub panicked")?;
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(expected_error), "{stderr}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_reranking_errors_fall_back_only_when_not_forced() -> anyhow::Result<()> {
+        for forced in [false, true] {
+            let dir = fixture("default", "hash", 384)?;
+            let stub = respond_once(
+                &dir,
+                Response::Error {
+                    code: 500,
+                    message: "reranking failed".into(),
+                },
+            )?;
+            let mut cmd = command(&dir);
+            cmd.args(["--mode", "lexical", "--reranker", "hash-reranker"]);
+            if forced {
+                cmd.arg("--daemon");
+            }
+            let output = cmd.output()?;
+            assert!(matches!(
+                stub.join().expect("daemon stub panicked")?,
+                Request::Rerank { .. }
+            ));
+            if forced {
+                assert!(!output.status.success());
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("Required daemon reranking failed")
+                );
+            } else {
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let results: Vec<xf::SearchResult> = serde_json::from_slice(&output.stdout)?;
+                assert_eq!(results.len(), 1);
+                assert!(results[0].rerank_score.is_some());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Queue embeddings from an indexed SQLite archive without the original export.
 #[tokio::test]
 #[serial]

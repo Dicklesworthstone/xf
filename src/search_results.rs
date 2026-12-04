@@ -30,6 +30,56 @@ use std::time::Duration;
 
 use crate::output::Output;
 use crate::theme::Theme;
+use crate::{SearchResult, SearchResultType};
+
+/// Whether a search result is a tweet replying to another post or account.
+#[must_use]
+pub fn is_reply(result: &SearchResult) -> bool {
+    result.result_type == SearchResultType::Tweet
+        && [
+            "in_reply_to",
+            "in_reply_to_status_id",
+            "in_reply_to_user_id",
+        ]
+        .iter()
+        .any(|key| {
+            result
+                .metadata
+                .get(*key)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| !value.is_empty())
+        })
+}
+
+/// Apply the common CLI and REPL date and reply filters in place.
+///
+/// Date bounds are inclusive. Likes and bookmarks have no archive timestamp
+/// and are excluded whenever either date bound is supplied.
+pub fn apply_search_filters(
+    results: &mut Vec<SearchResult>,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    replies_only: bool,
+    no_replies: bool,
+) {
+    results.retain(|result| {
+        let matches_date = if since.is_some() || until.is_some() {
+            !matches!(
+                result.result_type,
+                SearchResultType::Like | SearchResultType::Bookmark
+            ) && since.is_none_or(|start| result.created_at >= start)
+                && until.is_none_or(|end| result.created_at <= end)
+        } else {
+            true
+        };
+        let matches_reply = if replies_only {
+            is_reply(result)
+        } else {
+            !no_replies || !is_reply(result)
+        };
+        matches_date && matches_reply
+    });
+}
 
 /// Regex for extracting search terms (words, quoted phrases)
 static TERM_REGEX: LazyLock<Regex> =

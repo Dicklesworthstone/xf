@@ -30,6 +30,7 @@ use xf::model_registry::{EmbedderConfig, ModelRegistry};
 use xf::output::{Output, OutputFormat as OutFmt, Verbosity};
 use xf::repl;
 use xf::search;
+use xf::search_results::apply_search_filters;
 use xf::stats_analytics::{self, ContentStats, EngagementStats, TemporalStats};
 use xf::vector::{
     VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_QUALITY_FILENAME, VectorIndex, vector_index_filename,
@@ -248,14 +249,14 @@ fn primary_query_model_id(storage: &Storage) -> Result<String> {
     )
 }
 
-/// Resolve queries in the model and dimension belonging to the primary index.
-fn resolve_primary_query_embedder(
+/// Resolve the model and dimension belonging to the primary index without loading it.
+fn resolve_primary_query_config(
     storage: &Storage,
     index: &VectorIndex,
     configured_model: Option<&str>,
     configured_dimensions: Option<usize>,
     context: &str,
-) -> Result<Box<dyn Embedder>> {
+) -> Result<EmbedderConfig> {
     let meta = VECTOR_INDEX_CACHE.current_meta(storage, index)?;
     let model_id = &meta.model_id;
     let dimension = index.dimension();
@@ -263,7 +264,7 @@ fn resolve_primary_query_embedder(
         configured_dimensions.is_none_or(|requested| requested == dimension),
         "Requested dimensions do not match the {model_id} index dimension ({dimension})"
     );
-    let embedder = xf::embedder_resolution::tier_query_embedder(
+    let query_config = xf::embedder_resolution::tier_query_config(
         storage,
         model_id,
         configured_model,
@@ -271,8 +272,70 @@ fn resolve_primary_query_embedder(
         dimension,
     )?;
     meta.ensure_generation(storage)?;
-    info!("{context}: using {} from {model_id}", embedder.id());
-    Ok(embedder)
+    info!("{context}: using {} from {model_id}", query_config.model);
+    Ok(query_config)
+}
+
+fn validate_query_embedding(embedding: &[f32], dimension: usize) -> Result<()> {
+    anyhow::ensure!(
+        embedding.len() == dimension,
+        "Query embedding dimension mismatch: got {}, expected {dimension}",
+        embedding.len()
+    );
+    anyhow::ensure!(
+        embedding.iter().all(|value| value.is_finite()),
+        "Query embedding contains non-finite values"
+    );
+    Ok(())
+}
+
+/// Try the warm daemon before loading model weights in this process.
+fn embed_search_query(
+    model: &EmbedderConfig,
+    text: &str,
+    try_daemon: bool,
+    require_daemon: bool,
+) -> Result<Vec<f32>> {
+    let dimension = model
+        .dimensions
+        .context("Missing query embedding dimension")?;
+    if try_daemon {
+        let mut client_cfg = xf::daemon::ClientConfig::default();
+        if !require_daemon {
+            client_cfg = client_cfg.without_auto_spawn();
+        }
+        let mut client = xf::daemon::DaemonClient::with_config(client_cfg);
+        if require_daemon || client.is_daemon_running() {
+            let attempt = (|| -> Result<Vec<f32>> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let mut vectors =
+                    rt.block_on(client.embed(&[text], Some(&model.model), Some(dimension)))?;
+                anyhow::ensure!(
+                    vectors.len() == 1,
+                    "Daemon returned {} query embeddings, expected 1",
+                    vectors.len()
+                );
+                let embedding = vectors.swap_remove(0);
+                validate_query_embedding(&embedding, dimension)?;
+                Ok(embedding)
+            })();
+            match attempt {
+                Ok(embedding) => return Ok(embedding),
+                Err(err) if require_daemon => {
+                    return Err(err.context("Required daemon query embedding failed"));
+                }
+                Err(err) => {
+                    warn!("Daemon query embedding unavailable ({err}); trying the local model");
+                }
+            }
+        }
+    }
+
+    let embedding = ModelRegistry::new().cached_embedder(model)?.embed(text)?;
+    validate_query_embedding(&embedding, dimension)?;
+    Ok(embedding)
 }
 
 #[derive(Debug, Clone)]
@@ -2002,31 +2065,12 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         )
     };
 
-    let embed_query = |embedder: &dyn Embedder,
-                       text: &str,
-                       dims: Option<usize>|
-     -> xf::embedder::EmbedderResult<Vec<f32>> {
+    let embed_query = |model: &EmbedderConfig, text: &str| -> Result<Vec<f32>> {
+        let is_semantic = ModelRegistry::canonical_name(&model.model)
+            != Some(xf::model_registry::EMBEDDER_HASH_FNV1A_384);
         let try_daemon =
-            !args.no_daemon && (args.daemon || (config.semantic.daemon && embedder.is_semantic()));
-        if try_daemon {
-            let mut client_cfg = xf::daemon::ClientConfig::default();
-            if !args.daemon {
-                client_cfg = client_cfg.without_auto_spawn();
-            }
-            let mut client = xf::daemon::DaemonClient::with_config(client_cfg);
-            if args.daemon || client.is_daemon_running() {
-                if let Ok(rt) = tokio::runtime::Runtime::new() {
-                    if let Ok(mut vecs) =
-                        rt.block_on(client.embed(&[text], Some(embedder.model_name()), dims))
-                    {
-                        if !vecs.is_empty() {
-                            return Ok(vecs.swap_remove(0));
-                        }
-                    }
-                }
-            }
-        }
-        embedder.embed(text)
+            !args.no_daemon && (args.daemon || (config.semantic.daemon && is_semantic));
+        embed_search_query(model, text, try_daemon, args.daemon)
     };
 
     let hydrate_lookups =
@@ -2096,21 +2140,19 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 .ok_or_else(|| anyhow::anyhow!("vector index required for semantic"))?;
             let effective_model = config.semantic.effective_model(args.model.as_deref());
             let effective_dims = config.semantic.effective_dimensions(args.dimensions);
-            let embedder_box = resolve_primary_query_embedder(
+            let query_config = resolve_primary_query_config(
                 &storage,
                 vector_index,
                 effective_model,
                 effective_dims,
                 "semantic search",
             )?;
-            let embedder: &dyn Embedder = embedder_box.as_ref();
             let canonical_query = canonicalize_for_embedding(&args.query);
 
             if canonical_query.is_empty() {
                 Vec::new()
             } else {
-                let query_embedding =
-                    embed_query(embedder, &canonical_query, Some(vector_index.dimension()))?;
+                let query_embedding = embed_query(&query_config, &canonical_query)?;
                 VECTOR_INDEX_CACHE.current_meta(&storage, vector_index)?;
                 anyhow::ensure!(
                     query_embedding.len() == vector_index.dimension(),
@@ -2183,10 +2225,10 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 vector_index.ok_or_else(|| anyhow::anyhow!("vector index required for hybrid"))?;
             let effective_model = config.semantic.effective_model(args.model.as_deref());
             let effective_dims = config.semantic.effective_dimensions(args.dimensions);
-            let embedder_box = if primary_index.is_empty() {
+            let query_config = if primary_index.is_empty() {
                 None
             } else {
-                Some(resolve_primary_query_embedder(
+                Some(resolve_primary_query_config(
                     &storage,
                     primary_index,
                     effective_model,
@@ -2213,24 +2255,33 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             let lexical_results = run_lexical(candidate_count)?;
 
             // Get semantic results (if embeddings exist and query canonicalizes)
-            let semantic_results = embedder_box.as_deref().map_or_else(Vec::new, |embedder| {
+            let semantic_results = if let Some(query_config) = query_config.as_ref() {
                 if canonical_query.is_empty() {
                     Vec::new()
-                } else if let Ok(query_embedding) =
-                    embed_query(embedder, &canonical_query, Some(primary_index.dimension()))
-                {
-                    let type_strs: Option<Vec<&str>> = doc_types
-                        .as_ref()
-                        .map(|types| types.iter().map(|t| t.as_str()).collect());
-                    primary_index.search_top_k(
-                        &query_embedding,
-                        candidate_count,
-                        type_strs.as_deref(),
-                    )
                 } else {
-                    Vec::new()
+                    match embed_query(query_config, &canonical_query) {
+                        Ok(query_embedding) => {
+                            let type_strs: Option<Vec<&str>> = doc_types
+                                .as_ref()
+                                .map(|types| types.iter().map(|t| t.as_str()).collect());
+                            primary_index.search_top_k(
+                                &query_embedding,
+                                candidate_count,
+                                type_strs.as_deref(),
+                            )
+                        }
+                        Err(err) if args.daemon => return Err(err),
+                        Err(err) => {
+                            warn!(
+                                "Semantic query embedding unavailable ({err}); using lexical results"
+                            );
+                            Vec::new()
+                        }
+                    }
                 }
-            });
+            } else {
+                Vec::new()
+            };
             VECTOR_INDEX_CACHE.current_meta(&storage, primary_index)?;
 
             // Fuse results using RRF before filtering/sorting so filters never starve top-K
@@ -2319,14 +2370,14 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     effective_dims.is_none_or(|dim| dim == dimension),
                     "Requested dimensions do not match the {tier} index dimension ({dimension})"
                 );
-                let embedder = xf::embedder_resolution::tier_query_embedder(
+                let query_config = xf::embedder_resolution::tier_query_config(
                     &storage,
                     tier,
                     model,
                     config.semantic.effective_model(args.model.as_deref()),
                     dimension,
                 )?;
-                let query = embed_query(embedder.as_ref(), &canonical_query, Some(dimension))?;
+                let query = embed_query(&query_config, &canonical_query)?;
                 meta.ensure_generation(&storage)?;
                 anyhow::ensure!(query.len() == dimension, "{tier} query dimension mismatch");
                 Ok(index.search_top_k(&query, candidate_count, type_strs.as_deref()))
@@ -2358,6 +2409,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                             hybrid::min_max_normalize(&mut quality_hits);
                             hybrid::blend_two_tier(&fast_hits, &quality_hits, blend)
                         }
+                        Err(err) if args.daemon => return Err(err),
                         Err(err) => {
                             warn!("Quality refinement unavailable ({err}); using fast results");
                             fast_hits
@@ -2449,23 +2501,30 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             }
             let mut client = xf::daemon::DaemonClient::with_config(client_cfg);
             if args.daemon || client.is_daemon_running() {
-                let doc_texts: Vec<&str> = results[..rerank_count]
-                    .iter()
-                    .map(|r| r.text.as_str())
-                    .collect();
-                if let Ok(rt) = tokio::runtime::Runtime::new() {
-                    if let Ok(scores) =
-                        rt.block_on(client.rerank(&args.query, &doc_texts, Some(reranker_name)))
-                    {
-                        if xf::rerank_step::RerankStep::apply_scores(
-                            &mut results,
-                            rerank_count,
-                            &scores,
-                        )
-                        .is_ok()
-                        {
-                            reranked_via_daemon = true;
-                        }
+                let attempt = (|| -> Result<()> {
+                    let doc_texts: Vec<&str> = results[..rerank_count]
+                        .iter()
+                        .map(|r| r.text.as_str())
+                        .collect();
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    let scores =
+                        rt.block_on(client.rerank(&args.query, &doc_texts, Some(reranker_name)))?;
+                    anyhow::ensure!(
+                        scores.iter().all(|score| score.is_finite()),
+                        "Daemon returned non-finite reranking scores"
+                    );
+                    xf::rerank_step::RerankStep::apply_scores(&mut results, rerank_count, &scores)?;
+                    Ok(())
+                })();
+                match attempt {
+                    Ok(()) => reranked_via_daemon = true,
+                    Err(err) if args.daemon => {
+                        return Err(err.context("Required daemon reranking failed"));
+                    }
+                    Err(err) => {
+                        warn!("Daemon reranking unavailable ({err}); trying the local reranker");
                     }
                 }
             }
@@ -3004,61 +3063,6 @@ fn parse_date_arg(
     }
 
     Ok(parsed)
-}
-
-fn is_reply(result: &SearchResult) -> bool {
-    if result.result_type != SearchResultType::Tweet {
-        return false;
-    }
-    [
-        "in_reply_to",
-        "in_reply_to_status_id",
-        "in_reply_to_user_id",
-    ]
-    .iter()
-    .any(|key| {
-        result
-            .metadata
-            .get(*key)
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.is_empty())
-    })
-}
-
-fn apply_search_filters(
-    results: &mut Vec<SearchResult>,
-    since: Option<DateTime<Utc>>,
-    until: Option<DateTime<Utc>>,
-    replies_only: bool,
-    no_replies: bool,
-) {
-    if since.is_some() || until.is_some() {
-        results.retain(|r| {
-            if matches!(
-                r.result_type,
-                SearchResultType::Like | SearchResultType::Bookmark
-            ) {
-                return false;
-            }
-            if let Some(since_dt) = since {
-                if r.created_at < since_dt {
-                    return false;
-                }
-            }
-            if let Some(until_dt) = until {
-                if r.created_at > until_dt {
-                    return false;
-                }
-            }
-            true
-        });
-    }
-
-    if replies_only {
-        results.retain(is_reply);
-    } else if no_replies {
-        results.retain(|r| !is_reply(r));
-    }
 }
 
 fn engagement_score(result: &SearchResult) -> i64 {
