@@ -575,6 +575,152 @@ enum ExportFormat {
     Toon,
 }
 
+/// Filters on the cached result set, using the same flags as one-shot search.
+#[derive(clap::Parser, Debug)]
+#[command(no_binary_name = true, disable_help_flag = true)]
+struct RefineArgs {
+    /// Optional case-insensitive text substring.
+    text: Vec<String>,
+    #[arg(long, short = 't', value_delimiter = ',')]
+    types: Option<Vec<crate::SearchType>>,
+    #[arg(long)]
+    since: Option<String>,
+    #[arg(long)]
+    until: Option<String>,
+    #[arg(long, conflicts_with = "no_replies")]
+    replies_only: bool,
+    #[arg(long, conflicts_with = "replies_only")]
+    no_replies: bool,
+}
+
+impl RefineArgs {
+    fn apply(self, results: &mut Vec<SearchResult>) -> Result<()> {
+        let parse_date = |value: Option<&str>, end, flag| {
+            value
+                .map(|value| {
+                    crate::date_parser::parse_date_flexible(value, end)
+                        .with_context(|| format!("Invalid {flag} date '{value}'"))
+                })
+                .transpose()
+        };
+        // Validate everything before mutating the session's cached results.
+        let since = parse_date(self.since.as_deref(), false, "--since")?;
+        let until = parse_date(self.until.as_deref(), true, "--until")?;
+        anyhow::ensure!(
+            since.zip(until).is_none_or(|(start, end)| start <= end),
+            "--since must be before or equal to --until"
+        );
+        crate::search_results::apply_search_filters(
+            results,
+            since,
+            until,
+            self.replies_only,
+            self.no_replies,
+        );
+        if let Some(types) = self.types {
+            if !types.contains(&crate::SearchType::All) {
+                results.retain(|result| {
+                    types.iter().any(|kind| {
+                        matches!(
+                            (kind, result.result_type),
+                            (crate::SearchType::Tweet, crate::SearchResultType::Tweet)
+                                | (crate::SearchType::Like, crate::SearchResultType::Like)
+                                | (
+                                    crate::SearchType::Dm,
+                                    crate::SearchResultType::DirectMessage
+                                )
+                                | (
+                                    crate::SearchType::Grok,
+                                    crate::SearchResultType::GrokMessage
+                                )
+                                | (
+                                    crate::SearchType::Bookmark,
+                                    crate::SearchResultType::Bookmark
+                                )
+                        )
+                    })
+                });
+            }
+        }
+        let text = self.text.join(" ").to_lowercase();
+        if !text.is_empty() {
+            results.retain(|result| result.text.to_lowercase().contains(&text));
+        }
+        Ok(())
+    }
+}
+
+/// Split a pipeline while preserving quoted queries and escaped literal pipes.
+fn split_pipeline(input: &str) -> Result<Vec<&str>> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut previous = None;
+    for (index, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none() {
+            if ch == '"'
+                || (ch == '\'' && previous.is_none_or(|c: char| c.is_whitespace() || c == '='))
+            {
+                quote = Some(ch);
+            } else if ch == '|' {
+                segments.push(input[start..index].trim());
+                start = index + ch.len_utf8();
+            }
+        }
+        previous = Some(ch);
+    }
+    anyhow::ensure!(quote.is_none(), "Unclosed quote in command");
+    anyhow::ensure!(!escaped, "Incomplete escape at end of command");
+    segments.push(input[start..].trim());
+    Ok(segments)
+}
+
+/// Tokenize refinement flags without involving a shell or expanding input.
+fn refine_tokens(input: &str) -> Result<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut started = false;
+    let mut quote = None;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if escaped {
+            token.push(ch);
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            started = true;
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none()
+            && (ch == '"' || (ch == '\'' && (!started || token.ends_with('='))))
+        {
+            quote = Some(ch);
+            started = true;
+        } else if ch.is_whitespace() && quote.is_none() {
+            if started {
+                tokens.push(std::mem::take(&mut token));
+                started = false;
+            }
+        } else {
+            token.push(ch);
+            started = true;
+        }
+    }
+    anyhow::ensure!(quote.is_none(), "Unclosed quote in refinement");
+    anyhow::ensure!(!escaped, "Incomplete escape at end of refinement");
+    if started {
+        tokens.push(token);
+    }
+    Ok(tokens)
+}
+
 // =============================================================================
 // Tab Completion
 // =============================================================================
@@ -946,8 +1092,7 @@ impl ReplSession {
 
     /// Execute a command line, handling pipes and variable substitution.
     fn execute(&mut self, input: &str) -> Result<bool> {
-        // Handle pipes: split on | and execute each command sequentially
-        let pipe_segments: Vec<&str> = input.split('|').map(str::trim).collect();
+        let pipe_segments = split_pipeline(input)?;
 
         for segment in pipe_segments {
             if segment.is_empty() {
@@ -1018,6 +1163,7 @@ impl ReplSession {
                 clear_screen(&output);
             }
             Command::Status => {
+                self.refresh_lexical_index()?;
                 let output = Output::new_tty();
                 let theme = Theme::for_terminal();
                 let archive_name = self.storage.get_archive_info().ok().flatten().map_or_else(
@@ -1157,6 +1303,7 @@ impl ReplSession {
     }
 
     fn run_search(&mut self, query: &str) -> Result<()> {
+        self.refresh_lexical_index()?;
         let start = std::time::Instant::now();
         let type_filter_copy = self.type_filter;
         let doc_types_slice = type_filter_copy.as_ref().map(std::slice::from_ref);
@@ -1196,6 +1343,16 @@ impl ReplSession {
             "results".dimmed()
         );
         print_results(&self.last_results, 0, self.page_size);
+        Ok(())
+    }
+
+    fn refresh_lexical_index(&self) -> Result<()> {
+        if let Some(engine) = &self.search {
+            // An interactive session may outlive several archive imports.
+            // Refresh before both retrieval and semantic-hit hydration.
+            engine.reload()?;
+            engine.check_database_account(&self.storage)?;
+        }
         Ok(())
     }
 
@@ -1655,26 +1812,20 @@ impl ReplSession {
         Ok(())
     }
 
-    #[allow(clippy::unnecessary_wraps)] // Consistent return type with other run_* methods
     fn run_refine(&mut self, filter: &str) -> Result<()> {
+        use clap::Parser as _;
+
+        let args = RefineArgs::try_parse_from(refine_tokens(filter)?)?;
         if self.last_results.is_empty() {
             warn!("No cached results to refine");
             println!("{}", "No results to refine. Run a search first.".yellow());
             return Ok(());
         }
 
-        let filter_lower = filter.to_lowercase();
-        let filtered: Vec<SearchResult> = self
-            .last_results
-            .iter()
-            .filter(|r| r.text.to_lowercase().contains(&filter_lower))
-            .cloned()
-            .collect();
-
-        let count = filtered.len();
-        debug!(original = self.last_results.len(), filtered = count, filter = %filter, "Refined results");
-
-        self.last_results = filtered;
+        let original_count = self.last_results.len();
+        args.apply(&mut self.last_results)?;
+        let count = self.last_results.len();
+        debug!(original = original_count, filtered = count, filter = %filter, "Refined results");
         self.current_offset = 0;
         self.last_selected = None; // Reset: refine changes indices, invalidating previous selection
         self.prompt_context = PromptContext::WithResults(count);
@@ -1832,7 +1983,7 @@ fn parse_command(input: &str) -> Result<Command> {
 
     match parts[0] {
         "search" | "s" => {
-            let query = parts[1..].join(" ");
+            let query = input.trim_start()[parts[0].len()..].trim().to_string();
             if query.is_empty() {
                 anyhow::bail!("Search query cannot be empty.");
             }
@@ -1844,7 +1995,7 @@ fn parse_command(input: &str) -> Result<Command> {
             Ok(Command::List { target })
         }
         "refine" | "r" => {
-            let filter = parts[1..].join(" ");
+            let filter = input.trim_start()[parts[0].len()..].trim().to_string();
             if filter.is_empty() {
                 anyhow::bail!("Refine requires a filter term.");
             }
@@ -2179,10 +2330,15 @@ fn print_help(command: Option<&str>) {
             println!("  Example: list tweets");
         }
         Some("refine" | "r") => {
-            println!("{}", "refine <filter>".cyan());
-            println!("  Filter the current search results by a term");
+            println!(
+                "{}",
+                "refine [text] [--types TYPE] [--since DATE] [--until DATE]".cyan()
+            );
+            println!("  Filter cached results by text, type, inclusive dates, or reply status");
+            println!("  Reply filters: --replies-only or --no-replies");
             println!("  Aliases: r");
             println!("  Example: refine hello");
+            println!("  Example: refine --types tweet --since \"last month\" --no-replies");
         }
         Some("more" | "m") => {
             println!("{}", "more".cyan());
@@ -3747,6 +3903,214 @@ mod tests {
             .storage
             .set_embedding_model("default", "unavailable-new-model")?;
         assert!(session.ensure_semantic_resources().is_err());
+        Ok(())
+    }
+
+    fn refinement_result(
+        id: &str,
+        kind: crate::SearchResultType,
+        created_at: &str,
+        metadata: serde_json::Value,
+    ) -> SearchResult {
+        SearchResult {
+            result_type: kind,
+            id: id.to_string(),
+            text: "Rust | async programming".to_string(),
+            created_at: DateTime::parse_from_rfc3339(created_at)
+                .unwrap()
+                .with_timezone(&Utc),
+            score: 1.0,
+            highlights: Vec::new(),
+            metadata,
+            rerank_score: None,
+        }
+    }
+
+    #[test]
+    fn repl_refinement_combines_types_inclusive_dates_text_and_reply_filters() -> Result<()> {
+        use crate::SearchResultType::{Bookmark, DirectMessage, Like, Tweet};
+
+        let mut session = make_stats_test_session(Storage::open_memory()?);
+        let start = "2025-01-01T00:00:00Z";
+        let end = "2025-01-31T23:59:59Z";
+        session.last_results = vec![
+            refinement_result(
+                "old",
+                Tweet,
+                "2024-12-31T23:59:59Z",
+                serde_json::Value::Null,
+            ),
+            refinement_result("post", Tweet, start, serde_json::Value::Null),
+            refinement_result(
+                "reply",
+                Tweet,
+                end,
+                serde_json::json!({"in_reply_to_user_id": "account"}),
+            ),
+            refinement_result("dm", DirectMessage, start, serde_json::Value::Null),
+            refinement_result("liked", Like, start, serde_json::Value::Null),
+            refinement_result("saved", Bookmark, start, serde_json::Value::Null),
+        ];
+        let original = session.last_results.clone();
+        session.current_offset = 20;
+        session.last_selected = Some(4);
+        session.last_query = Some("rust".to_string());
+
+        session.run_refine(&format!(
+            "RUST --types=tweet,dm --since {start} --until {end}"
+        ))?;
+        assert_eq!(
+            session
+                .last_results
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["post", "reply", "dm"]
+        );
+        assert_eq!(session.current_offset, 0);
+        assert_eq!(session.last_selected, None);
+        assert_eq!(session.last_query.as_deref(), Some("rust"));
+        session.run_refine("--replies-only")?;
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(session.last_results[0].id, "reply");
+
+        session.last_results = original;
+        session.run_refine(&format!("--types all --since {start} --no-replies"))?;
+        assert_eq!(
+            session
+                .last_results
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["post", "dm"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_refinement_preserves_cached_results_and_selection() -> Result<()> {
+        let mut session = make_stats_test_session(Storage::open_memory()?);
+        session.last_results = vec![refinement_result(
+            "post",
+            crate::SearchResultType::Tweet,
+            "2025-01-01T00:00:00Z",
+            serde_json::Value::Null,
+        )];
+        session.current_offset = 7;
+        session.last_selected = Some(0);
+        for filter in [
+            "--types invalid",
+            "--since invalid-date",
+            "--since 2025-02 --until 2025-01",
+            "--replies-only --no-replies",
+            "--since",
+            "--until \"unfinished",
+            "--unknown-flag",
+        ] {
+            assert!(session.run_refine(filter).is_err(), "{filter}");
+            assert_eq!(session.last_results.len(), 1, "{filter}");
+            assert_eq!(session.last_results[0].id, "post", "{filter}");
+            assert_eq!(session.current_offset, 7, "{filter}");
+            assert_eq!(session.last_selected, Some(0), "{filter}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repl_pipelines_preserve_quoted_text_dates_and_literal_pipes() -> Result<()> {
+        use clap::Parser as _;
+
+        let command = "search \"rust  | async\" | refine --since 'last month'";
+        assert_eq!(
+            split_pipeline(command)?,
+            ["search \"rust  | async\"", "refine --since 'last month'"]
+        );
+        assert!(matches!(
+            parse_command(split_pipeline(command)?[0])?,
+            Command::Search { query } if query == "\"rust  | async\""
+        ));
+        let args = RefineArgs::try_parse_from(refine_tokens("--since='last month' don't")?)?;
+        assert_eq!(args.since.as_deref(), Some("last month"));
+        assert_eq!(args.text, ["don't"]);
+        assert_eq!(split_pipeline(r"refine rust\|async | more")?.len(), 2);
+        assert_eq!(refine_tokens(r"rust\|async")?, ["rust|async"]);
+        assert!(split_pipeline("search \"unfinished | more").is_err());
+        assert!(split_pipeline("refine unfinished\\").is_err());
+
+        let mut session = make_stats_test_session(Storage::open_memory()?);
+        session.last_results = vec![
+            refinement_result(
+                "one",
+                crate::SearchResultType::Tweet,
+                "2025-01-01T00:00:00Z",
+                serde_json::Value::Null,
+            ),
+            refinement_result(
+                "two",
+                crate::SearchResultType::Tweet,
+                "2025-01-02T00:00:00Z",
+                serde_json::Value::Null,
+            ),
+        ];
+        session.page_size = 1;
+        session.execute("refine \"rust | async\" --types tweet | more | show 2")?;
+        assert_eq!(session.last_results.len(), 2);
+        assert_eq!(session.current_offset, 1);
+        assert_eq!(session.last_selected, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn repl_refreshes_committed_documents_before_search_and_hydration() -> Result<()> {
+        use crate::embedder::Embedder;
+
+        let mut session = make_stats_test_session(Storage::open_memory()?);
+        session.search = Some(SearchEngine::open_memory()?);
+        session.search_mode = SearchMode::Lexical;
+        session.run_search("newlyimported")?;
+        assert!(session.last_results.is_empty());
+
+        let tweet = sample_stats_tweet(
+            "imported",
+            "2025-01-01T00:00:00Z",
+            "newlyimported text",
+            0,
+            0,
+            &[],
+            &[],
+        );
+        session.storage.store_tweets(std::slice::from_ref(&tweet))?;
+        let engine = session.search.as_ref().unwrap();
+        let mut writer = engine.writer(15_000_000)?;
+        engine.index_tweets(&mut writer, std::slice::from_ref(&tweet))?;
+        writer.commit()?;
+        drop(writer);
+        // The session itself must refresh its reader, without an external reload.
+        session.run_search("newlyimported")?;
+        assert_eq!(session.last_results[0].id, "imported");
+
+        let revised = crate::model::Tweet {
+            full_text: "updated body".to_string(),
+            ..tweet
+        };
+        session
+            .storage
+            .store_tweets(std::slice::from_ref(&revised))?;
+        let engine = session.search.as_ref().unwrap();
+        let mut writer = engine.writer(15_000_000)?;
+        engine.index_tweets(&mut writer, &[revised])?;
+        writer.commit()?;
+        drop(writer);
+        let embedder = crate::hash_embedder::HashEmbedder::default();
+        session
+            .storage
+            .store_embedding("imported", "tweet", &embedder.embed("query")?, None)?;
+        session
+            .storage
+            .set_embedding_model("default", embedder.model_name())?;
+        session.search_mode = SearchMode::Semantic;
+        session.run_search("query")?;
+        assert_eq!(session.last_results[0].text, "updated body");
         Ok(())
     }
 
