@@ -212,6 +212,14 @@ Embedding rebuilds run in a private temporary SQLite database. A successful pass
 
 Every embedding mutation assigns a fresh generation. Cache writers put that identity inside the vector file and publish through a unique temporary file. Search falls back to the matching SQLite slot when the file is stale or uses the older version-1 layout; `xf doctor --fix` can rebuild the selected cache without rerunning inference. The REPL refreshes its cached vectors and query embedder together when their generation changes.
 
+Archive upserts invalidate embeddings when the source text changes. The source
+record, FTS entry, removal of every affected vector chunk and model slot, and new
+slot generations are committed together. Unchanged text retains its vectors even
+when engagement or other metadata changes. During background regeneration, or
+after `xf index --no-embeddings`, semantic search continues over unchanged
+documents; changed documents become available as their new embeddings are
+published. Lexical search uses the updated text immediately after indexing.
+
 ### hybrid.rs, reranker.rs & daemon/ - Fusion, Reranking & Model Server
 
 - **Hybrid RRF Fusion (`hybrid.rs`)**: Combines lexical BM25 rankings with semantic vector rankings via Reciprocal Rank Fusion (`K = 60`), plus two-tier progressive search (`--mode two-tier`) blending fast static embeddings with quality transformer embeddings.

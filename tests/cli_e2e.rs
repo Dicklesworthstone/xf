@@ -2884,6 +2884,119 @@ fn test_index_partial_archives_preserve_existing_search_results() {
 }
 
 #[test]
+fn test_index_content_updates_invalidate_semantic_results_until_rebuilt() {
+    let (_original, original_path) = create_minimal_archive();
+    let output_dir = TempDir::new().unwrap();
+    let db_path = output_dir.path().join("archive.db");
+    let index_path = output_dir.path().join("index");
+    xf_cmd_with_isolated_models(&db_path, &index_path)
+        .arg("index")
+        .arg(&original_path)
+        .args(["--sync-embeddings", "--model", "hash-fnv1a-384", "--quiet"])
+        .assert()
+        .success();
+
+    let storage = Storage::open(&db_path).unwrap();
+    let original_generation = storage.get_embedding_generation("default").unwrap();
+    assert_eq!(storage.embedding_count_for_model("default").unwrap(), 5);
+    assert!(
+        VectorIndex::load_current_named(
+            &index_path,
+            &storage,
+            xf::vector::VECTOR_INDEX_FILENAME,
+            "default",
+        )
+        .unwrap()
+        .is_some()
+    );
+    drop(storage);
+
+    let changed_tweets = r#"window.YTD.tweets.part0 = [{"tweet": {
+        "id_str": "1234567890123456789",
+        "created_at": "Wed Jan 08 12:00:00 +0000 2025",
+        "full_text": "correctedmarker is the replacement content"
+    }}]"#;
+    let textless_likes = r#"window.YTD.like.part0 = [{"like": {
+        "tweetId": "9876543210987654321",
+        "expandedUrl": "https://example.com/article"
+    }}]"#;
+    let (_delta, delta_path) =
+        create_test_archive(Some(changed_tweets), Some(textless_likes), None, None, None);
+    xf_cmd_with_isolated_models(&db_path, &index_path)
+        .arg("index")
+        .arg(&delta_path)
+        .args(["--no-embeddings", "--quiet"])
+        .assert()
+        .success();
+
+    let storage = Storage::open(&db_path).unwrap();
+    assert_eq!(storage.embedding_count_for_model("default").unwrap(), 3);
+    assert_ne!(
+        storage.get_embedding_generation("default").unwrap(),
+        original_generation,
+        "Changing content must invalidate the previously published vector file"
+    );
+    assert!(
+        VectorIndex::load_current_named(
+            &index_path,
+            &storage,
+            xf::vector::VECTOR_INDEX_FILENAME,
+            "default",
+        )
+        .unwrap()
+        .is_none()
+    );
+    drop(storage);
+
+    let search = |mode: &str, query: &str| {
+        let output = xf_cmd_with_isolated_models(&db_path, &index_path)
+            .args([
+                "search",
+                query,
+                "--mode",
+                mode,
+                "--limit",
+                "100",
+                "--no-daemon",
+                "--format",
+                "json",
+                "--quiet",
+            ])
+            .output()
+            .unwrap();
+        parse_search_results(&output)
+    };
+    let pending = search("semantic", "Rust database");
+    assert_eq!(pending.len(), 3, "Unchanged records must remain searchable");
+    assert!(pending.iter().all(|result| {
+        result.id != "1234567890123456789" && result.id != "9876543210987654321"
+    }));
+    let lexical = search("lexical", "correctedmarker");
+    assert_eq!(lexical.len(), 1);
+    assert_eq!(lexical[0].id, "1234567890123456789");
+
+    xf_cmd_with_isolated_models(&db_path, &index_path)
+        .arg("index")
+        .arg(&delta_path)
+        .args(["--sync-embeddings", "--model", "hash-fnv1a-384", "--quiet"])
+        .assert()
+        .success();
+
+    let rebuilt = search("semantic", "correctedmarker");
+    assert_eq!(rebuilt.len(), 4);
+    assert_eq!(rebuilt[0].id, "1234567890123456789");
+    assert!(
+        rebuilt
+            .iter()
+            .all(|result| result.id != "9876543210987654321"),
+        "Incremental embedding regeneration must not resurrect textless likes"
+    );
+    test_log!(
+        "Content update invalidated old vectors, retained unchanged documents, and rebuilt current content"
+    );
+}
+
+#[test]
 fn test_index_reconstructs_missing_and_empty_indexes_from_retained_database() {
     let dms = r#"window.YTD.direct_message.part0 = [{"dmConversation":{
         "conversationId":"alice-bob","messages":[{"messageCreate":{

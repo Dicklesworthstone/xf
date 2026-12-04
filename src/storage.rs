@@ -415,6 +415,10 @@ impl Storage {
     }
 
     fn invalidate_embedding_generation(&self, model_id: &str) -> Result<()> {
+        Self::invalidate_embedding_generation_on(&self.conn, model_id)
+    }
+
+    fn invalidate_embedding_generation_on(conn: &Connection, model_id: &str) -> Result<()> {
         use ring::rand::{SecureRandom, SystemRandom};
 
         const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -427,7 +431,31 @@ impl Storage {
             generation.push(char::from(HEX[usize::from(byte >> 4)]));
             generation.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
-        self.set_meta(&format!("embedding_generation.{model_id}"), &generation)
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            params![format!("embedding_generation.{model_id}"), generation],
+        )?;
+        Ok(())
+    }
+
+    /// Run a content-aware delete before replacing a source document. The
+    /// caller keeps source, FTS, vectors, and cache identities in one transaction.
+    fn invalidate_changed_embeddings(
+        statement: &mut rusqlite::Statement<'_>,
+        params: impl rusqlite::Params,
+        invalidated_slots: &mut HashSet<String>,
+    ) -> Result<()> {
+        for slot in statement.query_map(params, |row| row.get::<_, String>(0))? {
+            invalidated_slots.insert(slot?);
+        }
+        Ok(())
+    }
+
+    fn invalidate_embedding_slots(conn: &Connection, slots: &HashSet<String>) -> Result<()> {
+        for slot in slots {
+            Self::invalidate_embedding_generation_on(conn, slot)?;
+        }
+        Ok(())
     }
 
     fn data_version(&self) -> Result<i64> {
@@ -1048,6 +1076,7 @@ impl Storage {
     pub fn store_tweets(&mut self, tweets: &[Tweet]) -> Result<usize> {
         let tx = self.conn.transaction()?;
         let mut count = 0;
+        let mut invalidated_slots = HashSet::new();
 
         {
             // FTS5 doesn't support INSERT OR REPLACE, so we must delete first to avoid duplicates.
@@ -1074,8 +1103,19 @@ impl Storage {
             )?;
             let mut fts_stmt =
                 tx.prepare("INSERT INTO fts_tweets (tweet_id, full_text) VALUES (?, ?)")?;
+            let mut invalidate = tx.prepare(
+                "DELETE FROM embeddings WHERE doc_id = ?1 AND doc_type = 'tweet'
+                 AND NOT EXISTS (SELECT 1 FROM tweets
+                     WHERE id = ?1 AND full_text = ?2 AND full_text != '')
+                 RETURNING model_id",
+            )?;
 
             for tweet in tweets {
+                Self::invalidate_changed_embeddings(
+                    &mut invalidate,
+                    params![tweet.id, tweet.full_text],
+                    &mut invalidated_slots,
+                )?;
                 stmt.execute(params![
                     tweet.id,
                     tweet.created_at.to_rfc3339(),
@@ -1098,6 +1138,7 @@ impl Storage {
             }
         }
 
+        Self::invalidate_embedding_slots(&tx, &invalidated_slots)?;
         tx.commit()?;
         info!("Stored {} tweets", count);
         Ok(count)
@@ -1111,6 +1152,7 @@ impl Storage {
     pub fn store_likes(&mut self, likes: &[Like]) -> Result<usize> {
         let tx = self.conn.transaction()?;
         let mut count = 0;
+        let mut invalidated_slots = HashSet::new();
 
         {
             // FTS5 batch delete for all likes to avoid stale rows when text is removed.
@@ -1131,8 +1173,19 @@ impl Storage {
             )?;
             let mut fts_stmt =
                 tx.prepare("INSERT INTO fts_likes (tweet_id, full_text) VALUES (?, ?)")?;
+            let mut invalidate = tx.prepare(
+                "DELETE FROM embeddings WHERE doc_id = ?1 AND doc_type = 'like'
+                 AND NOT EXISTS (SELECT 1 FROM likes
+                     WHERE tweet_id = ?1 AND full_text = ?2 AND full_text != '')
+                 RETURNING model_id",
+            )?;
 
             for like in likes {
+                Self::invalidate_changed_embeddings(
+                    &mut invalidate,
+                    params![like.tweet_id, like.full_text],
+                    &mut invalidated_slots,
+                )?;
                 stmt.execute(params![like.tweet_id, like.full_text, like.expanded_url])?;
                 if let Some(text) = &like.full_text {
                     if !text.is_empty() {
@@ -1143,6 +1196,7 @@ impl Storage {
             }
         }
 
+        Self::invalidate_embedding_slots(&tx, &invalidated_slots)?;
         tx.commit()?;
         info!("Stored {} likes", count);
         Ok(count)
@@ -1156,6 +1210,7 @@ impl Storage {
     pub fn store_dm_conversations(&mut self, conversations: &[DmConversation]) -> Result<usize> {
         let tx = self.conn.transaction()?;
         let mut message_count = 0;
+        let mut invalidated_slots = HashSet::new();
 
         {
             let mut affected_conversations: HashSet<String> = conversations
@@ -1231,12 +1286,23 @@ impl Storage {
             )?;
 
             let mut fts_stmt = tx.prepare("INSERT INTO fts_dms (dm_id, text) VALUES (?, ?)")?;
+            let mut invalidate = tx.prepare(
+                "DELETE FROM embeddings WHERE doc_id = ?1 AND doc_type = 'dm'
+                 AND NOT EXISTS (SELECT 1 FROM direct_messages
+                     WHERE id = ?1 AND text = ?2 AND text != '')
+                 RETURNING model_id",
+            )?;
 
             for conv in conversations {
                 // Ensure the parent exists before inserting messages without replacing it.
                 conv_stmt.execute(params![conv.conversation_id])?;
 
                 for msg in &conv.messages {
+                    Self::invalidate_changed_embeddings(
+                        &mut invalidate,
+                        params![msg.id, msg.text],
+                        &mut invalidated_slots,
+                    )?;
                     msg_stmt.execute(params![
                         msg.id,
                         conv.conversation_id,
@@ -1258,6 +1324,7 @@ impl Storage {
                 summary_stmt.execute(params![conversation_id])?;
             }
         }
+        Self::invalidate_embedding_slots(&tx, &invalidated_slots)?;
         tx.commit()?;
         info!(
             "Stored {} conversations with {} messages",
@@ -1373,6 +1440,7 @@ impl Storage {
     pub fn store_grok_messages(&mut self, messages: &[GrokMessage]) -> Result<usize> {
         let tx = self.conn.transaction()?;
         let mut count = 0;
+        let mut invalidated_slots = HashSet::new();
 
         {
             // The archive has no message ID. Match the identity used by Tantivy
@@ -1390,12 +1458,33 @@ impl Storage {
             let mut remove_fts = tx.prepare("DELETE FROM fts_grok WHERE fts_grok MATCH ?")?;
             let mut fts_stmt =
                 tx.prepare("INSERT INTO fts_grok (grok_id, message) VALUES (?, ?)")?;
+            let mut invalidate = tx.prepare(
+                "DELETE FROM embeddings WHERE doc_id = ?1 AND doc_type = 'grok'
+                 AND NOT EXISTS (SELECT 1 FROM grok_messages
+                     WHERE id = (SELECT MAX(id) FROM grok_messages
+                         WHERE chat_id = ?2 AND created_at = ?3 AND sender = ?4)
+                         AND message = ?5 AND message != '')
+                 RETURNING model_id",
+            )?;
 
             for msg in messages {
+                let created_at = msg.created_at.to_rfc3339();
+                let doc_id = format!(
+                    "{}_{}_{}_{}",
+                    msg.chat_id,
+                    msg.created_at.timestamp(),
+                    msg.created_at.timestamp_subsec_nanos(),
+                    msg.sender
+                );
+                Self::invalidate_changed_embeddings(
+                    &mut invalidate,
+                    params![doc_id, msg.chat_id, created_at, msg.sender, msg.message],
+                    &mut invalidated_slots,
+                )?;
                 let grok_id: i64 = stmt.query_row(
                     params![
                         msg.chat_id,
-                        msg.created_at.to_rfc3339(),
+                        created_at,
                         msg.sender,
                         msg.message,
                         msg.grok_mode,
@@ -1408,6 +1497,7 @@ impl Storage {
             }
         }
 
+        Self::invalidate_embedding_slots(&tx, &invalidated_slots)?;
         tx.commit()?;
         info!("Stored {} Grok messages", count);
         Ok(count)
@@ -1421,6 +1511,7 @@ impl Storage {
     pub fn store_bookmarks(&mut self, bookmarks: &[Bookmark]) -> Result<usize> {
         let tx = self.conn.transaction()?;
         let mut count = 0;
+        let mut invalidated_slots = HashSet::new();
 
         {
             // FTS5 batch delete for all bookmarks to avoid stale rows.
@@ -1440,8 +1531,19 @@ impl Storage {
                 tx.prepare("INSERT OR REPLACE INTO bookmarks (tweet_id, full_text) VALUES (?, ?)")?;
             let mut fts_stmt =
                 tx.prepare("INSERT INTO fts_bookmarks (tweet_id, full_text) VALUES (?, ?)")?;
+            let mut invalidate = tx.prepare(
+                "DELETE FROM embeddings WHERE doc_id = 'bm_' || ?1 AND doc_type = 'bookmark'
+                 AND NOT EXISTS (SELECT 1 FROM bookmarks
+                     WHERE tweet_id = ?1 AND full_text = ?2 AND full_text != '')
+                 RETURNING model_id",
+            )?;
 
             for bookmark in bookmarks {
+                Self::invalidate_changed_embeddings(
+                    &mut invalidate,
+                    params![bookmark.tweet_id, bookmark.full_text],
+                    &mut invalidated_slots,
+                )?;
                 stmt.execute(params![bookmark.tweet_id, bookmark.full_text])?;
                 if let Some(text) = &bookmark.full_text {
                     if !text.is_empty() {
@@ -1452,6 +1554,7 @@ impl Storage {
             }
         }
 
+        Self::invalidate_embedding_slots(&tx, &invalidated_slots)?;
         tx.commit()?;
         info!("Stored {} bookmarks", count);
         Ok(count)
@@ -6386,6 +6489,244 @@ mod tests {
                 |token| token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
             )
         );
+        Ok(())
+    }
+
+    #[test]
+    fn source_edits_invalidate_chunks_in_all_slots_without_touching_other_types() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut post = create_test_tweet("shared", "original post");
+        storage.store_tweets(&[post.clone(), create_test_tweet("retained", "retained post")])?;
+        storage.store_likes(&[create_test_like("shared", Some("liked content"))])?;
+        let slots = ["default", "fast", "quality"];
+        let mut generations = HashMap::new();
+        for slot in slots {
+            storage.store_document_chunks(
+                "shared",
+                slot,
+                &[(0..8, [1; 32]), (8..13, [2; 32])],
+                &[vec![1.0, 0.0], vec![0.0, 1.0]],
+            )?;
+            storage.store_embedding_with_model("retained", "tweet", &[0.0, 1.0], None, slot)?;
+            storage.store_embedding_with_model("shared", "like", &[1.0, 0.0], None, slot)?;
+            generations.insert(slot, storage.get_embedding_generation(slot)?);
+        }
+        storage.store_embedding_with_model("retained", "tweet", &[1.0, 0.0], None, "unaffected")?;
+        let unaffected_generation = storage.get_embedding_generation("unaffected")?;
+
+        // Engagement and other metadata do not change the embedding input.
+        post.favorite_count = 100;
+        storage.store_tweets(std::slice::from_ref(&post))?;
+        storage.store_tweets(std::slice::from_ref(&post))?;
+        for slot in slots {
+            assert_eq!(storage.embedding_count_for_model(slot)?, 4);
+            assert_eq!(storage.get_embedding_generation(slot)?, generations[slot]);
+        }
+
+        post.full_text = "changed post".into();
+        storage.store_tweets(&[post])?;
+        for slot in slots {
+            let remaining = storage.load_all_embeddings_filtered(Some(slot))?;
+            assert_eq!(remaining.len(), 2);
+            assert!(remaining.iter().any(|(id, kind, vector)| {
+                id == "shared" && kind == "like" && vector == &[1.0, 0.0]
+            }));
+            assert!(remaining.iter().any(|(id, kind, vector)| {
+                id == "retained" && kind == "tweet" && vector == &[0.0, 1.0]
+            }));
+            assert_ne!(storage.get_embedding_generation(slot)?, generations[slot]);
+        }
+        assert_eq!(storage.embedding_count_for_model("unaffected")?, 1);
+        assert_eq!(
+            storage.get_embedding_generation("unaffected")?,
+            unaffected_generation
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn non_post_content_changes_and_removals_invalidate_only_their_vectors() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let timestamp = epoch_utc() + Duration::nanoseconds(123_456_789);
+        let grok_id = "chat_with_underscores_0_123456789_user_name";
+        let documents = [
+            ("shared", "like"),
+            ("shared", "dm"),
+            ("bm_shared", "bookmark"),
+            (grok_id, "grok"),
+        ];
+        let persist = |storage: &mut Storage, kind: &str, text: Option<&str>| -> Result<()> {
+            match kind {
+                "like" => {
+                    storage.store_likes(&[create_test_like("shared", text)])?;
+                }
+                "dm" => {
+                    storage.store_dm_conversations(&[DmConversation {
+                        conversation_id: "test_conv".into(),
+                        messages: vec![create_test_dm("shared", text.unwrap_or_default())],
+                    }])?;
+                }
+                "bookmark" => {
+                    storage.store_bookmarks(&[Bookmark {
+                        tweet_id: "shared".into(),
+                        full_text: text.map(str::to_owned),
+                    }])?;
+                }
+                "grok" => {
+                    storage.store_grok_messages(&[GrokMessage {
+                        chat_id: "chat_with_underscores".into(),
+                        sender: "user_name".into(),
+                        created_at: timestamp,
+                        ..create_test_grok_message("unused", text.unwrap_or_default())
+                    }])?;
+                }
+                _ => unreachable!(),
+            }
+            Ok(())
+        };
+        let slots = ["default", "fast", "quality"];
+        for (_, kind) in documents {
+            persist(&mut storage, kind, Some("original content"))?;
+        }
+
+        // Exercise edits, NULL removal, restoring text, and explicit empty text.
+        let mut previous = Some("original content");
+        for replacement in [
+            Some("edited content"),
+            None,
+            Some("restored content"),
+            Some(""),
+        ] {
+            for (id, kind) in documents {
+                for slot in slots {
+                    storage.store_embedding_with_model(id, kind, &[1.0, 0.0], None, slot)?;
+                }
+            }
+            if previous.is_some_and(|text| !text.is_empty()) {
+                let unchanged: Vec<_> = slots
+                    .iter()
+                    .map(|slot| storage.get_embedding_generation(slot))
+                    .collect::<Result<_>>()?;
+                for (_, kind) in documents {
+                    persist(&mut storage, kind, previous)?;
+                }
+                for (slot, generation) in slots.into_iter().zip(unchanged) {
+                    assert_eq!(storage.embedding_count_for_model(slot)?, 4);
+                    assert_eq!(storage.get_embedding_generation(slot)?, generation);
+                }
+            }
+            for (position, (id, kind)) in documents.iter().enumerate() {
+                let before: Vec<_> = slots
+                    .iter()
+                    .map(|slot| storage.get_embedding_generation(slot))
+                    .collect::<Result<_>>()?;
+                persist(&mut storage, kind, replacement)?;
+                for (slot, generation) in slots.into_iter().zip(before) {
+                    let remaining = storage.load_all_embeddings_filtered(Some(slot))?;
+                    assert_eq!(remaining.len(), documents.len() - position - 1);
+                    assert!(remaining.iter().all(|(remaining_id, remaining_kind, _)| {
+                        remaining_id != id || remaining_kind != kind
+                    }));
+                    assert_ne!(storage.get_embedding_generation(slot)?, generation);
+                    // Reimporting the same content cannot perturb the cache identity.
+                    let after = storage.get_embedding_generation(slot)?;
+                    persist(&mut storage, kind, replacement)?;
+                    assert_eq!(storage.get_embedding_generation(slot)?, after);
+                }
+                if replacement.is_none_or(str::is_empty) {
+                    // Older imports could leave vectors for source records
+                    // that were already empty. Reimport repairs those too.
+                    for slot in slots {
+                        storage.store_embedding_with_model(id, kind, &[1.0, 0.0], None, slot)?;
+                    }
+                    persist(&mut storage, kind, replacement)?;
+                    for slot in slots {
+                        assert_eq!(
+                            storage.embedding_count_for_model(slot)?,
+                            i64::try_from(documents.len() - position - 1)?
+                        );
+                    }
+                }
+            }
+            previous = replacement;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_source_updates_roll_back_vectors_and_cache_generations() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        storage.store_tweets(&[create_test_tweet("kept", "original content")])?;
+        storage.store_embedding("kept", "tweet", &[1.0, 0.0], None)?;
+        let generation = storage.get_embedding_generation("default")?;
+        storage.connection().execute_batch(
+            "CREATE TRIGGER reject_source_update BEFORE INSERT ON tweets
+             WHEN NEW.id = 'rejected'
+             BEGIN SELECT RAISE(ABORT, 'test source write failure'); END;",
+        )?;
+
+        let error = storage.store_tweets(&[
+            create_test_tweet("kept", "changed content"),
+            create_test_tweet("rejected", "later failure"),
+        ]);
+        assert!(error.is_err());
+        assert_eq!(
+            storage.get_tweet("kept")?.unwrap().full_text,
+            "original content"
+        );
+        assert_eq!(storage.search_tweets("original", 10)?.len(), 1);
+        assert!(storage.search_tweets("changed", 10)?.is_empty());
+        assert_eq!(storage.embedding_count_for_model("default")?, 1);
+        assert_eq!(storage.get_embedding_generation("default")?, generation);
+
+        // Cache-token failures must also roll back the already written source
+        // and FTS changes, not leave a cache that falsely looks current.
+        storage.connection().execute_batch(
+            "CREATE TRIGGER reject_generation_update BEFORE INSERT ON meta
+             WHEN NEW.key = 'embedding_generation.default'
+             BEGIN SELECT RAISE(ABORT, 'test generation write failure'); END;",
+        )?;
+        assert!(
+            storage
+                .store_tweets(&[create_test_tweet("kept", "changed content")])
+                .is_err()
+        );
+        assert_eq!(
+            storage.get_tweet("kept")?.unwrap().full_text,
+            "original content"
+        );
+        assert_eq!(storage.search_tweets("original", 10)?.len(), 1);
+        assert!(storage.search_tweets("changed", 10)?.is_empty());
+        assert_eq!(storage.embedding_count_for_model("default")?, 1);
+        assert_eq!(storage.get_embedding_generation("default")?, generation);
+        Ok(())
+    }
+
+    #[test]
+    fn grok_reimports_invalidate_the_same_legacy_record_that_they_replace() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let message = GrokMessage {
+            created_at: epoch_utc(),
+            ..create_test_grok_message("legacy_chat", "original")
+        };
+        storage.store_grok_messages(std::slice::from_ref(&message))?;
+        // Early versions appended duplicates; the current upsert replaces
+        // MAX(id), even when an older row already contains the incoming text.
+        storage.connection().execute(
+            "INSERT INTO grok_messages (chat_id, created_at, sender, message)
+             VALUES (?, ?, ?, 'edited')",
+            params![
+                message.chat_id,
+                message.created_at.to_rfc3339(),
+                message.sender
+            ],
+        )?;
+        storage.store_embedding("legacy_chat_0_0_user", "grok", &[1.0, 0.0], None)?;
+        let generation = storage.get_embedding_generation("default")?;
+
+        storage.store_grok_messages(&[message])?;
+        assert_eq!(storage.embedding_count_for_model("default")?, 0);
+        assert_ne!(storage.get_embedding_generation("default")?, generation);
         Ok(())
     }
 
