@@ -170,7 +170,9 @@ pub struct TwoTierConfig {
     /// Environment variable: `XF_TWO_TIER_BLEND`
     pub blend_factor: f32,
 
-    /// Timeout in milliseconds for quality model inference.
+    /// Maximum wait in milliseconds for optional quality refinement, including
+    /// cache/model loading and inference. Zero keeps fast results without starting
+    /// quality work. Quality-only searches still require the quality tier.
     /// Environment variable: `XF_TWO_TIER_QUALITY_TIMEOUT_MS`
     pub quality_timeout_ms: u64,
 }

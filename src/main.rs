@@ -2,10 +2,13 @@
 //!
 //! Main entry point for the xf command-line tool.
 
+mod quality_deadline;
+
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use clap::Parser;
 use colored::control;
+use quality_deadline::optional_quality;
 use rayon::ThreadPoolBuilder;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -336,6 +339,69 @@ fn embed_search_query(
     let embedding = ModelRegistry::new().cached_embedder(model)?.embed(text)?;
     validate_query_embedding(&embedding, dimension)?;
     Ok(embedding)
+}
+
+/// Everything the optional quality phase needs, owned by its worker.
+/// Opening storage inside the worker keeps SQLite connections on one thread
+/// and includes cache loading, model loading, and inference in the deadline.
+struct QualityQuery {
+    db_path: PathBuf,
+    index_path: PathBuf,
+    query: String,
+    model: Option<String>,
+    shared_model: Option<String>,
+    dimensions: Option<usize>,
+    doc_types: Option<Vec<&'static str>>,
+    candidates: usize,
+    prefer_daemon: bool,
+    require_daemon: bool,
+    generation: Option<String>,
+}
+
+impl QualityQuery {
+    fn run(self) -> Result<Vec<xf::vector::VectorSearchResult>> {
+        let storage = Storage::open_existing(&self.db_path)?;
+        anyhow::ensure!(
+            storage.get_embedding_generation("quality")? == self.generation,
+            "Quality embeddings changed before refinement; retry the search"
+        );
+        let index = VECTOR_INDEX_CACHE
+            .load_quality(&storage, &self.index_path)?
+            .context("Quality vector index unavailable during refinement")?;
+        let meta = VECTOR_INDEX_CACHE.current_meta(&storage, index)?;
+        anyhow::ensure!(
+            meta.generation == self.generation,
+            "Quality embeddings changed while loading; retry the search"
+        );
+        if index.is_empty() || self.query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dimension = index.dimension();
+        anyhow::ensure!(
+            self.dimensions
+                .is_none_or(|requested| requested == dimension),
+            "Requested dimensions do not match the quality index dimension ({dimension})"
+        );
+        let config = xf::embedder_resolution::tier_query_config(
+            &storage,
+            "quality",
+            self.model.as_deref(),
+            self.shared_model.as_deref(),
+            dimension,
+        )?;
+        let is_semantic = ModelRegistry::canonical_name(&config.model)
+            != Some(xf::model_registry::EMBEDDER_HASH_FNV1A_384);
+        let query = embed_search_query(
+            &config,
+            &self.query,
+            self.require_daemon || (self.prefer_daemon && is_semantic),
+            self.require_daemon,
+        )?;
+        meta.ensure_generation(&storage)?;
+        let hits = index.search_top_k(&query, self.candidates, self.doc_types.as_deref());
+        meta.ensure_generation(&storage)?;
+        Ok(hits)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2357,7 +2423,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             // Lexical results
             let lexical_results = run_lexical(candidate_count)?;
 
-            let type_strs: Option<Vec<&str>> = doc_types
+            let type_strs: Option<Vec<&'static str>> = doc_types
                 .as_ref()
                 .map(|types| types.iter().map(|t| t.as_str()).collect());
             let search_tier = |index: &VectorIndex, tier: &str, model: Option<&str>| -> Result<_> {
@@ -2391,44 +2457,85 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             } else {
                 None
             };
-            let quality_index = if blend > 0.0 && storage.embedding_count_for_model("quality")? > 0
-            {
-                VECTOR_INDEX_CACHE
-                    .load_quality(&storage, &index_path)?
-                    .filter(|idx| !idx.is_empty())
-            } else {
-                None
-            };
-            let final_semantic_results = match (fast_index, quality_index) {
-                (Some(fast), Some(quality)) => {
+            let has_quality = blend > 0.0 && storage.embedding_count_for_model("quality")? > 0;
+            let final_semantic_results = match (fast_index, has_quality) {
+                (Some(fast), true) => {
                     let mut fast_hits =
                         search_tier(fast, "fast", two_tier_cfg.fast_model.as_deref())?;
-                    match search_tier(quality, "quality", two_tier_cfg.quality_model.as_deref()) {
-                        Ok(mut quality_hits) => {
+                    let generation = storage.get_embedding_generation("quality")?;
+                    let quality_query = QualityQuery {
+                        db_path: db_path.clone(),
+                        index_path: index_path.clone(),
+                        query: canonical_query.clone(),
+                        model: two_tier_cfg.quality_model.clone(),
+                        shared_model: config
+                            .semantic
+                            .effective_model(args.model.as_deref())
+                            .map(str::to_owned),
+                        dimensions: effective_dims,
+                        doc_types: type_strs.clone(),
+                        candidates: candidate_count,
+                        prefer_daemon: !args.no_daemon && config.semantic.daemon,
+                        require_daemon: args.daemon,
+                        generation: generation.clone(),
+                    };
+                    let quality_result = if fast_hits.is_empty() {
+                        // There is nothing to retain on timeout. Quality must
+                        // succeed rather than silently discarding the query.
+                        quality_query.run().map(Some)
+                    } else {
+                        optional_quality(
+                            Duration::from_millis(two_tier_cfg.quality_timeout_ms),
+                            move || quality_query.run(),
+                        )
+                    };
+                    VECTOR_INDEX_CACHE.current_meta(&storage, fast)?;
+                    match quality_result {
+                        Ok(Some(mut quality_hits)) => {
+                            anyhow::ensure!(
+                                storage.get_embedding_generation("quality")? == generation,
+                                "Quality embeddings changed during refinement; retry the search"
+                            );
                             hybrid::min_max_normalize(&mut fast_hits);
                             hybrid::min_max_normalize(&mut quality_hits);
                             hybrid::blend_two_tier(&fast_hits, &quality_hits, blend)
                         }
-                        Err(err) if args.daemon => return Err(err),
+                        Ok(None) => {
+                            if two_tier_cfg.quality_timeout_ms == 0 {
+                                info!("Quality refinement disabled by its zero time budget");
+                            } else {
+                                warn!(
+                                    timeout_ms = two_tier_cfg.quality_timeout_ms,
+                                    "Quality refinement timed out; using fast results"
+                                );
+                            }
+                            fast_hits
+                        }
+                        Err(err) if args.daemon || fast_hits.is_empty() => return Err(err),
                         Err(err) => {
                             warn!("Quality refinement unavailable ({err}); using fast results");
                             fast_hits
                         }
                     }
                 }
-                (Some(fast), None) => {
+                (Some(fast), false) => {
                     search_tier(fast, "fast", two_tier_cfg.fast_model.as_deref())?
                 }
-                (None, Some(quality)) => {
+                (None, true) => {
+                    // Quality-only searches have no usable fast fallback and
+                    // therefore do not apply the optional-refinement deadline.
+                    let quality = VECTOR_INDEX_CACHE
+                        .load_quality(&storage, &index_path)?
+                        .context("Quality vector index unavailable")?;
                     search_tier(quality, "quality", two_tier_cfg.quality_model.as_deref())?
                 }
-                (None, None) if blend <= 0.0 || blend >= 1.0 => {
+                (None, false) if blend <= 0.0 || blend >= 1.0 => {
                     let tier = if blend <= 0.0 { "fast" } else { "quality" };
                     anyhow::bail!(
                         "No {tier} vector index available; build it with 'xf index --two-tier'"
                     );
                 }
-                (None, None) => {
+                (None, false) => {
                     let primary = load_vector_index_cached(&storage, &db_path, &index_path)?;
                     let model_id = primary_query_model_id(&storage)?;
                     search_tier(primary, &model_id, None)?

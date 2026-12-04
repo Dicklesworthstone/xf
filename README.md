@@ -572,6 +572,8 @@ Run `xf config --set search.fuzzy=true` to match unquoted terms within one chara
 
 Search uses an available warm daemon before loading local embedding weights. `--daemon` requires daemon inference and reports embedding or reranking failures; `--no-daemon` keeps inference in the current process. Automatic mode can fall back to an installed local model, or to keyword results in hybrid search. Query vectors must match the indexed model and dimension, and invalid daemon responses are rejected before ranking.
 
+In `two-tier` mode, a query with usable fast results waits up to 500 ms by default for quality refinement, including quality index/model loading and inference. If that deadline expires, search returns the fast results. Adjust the budget with `xf config --set semantic.two_tier.quality_timeout_ms=1000` or `XF_TWO_TIER_QUALITY_TIMEOUT_MS`. A value of `0` skips optional quality work. `--quality-only` and queries without usable fast results still require the quality tier; the optional deadline does not replace those searches with fast results.
+
 **Query syntax:**
 - Simple terms: `machine learning`
 - Phrases: `"exact phrase"`

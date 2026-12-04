@@ -432,6 +432,13 @@ mod search_inference {
         dir: &TempDir,
         response: Response,
     ) -> anyhow::Result<JoinHandle<anyhow::Result<Request>>> {
+        respond_once_with(dir, move |_| Ok(Some(response)))
+    }
+
+    fn respond_once_with(
+        dir: &TempDir,
+        respond: impl FnOnce(&Request) -> anyhow::Result<Option<Response>> + Send + 'static,
+    ) -> anyhow::Result<JoinHandle<anyhow::Result<Request>>> {
         let listener = UnixListener::bind(dir.path().join("daemon.sock"))?;
         listener.set_nonblocking(true)?;
         Ok(thread::spawn(move || {
@@ -459,11 +466,195 @@ mod search_inference {
             stream.read_exact(&mut bytes)?;
             let envelope: Envelope = rmp_serde::from_slice(&bytes)?;
             let request = envelope.to_request()?;
-            let reply = rmp_serde::to_vec(&Envelope::from_response(envelope.id, &response)?)?;
-            stream.write_all(&u32::try_from(reply.len())?.to_be_bytes())?;
-            stream.write_all(&reply)?;
+            if let Some(response) = respond(&request)? {
+                let reply = rmp_serde::to_vec(&Envelope::from_response(envelope.id, &response)?)?;
+                stream.write_all(&u32::try_from(reply.len())?.to_be_bytes())?;
+                stream.write_all(&reply)?;
+            }
             Ok(request)
         }))
+    }
+
+    fn two_tier_fixture() -> anyhow::Result<TempDir> {
+        use xf::embedder::Embedder as _;
+
+        let dir = TempDir::new()?;
+        let mut storage = Storage::open(dir.path().join("archive.db"))?;
+        storage.store_likes(&[
+            xf::model::Like {
+                tweet_id: "42".into(),
+                full_text: Some("first archived document".into()),
+                expanded_url: None,
+            },
+            xf::model::Like {
+                tweet_id: "43".into(),
+                full_text: Some("second archived document".into()),
+                expanded_url: None,
+            },
+        ])?;
+        // No lexical matches: the final order reveals which semantic tier won.
+        let fast = xf::hash_embedder::HashEmbedder::default().embed("needle")?;
+        let opposite: Vec<_> = fast.iter().map(|value| -*value).collect();
+        for (id, fast, quality_axis) in [("42", fast, 0), ("43", opposite, 1)] {
+            let mut quality = vec![0.0; 768];
+            quality[quality_axis] = 1.0;
+            storage.store_embedding_with_model(id, "like", &fast, None, "fast")?;
+            storage.store_embedding_with_model(id, "like", &quality, None, "quality")?;
+        }
+        storage.set_embedding_model("fast", "hash")?;
+        storage.set_embedding_model("quality", "embeddinggemma-300m")?;
+        storage.set_primary_embedding_model_id("fast")?;
+        Ok(dir)
+    }
+
+    fn quality_response() -> Response {
+        let mut vector = vec![0.0; 768];
+        vector[1] = 1.0;
+        Response::Embeddings {
+            vectors: vec![vector],
+        }
+    }
+
+    fn result_ids(output: &std::process::Output) -> anyhow::Result<Vec<String>> {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(
+            serde_json::from_slice::<Vec<xf::SearchResult>>(&output.stdout)?
+                .into_iter()
+                .map(|result| result.id)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn two_tier_deadline_returns_fast_results_before_quality_responds() -> anyhow::Result<()> {
+        let dir = two_tier_fixture()?;
+        let (release, wait) = std::sync::mpsc::channel();
+        let stub = respond_once_with(&dir, move |request| {
+            assert!(matches!(
+                request,
+                Request::Embed { model, dims: Some(768), .. } if model == "embeddinggemma-300m"
+            ));
+            // A response is deliberately withheld until after the CLI returns.
+            // The safety timeout makes an implementation regression fail rather
+            // than leaving a hung server thread behind.
+            wait.recv_timeout(Duration::from_secs(5))?;
+            Ok(None)
+        })?;
+        let start = Instant::now();
+        let output = command(&dir)
+            .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "500")
+            .args(["--mode", "two-tier"])
+            .output()?;
+        let elapsed = start.elapsed();
+        let _ = release.send(());
+        let _ = stub.join().expect("daemon stub panicked")?;
+        assert_eq!(result_ids(&output)?, ["42", "43"]);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "The optional quality deadline took {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zero_quality_deadline_skips_optional_inference() -> anyhow::Result<()> {
+        let dir = two_tier_fixture()?;
+        let listener = UnixListener::bind(dir.path().join("daemon.sock"))?;
+        listener.set_nonblocking(true)?;
+        let output = command(&dir)
+            .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "0")
+            .args(["--mode", "two-tier"])
+            .output()?;
+        assert_eq!(result_ids(&output)?, ["42", "43"]);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "A zero budget must not start quality inference"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completed_quality_refinement_changes_the_ranking() -> anyhow::Result<()> {
+        let dir = two_tier_fixture()?;
+        let stub = respond_once(&dir, quality_response())?;
+        let output = command(&dir)
+            .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "5000")
+            .args(["--mode", "two-tier"])
+            .output()?;
+        let _ = stub.join().expect("daemon stub panicked")?;
+        assert_eq!(result_ids(&output)?, ["43", "42"]);
+        Ok(())
+    }
+
+    #[test]
+    fn quality_only_requires_quality_even_with_a_zero_optional_budget() -> anyhow::Result<()> {
+        for available in [true, false] {
+            let dir = two_tier_fixture()?;
+            let response = if available {
+                quality_response()
+            } else {
+                Response::Error {
+                    code: 500,
+                    message: "quality unavailable".into(),
+                }
+            };
+            let stub = respond_once(&dir, response)?;
+            let output = command(&dir)
+                .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "0")
+                .arg("--quality-only")
+                .output()?;
+            assert!(matches!(
+                stub.join().expect("daemon stub panicked")?,
+                Request::Embed {
+                    dims: Some(768),
+                    ..
+                }
+            ));
+            if available {
+                assert_eq!(result_ids(&output)?, ["43", "42"]);
+            } else {
+                assert!(
+                    !output.status.success(),
+                    "Quality-only must not return the available fast tier"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refinement_rechecks_both_embedding_generations() -> anyhow::Result<()> {
+        for changed_slot in ["fast", "quality"] {
+            let dir = two_tier_fixture()?;
+            let db_path = dir.path().join("archive.db");
+            let stub = respond_once_with(&dir, move |_| {
+                // Changing the metadata publishes a new generation while the
+                // query is in flight, even though vector dimensions stay equal.
+                Storage::open(&db_path)?.set_embedding_model(changed_slot, "hash-fnv1a-384")?;
+                Ok(Some(quality_response()))
+            })?;
+            let output = command(&dir)
+                .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "5000")
+                .args(["--mode", "two-tier"])
+                .output()?;
+            let _ = stub.join().expect("daemon stub panicked")?;
+            if changed_slot == "quality" {
+                // Optional stale quality results are rejected; current fast
+                // results remain usable.
+                assert_eq!(result_ids(&output)?, ["42", "43"]);
+            } else {
+                assert!(
+                    !output.status.success(),
+                    "Changed fast vectors must not be published after refinement"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
