@@ -219,13 +219,20 @@ fn check_required_files_with_tweets(
 /// # Errors
 /// Returns error if file reading or parsing fails.
 pub fn check_json_structure(archive_path: &Path) -> crate::Result<Vec<HealthCheck>> {
-    let tweet_files = ArchiveParser::new(archive_path).tweet_files()?;
-    Ok(check_json_structure_with_tweets(archive_path, &tweet_files))
+    let parser = ArchiveParser::new(archive_path);
+    let tweet_files = parser.tweet_files()?;
+    let note_files = parser.note_tweet_files()?;
+    Ok(check_json_structure_with_tweets(
+        archive_path,
+        &tweet_files,
+        &note_files,
+    ))
 }
 
 fn check_json_structure_with_tweets(
     archive_path: &Path,
     tweet_files: &[PathBuf],
+    note_files: &[PathBuf],
 ) -> Vec<HealthCheck> {
     let mut checks = Vec::new();
 
@@ -244,6 +251,7 @@ fn check_json_structure_with_tweets(
         .iter()
         .cloned()
         .map(|path| (path, "Tweets"))
+        .chain(note_files.iter().cloned().map(|path| (path, "Note Tweets")))
         .chain(other_files)
     {
         if !path.exists() {
@@ -454,11 +462,16 @@ pub fn validate_archive(archive_path: &Path) -> crate::Result<Vec<HealthCheck>> 
 
     let parser = ArchiveParser::new(archive_path);
     let tweet_files = parser.tweet_files()?;
+    let note_files = parser.note_tweet_files()?;
     all_checks.extend(check_required_files_with_tweets(
         archive_path,
         &tweet_files,
     )?);
-    all_checks.extend(check_json_structure_with_tweets(archive_path, &tweet_files));
+    all_checks.extend(check_json_structure_with_tweets(
+        archive_path,
+        &tweet_files,
+        &note_files,
+    ));
 
     // Keep the per-file diagnostic when a part is corrupt. Attempting to
     // parse that same part again would return early and discard all checks.
@@ -1132,6 +1145,41 @@ mod tests {
             .iter()
             .find(|c| c.name == "Tweets data" && c.status == CheckStatus::Error);
         assert!(tweet_error.is_none(), "Should accept tweet parts");
+    }
+
+    #[test]
+    fn validate_archive_checks_live_and_deleted_note_parts() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("tweets.js"), "window.YTD.tweets.part0 = []").unwrap();
+        fs::write(
+            data.join("note-tweet-part2.js"),
+            "window.YTD.note_tweet.part2 = []",
+        )
+        .unwrap();
+        let deleted = data.join("deleted-note-tweet-part10.js");
+        fs::write(&deleted, "window.YTD.deleted_note_tweet.part10 = []").unwrap();
+
+        let checks = validate_archive(dir.path()).unwrap();
+        assert_eq!(
+            checks
+                .iter()
+                .filter(|c| c.name == "Parse: Note Tweets" && c.status == CheckStatus::Pass)
+                .count(),
+            2
+        );
+
+        fs::write(&deleted, "window.YTD.deleted_note_tweet.part10 = [broken]").unwrap();
+        let checks = validate_archive(dir.path()).unwrap();
+        assert!(checks.iter().any(|c| c.name == "Parse: Note Tweets"
+            && c.status == CheckStatus::Error
+            && c.message.contains("deleted-note-tweet-part10.js")));
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name == "Parse: Tweets" && c.status == CheckStatus::Pass)
+        );
     }
 
     #[test]

@@ -570,6 +570,8 @@ xf search "meeting" --types dm --context --format json
 
 Run `xf config --set search.fuzzy=true` to match unquoted terms within one character edit, including adjacent transpositions. This applies to Tantivy keyword matching in both `xf search` and `xf shell`. Queries containing double quotes retain exact phrase matching. The SQLite FTS5 fallback uses its usual keyword matching.
 
+Search uses an available warm daemon before loading local embedding weights. `--daemon` requires daemon inference and reports embedding or reranking failures; `--no-daemon` keeps inference in the current process. Automatic mode can fall back to an installed local model, or to keyword results in hybrid search. Query vectors must match the indexed model and dimension, and invalid daemon responses are rejected before ranking.
+
 **Query syntax:**
 - Simple terms: `machine learning`
 - Phrases: `"exact phrase"`
@@ -642,6 +644,18 @@ Start the interactive REPL with history, tab completion, mode switching (`:mode`
 ```bash
 xf shell
 ```
+
+Refine the cached results by text, type, inclusive date bounds, or reply status. These filters use the same date and reply rules as `xf search`; undated likes and bookmarks are excluded when a date bound is supplied.
+
+```text
+search rust
+refine --types tweet,dm --since "last month" --no-replies
+more
+show 1
+search async | refine "rust | async" --types tweet | export jsonl
+```
+
+Quoted text can contain spaces and literal pipes. A failed refinement leaves the cached results and selection intact. New searches refresh committed keyword-index changes before retrieving or hydrating results.
 
 ### `xf models`
 
@@ -770,6 +784,8 @@ Override with environment variables:
 Each document type has specific fields indexed for search:
 
 #### Tweets
+
+Long-form bodies in `note-tweet.js` and `deleted-note-tweet.js`, including numbered parts, are recovered when a unique creation-time and complete-preview match identifies the original tweet. The restored text is searchable through both keyword indexing and vector chunks while retaining the original tweet ID and metadata. Ambiguous or unmatched notes leave the existing text intact and produce a count-only warning.
 
 | Field | Indexed | Stored | Notes |
 |-------|---------|--------|-------|

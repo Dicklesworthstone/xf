@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use tracing::info;
+use tracing::{info, warn};
 use walkdir::WalkDir;
 
 // Prefer a live timeline or Community copy when an export also includes an
@@ -26,6 +26,17 @@ const TWEET_STEMS: &[&str] = &[
     "deleted-tweets",
     "deleted-tweet",
 ];
+
+const NOTE_TWEET_STEMS: &[&str] = &["note-tweet", "deleted-note-tweet"];
+
+/// Long-form bodies have their own identity, distinct from the status ID.
+/// Archive shape: https://github.com/syumai/x-archive-parser/blob/main/archive/notetweet.go
+#[derive(PartialEq, Eq)]
+struct NoteTweet {
+    id: String,
+    created_at: DateTime<Utc>,
+    text: String,
+}
 
 /// Parser for X archive data
 pub struct ArchiveParser {
@@ -141,8 +152,118 @@ impl ArchiveParser {
         let mut tweets = self.parse_tweet_records()?;
         let mut seen_ids = HashSet::new();
         tweets.retain(|tweet| seen_ids.insert(tweet.id.clone()));
+        self.restore_note_tweet_text(&mut tweets)?;
         info!("Parsed {} tweets", tweets.len());
         Ok(tweets)
+    }
+
+    /// Restore only unambiguous long-form bodies; never substitute a note ID for
+    /// a status ID. Dates in the tweet export have second precision, so require
+    /// the same UTC second AND the complete prefix before a truncation marker.
+    /// Both sides of the match must be unique. Ordinary posts and retweets keep
+    /// their original text, and every other tweet field remains untouched.
+    fn restore_note_tweet_text(&self, tweets: &mut [Tweet]) -> Result<()> {
+        let mut notes: HashMap<String, Vec<NoteTweet>> = HashMap::new();
+        let mut invalid_records = 0;
+        self.visit_parts(NOTE_TWEET_STEMS, |items| {
+            for item in items {
+                let Some(note) = Self::parse_note_tweet(item) else {
+                    invalid_records += 1;
+                    continue;
+                };
+                let variants = notes.entry(note.id.clone()).or_default();
+                // Identical copies in overlapping parts are harmless. Keep
+                // conflicting variants as candidates so their ambiguity cannot
+                // accidentally make a different note look like a unique match.
+                if !variants.contains(&note) {
+                    variants.push(note);
+                }
+            }
+        })?;
+        let note_count = notes.len();
+        if note_count == 0 && invalid_records == 0 {
+            return Ok(());
+        }
+        let notes: Vec<_> = notes
+            .values()
+            .flat_map(|variants| variants.iter().map(move |note| (note, variants.len() == 1)))
+            .collect();
+        let mut matches = vec![Vec::new(); tweets.len()];
+        let mut note_matches = vec![0; notes.len()];
+
+        let mut tweets_by_second: HashMap<i64, Vec<(usize, &str)>> = HashMap::new();
+        for (index, tweet) in tweets.iter().enumerate() {
+            if tweet.is_retweet || tweet.full_text.starts_with("RT @") {
+                continue;
+            }
+            if let Some(prefix) = Self::note_tweet_prefix(&tweet.full_text) {
+                tweets_by_second
+                    .entry(tweet.created_at.timestamp())
+                    .or_default()
+                    .push((index, prefix));
+            }
+        }
+        for (note_index, (note, _)) in notes.iter().enumerate() {
+            if let Some(candidates) = tweets_by_second.get(&note.created_at.timestamp()) {
+                for &(tweet_index, prefix) in candidates {
+                    if note.text.len() > prefix.len() && note.text.starts_with(prefix) {
+                        matches[tweet_index].push(note_index);
+                        note_matches[note_index] += 1;
+                    }
+                }
+            }
+        }
+
+        let mut restored = 0;
+        for (tweet, candidates) in tweets.iter_mut().zip(matches) {
+            if let [note_index] = candidates.as_slice()
+                && note_matches[*note_index] == 1
+                && notes[*note_index].1
+            {
+                tweet.full_text.clone_from(&notes[*note_index].0.text);
+                restored += 1;
+            }
+        }
+        let unmatched = note_count - restored;
+        if unmatched > 0 || invalid_records > 0 {
+            warn!(
+                restored,
+                unmatched,
+                invalid_records,
+                "Some long-form note bodies could not be uniquely matched; existing tweet text was retained"
+            );
+        }
+        Ok(())
+    }
+
+    fn parse_note_tweet(item: &Value) -> Option<NoteTweet> {
+        let note = &item["noteTweet"];
+        Some(NoteTweet {
+            id: note["noteTweetId"]
+                .as_str()
+                .filter(|id| !id.is_empty())?
+                .to_owned(),
+            created_at: note["createdAt"].as_str().and_then(Self::parse_iso_date)?,
+            text: note["core"]["text"]
+                .as_str()
+                .filter(|text| !text.is_empty())?
+                .to_owned(),
+        })
+    }
+
+    /// The export can place a single link after the truncation ellipsis.
+    /// Do not shorten the prefix or use timestamp-only matching.
+    fn note_tweet_prefix(text: &str) -> Option<&str> {
+        let text = text.trim_end();
+        let prefix = text.strip_suffix('…').or_else(|| {
+            let (preview, url) = text.rsplit_once(char::is_whitespace)?;
+            if url.starts_with("https://") || url.starts_with("http://") {
+                preview.trim_end().strip_suffix('…')
+            } else {
+                None
+            }
+        })?;
+        (!prefix.trim().is_empty()).then_some(prefix)
     }
 
     /// Retain overlapping records so archive diagnostics can detect duplicate IDs.
@@ -612,6 +733,10 @@ impl ArchiveParser {
         self.data_parts(TWEET_STEMS)
     }
 
+    pub(crate) fn note_tweet_files(&self) -> Result<Vec<PathBuf>> {
+        self.data_parts(NOTE_TWEET_STEMS)
+    }
+
     /// Match only data parts so similarly named media and header files stay out.
     fn data_parts(&self, stems: &[&str]) -> Result<Vec<PathBuf>> {
         let dir = self.archive_path.join("data");
@@ -698,6 +823,230 @@ mod tests {
 
     fn write_part(dir: &Path, name: &str, data: &Value) {
         std::fs::write(dir.join(name), format!("window.YTD.test.part0 = {data};")).unwrap();
+    }
+
+    #[test]
+    fn note_tweet_parts_restore_text_without_changing_status_identity_or_metadata() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let prefix = "An extended post about Rust, Unicode 🦀, and archive preservation";
+        write_part(
+            &data,
+            "tweets.js",
+            &serde_json::json!([{"tweet": {
+                "id_str":"9007199254740993123", "created_at":"Fri Jan 09 15:12:21 +0000 2026",
+                "full_text":format!("{prefix}… https://t.co/preview"),
+                "favorite_count":"9007199254740993", "retweet_count":"42", "lang":"en",
+                "in_reply_to_status_id_str":"9007199254740993000",
+                "entities":{"hashtags":[{"text":"Rust"}],"urls":[{
+                    "url":"https://t.co/preview","expanded_url":"https://example.org/article"
+                }],"media":[{"id_str":"media-id","media_url_https":"https://example.org/photo"}]}
+            }}]),
+        );
+        write_part(
+            &data,
+            "deleted-tweets-part2.js",
+            &serde_json::json!([{"tweet": {
+                "id_str":"deleted-status", "created_at":"Fri Jan 09 15:12:22 +0000 2026",
+                "full_text":"A separately deleted long post with its own full archived body…"
+            }}]),
+        );
+        let parser = ArchiveParser::new(dir.path());
+        let mut expected = parser.parse_tweets().unwrap();
+        let full_text = format!("{prefix}, followed by all of the text beyond the preview.");
+        let live = serde_json::json!([{"noteTweet":{
+            "noteTweetId":"different-note-id", "createdAt":"2026-01-09T10:12:21.321-05:00",
+            "core":{"text":full_text}
+        }}]);
+        write_part(&data, "note-tweet-part2.js", &live);
+        write_part(&data, "note-tweet-part10.js", &live);
+        let deleted_text =
+            "A separately deleted long post with its own full archived body and ending.";
+        write_part(
+            &data,
+            "deleted-note-tweet-part1.js",
+            &serde_json::json!([{"noteTweet":{
+                "noteTweetId":"deleted-note-id", "createdAt":"2026-01-09T15:12:22Z",
+                "core":{"text":deleted_text}
+            }}]),
+        );
+        std::fs::write(
+            data.join("note-tweet-part-old.js"),
+            "invalid unrelated file",
+        )
+        .unwrap();
+        expected[0].full_text = full_text;
+        expected[1].full_text = deleted_text.to_owned();
+        let actual = parser.parse_tweets().unwrap();
+        assert_eq!(
+            serde_json::to_value(&actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert_eq!(parser.note_tweet_files().unwrap().len(), 3);
+        // Diagnostics still see the original unexpanded records.
+        assert!(
+            parser.parse_tweet_records().unwrap()[0]
+                .full_text
+                .ends_with("https://t.co/preview")
+        );
+    }
+
+    #[test]
+    fn ambiguous_and_conflicting_note_tweets_leave_previews_unchanged() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let tweet = |id, text| {
+            serde_json::json!({"tweet":{
+                "id_str":id, "created_at":"Fri Jan 09 15:12:21 +0000 2026", "full_text":text
+            }})
+        };
+        write_part(
+            &data,
+            "tweets.js",
+            &serde_json::json!([
+                tweet("a", "One note can match two different status records…"),
+                tweet("b", "One note can match two different status records…"),
+                tweet("c", "Two different notes can match this status record…"),
+                tweet("d", "Conflicting copies share the same note identity…"),
+                tweet("e", "A conflict whose other copy has unrelated text…")
+            ]),
+        );
+        let parser = ArchiveParser::new(dir.path());
+        let expected = serde_json::to_value(parser.parse_tweets().unwrap()).unwrap();
+        let note = |id, text| {
+            serde_json::json!({"noteTweet":{
+                "noteTweetId":id, "createdAt":"2026-01-09T15:12:21Z", "core":{"text":text}
+            }})
+        };
+        write_part(
+            &data,
+            "note-tweet.js",
+            &serde_json::json!([
+                note(
+                    "shared",
+                    "One note can match two different status records and their longer text."
+                ),
+                note(
+                    "first",
+                    "Two different notes can match this status record with one ending."
+                ),
+                note(
+                    "second",
+                    "Two different notes can match this status record with another ending."
+                ),
+                note(
+                    "conflict",
+                    "Conflicting copies share the same note identity with one ending."
+                ),
+                note(
+                    "other",
+                    "Conflicting copies share the same note identity with another note."
+                ),
+                note(
+                    "different",
+                    "A conflict whose other copy has unrelated text and a full body."
+                )
+            ]),
+        );
+        write_part(
+            &data,
+            "deleted-note-tweet.js",
+            &serde_json::json!([
+                note(
+                    "conflict",
+                    "Conflicting copies share the same note identity with a changed ending."
+                ),
+                note(
+                    "different",
+                    "An unrelated body under that same note identifier."
+                )
+            ]),
+        );
+        assert_eq!(
+            serde_json::to_value(parser.parse_tweets().unwrap()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn note_matching_requires_the_entire_prefix_and_excludes_retweets_and_complete_posts() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let prefix =
+            "This prefix is deliberately longer than fifty characters so later words must match";
+        let rows = [
+            format!("{prefix} exactly…"),
+            format!("RT @someone: {prefix}…"),
+            format!("{prefix} with no truncation marker"),
+            "…".to_owned(),
+        ];
+        let tweets: Vec<_> = rows.iter().enumerate().map(|(i, text)| serde_json::json!({"tweet":{
+            "id_str":i.to_string(), "created_at":"Fri Jan 09 15:12:21 +0000 2026", "full_text":text
+        }})).collect();
+        write_part(&data, "tweets.js", &serde_json::json!(tweets));
+        let notes: Vec<_> = [
+            format!("{prefix} differently and more text."),
+            format!("RT @someone: {prefix} with a full body."),
+            format!("{prefix} with no truncation marker and more text."),
+        ].iter().enumerate().map(|(i, text)| serde_json::json!({"noteTweet":{
+            "noteTweetId":i.to_string(), "createdAt":"2026-01-09T15:12:21Z", "core":{"text":text}
+        }})).collect();
+        write_part(&data, "note-tweet.js", &serde_json::json!(notes));
+        let actual = ArchiveParser::new(dir.path()).parse_tweets().unwrap();
+        assert_eq!(
+            actual.iter().map(|t| &t.full_text).collect::<Vec<_>>(),
+            rows.iter().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn malformed_note_parts_report_their_path_even_without_tweet_records() {
+        for filename in ["note-tweet-part12.js", "deleted-note-tweet-part2.js"] {
+            let dir = TempDir::new().unwrap();
+            let data = dir.path().join("data");
+            std::fs::create_dir(&data).unwrap();
+            std::fs::write(
+                data.join(filename),
+                "window.YTD.note_tweet.part12 = [broken]",
+            )
+            .unwrap();
+            let err = ArchiveParser::new(dir.path()).parse_tweets().unwrap_err();
+            assert!(format!("{err:#}").contains(filename));
+        }
+    }
+
+    #[test]
+    fn note_tweet_timestamp_mismatch_and_invalid_records_do_not_replace_text() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let preview = "A distinctive prefix does not override different creation timestamps…";
+        let full_text = "A distinctive prefix does not override different creation timestamps or missing fields.";
+        write_part(
+            &data,
+            "tweets.js",
+            &serde_json::json!([{"tweet":{
+                "id_str":"original-status", "created_at":"Fri Jan 09 15:12:21 +0000 2026",
+                "full_text":preview
+            }}]),
+        );
+        write_part(
+            &data,
+            "note-tweet.js",
+            &serde_json::json!([
+                {"noteTweet":{"noteTweetId":"wrong-second","createdAt":"2026-01-09T15:12:22Z","core":{"text":full_text}}},
+                {"noteTweet":{"createdAt":"2026-01-09T15:12:21Z","core":{"text":full_text}}},
+                {"noteTweet":{"noteTweetId":"invalid-date","createdAt":"invalid","core":{"text":full_text}}},
+                {"noteTweet":{"noteTweetId":"empty-body","createdAt":"2026-01-09T15:12:21Z","core":{"text":""}}}
+            ]),
+        );
+        let actual = ArchiveParser::new(dir.path()).parse_tweets().unwrap();
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].id, "original-status");
+        assert_eq!(actual[0].full_text, preview);
     }
 
     #[test]

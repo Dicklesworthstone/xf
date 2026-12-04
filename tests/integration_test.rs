@@ -109,6 +109,95 @@ fn test_full_indexing_pipeline() {
 }
 
 #[test]
+fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Result<()> {
+    use xf::canonicalize::canonicalize_for_embedding;
+    use xf::embedder::{Embedder, dot_product};
+    use xf::hash_embedder::HashEmbedder;
+    use xf::vector::InMemoryVectorIndex;
+
+    let dir = TempDir::new()?;
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data)?;
+    let prefix = "An archived long-form post whose later paragraphs must remain searchable";
+    let preview = format!("{prefix}…");
+    let full_text = format!(
+        "{prefix}. {} Final discovery: orbital telescope spectroscopy 🔭",
+        "Background discussion of Rust archive preservation. ".repeat(150)
+    );
+    let posts = serde_json::json!([{"tweet":{
+        "id_str":"9007199254740993123", "created_at":"Fri Jan 09 15:12:21 +0000 2026",
+        "full_text":preview, "favorite_count":"42", "retweet_count":"7",
+        "in_reply_to_status_id_str":"9007199254740993000"
+    }}]);
+    let notes = serde_json::json!([{"noteTweet":{
+        "noteTweetId":"a-separate-note-identity", "createdAt":"2026-01-09T15:12:21.123Z",
+        "core":{"text":full_text}
+    }}]);
+    std::fs::write(
+        data.join("tweets.js"),
+        format!("window.YTD.tweets.part0 = {posts};"),
+    )?;
+    std::fs::write(
+        data.join("note-tweet-part1.js"),
+        format!("window.YTD.note_tweet.part1 = {notes};"),
+    )?;
+    let tweets = ArchiveParser::new(dir.path()).parse_tweets()?;
+    assert_eq!(tweets.len(), 1);
+    assert_eq!(tweets[0].full_text, full_text);
+
+    let mut storage = Storage::open_memory()?;
+    storage.store_tweets(&tweets)?;
+    let stored = storage.get_tweet("9007199254740993123")?.unwrap();
+    assert_eq!(stored.full_text, full_text);
+    assert_eq!(stored.favorite_count, 42);
+    assert_eq!(
+        stored.in_reply_to_status_id.as_deref(),
+        Some("9007199254740993000")
+    );
+    let fts_hits = storage.search_tweets("spectroscopy", 10)?;
+    assert_eq!(fts_hits.len(), 1);
+    assert_eq!(fts_hits[0].id, stored.id);
+
+    let search = SearchEngine::open_memory()?;
+    let mut writer = search.writer(15_000_000)?;
+    search.index_tweets(&mut writer, &tweets)?;
+    writer.commit()?;
+    search.reload()?;
+    let lexical_hits = search.search("spectroscopy", None, 10)?;
+    assert_eq!(lexical_hits.len(), 1);
+    assert_eq!(lexical_hits[0].id, stored.id);
+    assert_eq!(lexical_hits[0].text, full_text);
+
+    xf::generate_embeddings_with_config(
+        &storage,
+        &xf::EmbeddingConfig {
+            show_progress: false,
+            model: Some("hash-fnv1a-384".to_owned()),
+            ..xf::EmbeddingConfig::default()
+        },
+    )?;
+    assert!(
+        storage.embedding_count()? > 1,
+        "the restored body must produce multiple chunks"
+    );
+    let embedder = HashEmbedder::default();
+    let query = embedder.embed("orbital telescope spectroscopy")?;
+    let vectors = InMemoryVectorIndex::load_from_storage(&storage)?;
+    let hits = vectors.search_top_k(&query, 10, Some(&["tweet"]));
+    assert_eq!(
+        hits.len(),
+        1,
+        "chunks must still resolve to one original status"
+    );
+    assert_eq!(hits[0].doc_id, stored.id);
+    // The hash model measures lexical overlap. Tail coverage must improve on
+    // indexing only the source preview, independently of any model download.
+    let old_vector = embedder.embed(&canonicalize_for_embedding(&preview))?;
+    assert!(hits[0].score > dot_product(&query, &old_vector));
+    Ok(())
+}
+
+#[test]
 fn test_storage_and_retrieval() {
     let temp_dir = TempDir::new().unwrap();
     let archive_path = create_test_archive(&temp_dir);
