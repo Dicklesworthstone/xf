@@ -44,6 +44,195 @@ fn vector_norm(vec: &[f32]) -> f32 {
     vec.iter().map(|x| x * x).sum::<f32>().sqrt()
 }
 
+mod long_archive_documents {
+    use std::collections::HashSet;
+
+    use anyhow::Result;
+    use chrono::{TimeZone, Utc};
+    use xf::embedder::Embedder;
+    use xf::hash_embedder::HashEmbedder;
+    use xf::model::{Bookmark, DirectMessage, DmConversation, GrokMessage, Like};
+    use xf::search::{DocLookup, SearchEngine};
+    use xf::vector::{InMemoryVectorIndex, VectorIndex, write_vector_index_named};
+    use xf::{EmbeddingConfig, Storage, generate_embeddings_with_config};
+
+    fn generate_all_slots(storage: &Storage) -> Result<()> {
+        generate_embeddings_with_config(
+            storage,
+            &EmbeddingConfig {
+                show_progress: false,
+                ..EmbeddingConfig::default()
+            },
+        )?;
+        generate_embeddings_with_config(
+            storage,
+            &EmbeddingConfig {
+                show_progress: false,
+                two_tier: true,
+                fast_model: Some("hash".to_string()),
+                quality_model: Some("hash".to_string()),
+                ..EmbeddingConfig::default()
+            },
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn all_archive_types_retrieve_complete_long_tails_in_every_slot() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut storage = Storage::open_memory()?;
+        let created_at = Utc.with_ymd_and_hms(2026, 1, 9, 15, 12, 21).unwrap();
+        let tail = "orbital telescope spectroscopy";
+        let text = format!(
+            "{}\n```rust\n{}\n```\n{} 🔭",
+            "ordinary archive introduction ".repeat(130),
+            "let measurement = 42;\n".repeat(60),
+            format!("{tail} ").repeat(12)
+        );
+        let like = Like {
+            tweet_id: "shared".to_string(),
+            full_text: Some(text.clone()),
+            expanded_url: None,
+        };
+        let conversation = DmConversation {
+            conversation_id: "private-conversation".to_string(),
+            messages: vec![DirectMessage {
+                id: "shared".to_string(),
+                conversation_id: "private-conversation".to_string(),
+                sender_id: "sender".to_string(),
+                recipient_id: "recipient".to_string(),
+                text: text.clone(),
+                created_at,
+                urls: Vec::new(),
+                media_urls: Vec::new(),
+            }],
+        };
+        let grok = GrokMessage {
+            chat_id: "chat_with_underscores".to_string(),
+            message: text.clone(),
+            sender: "grok_assistant".to_string(),
+            created_at,
+            grok_mode: None,
+        };
+        let bookmark = Bookmark {
+            tweet_id: "shared".to_string(),
+            full_text: Some(text.clone()),
+        };
+        storage.store_likes(std::slice::from_ref(&like))?;
+        storage.store_dm_conversations(std::slice::from_ref(&conversation))?;
+        storage.store_grok_messages(std::slice::from_ref(&grok))?;
+        storage.store_bookmarks(std::slice::from_ref(&bookmark))?;
+
+        let engine = SearchEngine::open(directory.path())?;
+        let mut writer = engine.writer(20_000_000)?;
+        engine.index_likes(&mut writer, &[like])?;
+        engine.index_dms(&mut writer, &[conversation])?;
+        engine.index_grok_messages(&mut writer, &[grok])?;
+        engine.index_bookmarks(&mut writer, &[bookmark])?;
+        writer.commit()?;
+        engine.reload()?;
+        generate_all_slots(&storage)?;
+
+        let embedder = HashEmbedder::default();
+        let query = embedder.embed(tail)?;
+        let old_prefix = embedder.embed(&xf::canonicalize::canonicalize_for_embedding(&text))?;
+        let old_score = xf::embedder::dot_product(&query, &old_prefix);
+        let grok_id = format!(
+            "chat_with_underscores_{}_0_grok_assistant",
+            created_at.timestamp()
+        );
+        let expected = HashSet::from([
+            ("shared", "like"),
+            ("shared", "dm"),
+            (grok_id.as_str(), "grok"),
+            ("bm_shared", "bookmark"),
+        ]);
+
+        for slot in ["default", "fast", "quality"] {
+            let memory = InMemoryVectorIndex::load_from_storage_for_model(&storage, slot)?;
+            let filename = format!("{slot}.idx");
+            write_vector_index_named(directory.path(), &storage, &filename, Some(slot))?;
+            let persisted = VectorIndex::load_named(directory.path(), &filename)?.unwrap();
+            for hits in [
+                memory.search_top_k(&query, 10, None),
+                persisted.search_top_k(&query, 10, None),
+            ] {
+                assert_eq!(hits.len(), expected.len(), "one result per typed document");
+                let identities: HashSet<_> = hits
+                    .iter()
+                    .map(|hit| (hit.doc_id.as_str(), hit.doc_type))
+                    .collect();
+                assert_eq!(identities, expected);
+                assert!(hits.iter().all(|hit| hit.score > old_score));
+
+                let lookups: Vec<_> = hits
+                    .iter()
+                    .map(|hit| DocLookup {
+                        id: &hit.doc_id,
+                        doc_type: Some(hit.doc_type),
+                    })
+                    .collect();
+                for hydrated in [
+                    storage.get_search_results_by_ids(&lookups)?,
+                    engine.get_by_ids(&lookups)?,
+                ] {
+                    assert!(
+                        hydrated
+                            .iter()
+                            .all(|row| row.as_ref().is_some_and(|result| result.text == text))
+                    );
+                }
+            }
+
+            for (id, kind) in &expected {
+                let mut statement = storage.connection().prepare(
+                    "SELECT chunk_start, chunk_end FROM embeddings
+                     WHERE doc_id=?1 AND doc_type=?2 AND model_id=?3 ORDER BY chunk_index",
+                )?;
+                let ranges = statement
+                    .query_map(rusqlite::params![id, kind, slot], |row| {
+                        Ok((row.get::<_, usize>(0)?, row.get::<_, usize>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert!(ranges.len() > 1);
+                let mut covered = 0;
+                for (start, end) in ranges {
+                    assert!(start <= covered && end > covered);
+                    assert!(text.is_char_boundary(start) && text.is_char_boundary(end));
+                    assert!(text[start..end].chars().count() <= 800);
+                    covered = end;
+                }
+                assert_eq!(covered, text.len(), "complete {kind} coverage in {slot}");
+            }
+        }
+
+        let mut retained = storage.load_all_embeddings_raw()?;
+        retained.retain(|(_, kind, _)| kind != "like");
+        retained.sort();
+        storage.store_likes(&[Like {
+            tweet_id: "shared".to_string(),
+            full_text: Some("short replacement content".to_string()),
+            expanded_url: None,
+        }])?;
+        // Shrinking one type must remove every obsolete tail in all slots,
+        // while preserving the colliding DM and all other typed documents.
+        assert!(
+            storage
+                .load_all_embeddings_raw()?
+                .iter()
+                .all(|(_, kind, _)| kind != "like")
+        );
+        generate_all_slots(&storage)?;
+        let mut after = storage.load_all_embeddings_raw()?;
+        assert_eq!(after.iter().filter(|(_, kind, _)| kind == "like").count(), 3);
+        after.retain(|(_, kind, _)| kind != "like");
+        after.sort();
+        assert_eq!(after, retained);
+        Ok(())
+    }
+}
+
 // =============================================================================
 // Hash Embedder Pipeline Tests (CI-runnable, no model downloads)
 // =============================================================================

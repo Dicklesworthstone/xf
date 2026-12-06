@@ -3222,16 +3222,17 @@ impl Storage {
     pub(crate) fn document_chunks_match(
         &self,
         doc_id: &str,
+        doc_type: &str,
         model_id: &str,
         chunks: &[(std::ops::Range<usize>, [u8; 32])],
         dimension: usize,
     ) -> Result<bool> {
         let mut stmt = self.conn.prepare(
             "SELECT chunk_index,chunk_start,chunk_end,content_hash,length(embedding)
-             FROM embeddings WHERE doc_id=? AND doc_type='tweet' AND model_id=?
+             FROM embeddings WHERE doc_id=? AND doc_type=? AND model_id=?
              ORDER BY chunk_index",
         )?;
-        let mut rows = stmt.query(params![doc_id, model_id])?;
+        let mut rows = stmt.query(params![doc_id, doc_type, model_id])?;
         for (index, (range, hash)) in chunks.iter().enumerate() {
             let Some(row) = rows.next()? else {
                 return Ok(false);
@@ -3248,11 +3249,12 @@ impl Storage {
         Ok(rows.next()?.is_none())
     }
 
-    /// Replace a post's complete chunk set atomically, removing stale tails on edits.
+    /// Replace a typed document's complete chunk set atomically, removing stale tails on edits.
     /// Inference must finish successfully before this method is called.
     pub(crate) fn store_document_chunks(
         &self,
         doc_id: &str,
+        doc_type: &str,
         model_id: &str,
         chunks: &[(std::ops::Range<usize>, [u8; 32])],
         embeddings: &[Vec<f32>],
@@ -3260,14 +3262,14 @@ impl Storage {
         anyhow::ensure!(chunks.len() == embeddings.len(), "missing chunk embeddings");
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "DELETE FROM embeddings WHERE doc_id=? AND doc_type='tweet' AND model_id=?",
-            params![doc_id, model_id],
+            "DELETE FROM embeddings WHERE doc_id=? AND doc_type=? AND model_id=?",
+            params![doc_id, doc_type, model_id],
         )?;
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO embeddings
                  (doc_id,doc_type,model_id,chunk_index,chunk_start,chunk_end,content_hash,embedding,created_at)
-                 VALUES (?,'tweet',?,?,?,?,?,?,?)",
+                 VALUES (?,?,?,?,?,?,?,?,?)",
             )?;
             let now = Utc::now().to_rfc3339();
             for (index, ((range, hash), embedding)) in chunks.iter().zip(embeddings).enumerate() {
@@ -3277,6 +3279,7 @@ impl Storage {
                     .collect();
                 stmt.execute(params![
                     doc_id,
+                    doc_type,
                     model_id,
                     i64::try_from(index)?,
                     i64::try_from(range.start)?,
@@ -5892,7 +5895,7 @@ mod tests {
             Some(vec![1.0, 0.0])
         );
         let chunks = vec![(0..800, [1; 32]), (640..900, [2; 32])];
-        assert!(!storage.document_chunks_match("post", "default", &chunks, 2)?);
+        assert!(!storage.document_chunks_match("post", "tweet", "default", &chunks, 2)?);
         storage.conn.execute_batch(
             "CREATE TRIGGER reject_second_chunk BEFORE INSERT ON embeddings
              WHEN NEW.chunk_index = 1 BEGIN SELECT RAISE(ABORT,'test storage failure'); END;",
@@ -5901,6 +5904,7 @@ mod tests {
             storage
                 .store_document_chunks(
                     "post",
+                    "tweet",
                     "default",
                     &chunks,
                     &[vec![0.0, 1.0], vec![0.5, 0.5]]
@@ -6242,6 +6246,7 @@ mod tests {
         let chunks = [(0..5, [1; 32]), (3..10, [2; 32])];
         storage.store_document_chunks(
             "post",
+            "tweet",
             "default",
             &chunks,
             &[vec![1.0, 0.0], vec![0.0, 1.0]],
@@ -6254,10 +6259,11 @@ mod tests {
             assert!(
                 stage
                     .storage()
-                    .document_chunks_match("post", "default", &chunks, 2)?
+                    .document_chunks_match("post", "tweet", "default", &chunks, 2)?
             );
             stage.storage().store_document_chunks(
                 "post",
+                "tweet",
                 "default",
                 &[(0..4, [3; 32])],
                 &[vec![-1.0, 0.0]],
@@ -6275,7 +6281,7 @@ mod tests {
             storage.load_all_embeddings_raw_filtered(Some("default"))?,
             before
         );
-        assert!(storage.document_chunks_match("post", "default", &chunks, 2)?);
+        assert!(storage.document_chunks_match("post", "tweet", "default", &chunks, 2)?);
         assert_eq!(
             storage.get_embedding_model("default")?.as_deref(),
             Some("old-model")
@@ -6298,12 +6304,13 @@ mod tests {
         let chunks = [(0..7, [4; 32]), (5..12, [5; 32])];
         stage.storage().store_document_chunks(
             "replacement",
+            "tweet",
             "default",
             &chunks,
             &[vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0]],
         )?;
         storage.publish_embedding_slot(stage, "default", "new-model")?;
-        assert!(storage.document_chunks_match("replacement", "default", &chunks, 3)?);
+        assert!(storage.document_chunks_match("replacement", "tweet", "default", &chunks, 3)?);
         assert_eq!(storage.embedding_count_for_model("default")?, 2);
         assert_eq!(
             storage.get_embedding_model("default")?.as_deref(),
@@ -6459,7 +6466,13 @@ mod tests {
             None,
         )])?;
         assert!(generations.insert(storage.get_embedding_generation("default")?.unwrap()));
-        storage.store_document_chunks("doc", "default", &[(0..3, [1; 32])], &[vec![0.0, 1.0]])?;
+        storage.store_document_chunks(
+            "doc",
+            "tweet",
+            "default",
+            &[(0..3, [1; 32])],
+            &[vec![0.0, 1.0]],
+        )?;
         assert!(generations.insert(storage.get_embedding_generation("default")?.unwrap()));
         storage.set_embedding_model("default", "first-model")?;
         assert!(generations.insert(storage.get_embedding_generation("default")?.unwrap()));
@@ -6503,6 +6516,7 @@ mod tests {
         for slot in slots {
             storage.store_document_chunks(
                 "shared",
+                "tweet",
                 slot,
                 &[(0..8, [1; 32]), (8..13, [2; 32])],
                 &[vec![1.0, 0.0], vec![0.0, 1.0]],
@@ -6599,7 +6613,13 @@ mod tests {
         ] {
             for (id, kind) in documents {
                 for slot in slots {
-                    storage.store_embedding_with_model(id, kind, &[1.0, 0.0], None, slot)?;
+                    storage.store_document_chunks(
+                        id,
+                        kind,
+                        slot,
+                        &[(0..8, [1; 32]), (6..16, [2; 32])],
+                        &[vec![1.0, 0.0], vec![0.0, 1.0]],
+                    )?;
                 }
             }
             if previous.is_some_and(|text| !text.is_empty()) {
@@ -6611,7 +6631,7 @@ mod tests {
                     persist(&mut storage, kind, previous)?;
                 }
                 for (slot, generation) in slots.into_iter().zip(unchanged) {
-                    assert_eq!(storage.embedding_count_for_model(slot)?, 4);
+                    assert_eq!(storage.embedding_count_for_model(slot)?, 8);
                     assert_eq!(storage.get_embedding_generation(slot)?, generation);
                 }
             }
@@ -6623,7 +6643,7 @@ mod tests {
                 persist(&mut storage, kind, replacement)?;
                 for (slot, generation) in slots.into_iter().zip(before) {
                     let remaining = storage.load_all_embeddings_filtered(Some(slot))?;
-                    assert_eq!(remaining.len(), documents.len() - position - 1);
+                    assert_eq!(remaining.len(), 2 * (documents.len() - position - 1));
                     assert!(remaining.iter().all(|(remaining_id, remaining_kind, _)| {
                         remaining_id != id || remaining_kind != kind
                     }));
@@ -6643,7 +6663,7 @@ mod tests {
                     for slot in slots {
                         assert_eq!(
                             storage.embedding_count_for_model(slot)?,
-                            i64::try_from(documents.len() - position - 1)?
+                            i64::try_from(2 * (documents.len() - position - 1))?
                         );
                     }
                 }

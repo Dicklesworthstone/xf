@@ -526,9 +526,15 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
         let mut candidates: Vec<(String, &'static str, String, [u8; 32])> = Vec::new();
 
         for (doc_id, text, doc_type) in chunk {
-            if *doc_type == "tweet" {
-                stored_count +=
-                    embed_post_chunks(staged_storage, embedder, doc_id, text, "default")?;
+            if document_needs_chunks(embedder, doc_id, doc_type, text)? {
+                stored_count += embed_document_chunks(
+                    staged_storage,
+                    embedder,
+                    doc_id,
+                    doc_type,
+                    text,
+                    "default",
+                )?;
                 if let Some(ref pb) = pb {
                     pb.inc(1);
                 }
@@ -729,18 +735,41 @@ pub(crate) fn stored_model_matches_target(
     Ok(true)
 }
 
-/// Index every byte of a post through overlapping, model-bounded windows.
-/// Fail closed on inference errors so an incomplete chunk set cannot replace a post.
-pub(crate) fn embed_post_chunks(
+/// Keep the batch path for short messages, but never let canonicalization or
+/// model truncation discard the tail of a long document of any archive type.
+pub(crate) fn document_needs_chunks(
+    embedder: &dyn crate::embedder::Embedder,
+    doc_id: &str,
+    doc_type: &str,
+    text: &str,
+) -> Result<bool> {
+    if doc_type == "tweet" {
+        return Ok(true);
+    }
+    if text.trim().is_empty() {
+        return Ok(false);
+    }
+    let ranges = embedder
+        .document_chunks(text)
+        .map_err(|e| anyhow::anyhow!("Cannot chunk {doc_type} document {doc_id}: {e}"))?;
+    Ok(ranges.len() > 1)
+}
+
+/// Index every byte of a typed document through overlapping, model-bounded
+/// windows. Keep the original document identity so ranking and hydration can
+/// return one complete source record, even when many windows match.
+/// Fail closed on inference errors so incomplete chunks cannot replace a document.
+pub(crate) fn embed_document_chunks(
     storage: &Storage,
     embedder: &dyn crate::embedder::Embedder,
     doc_id: &str,
+    doc_type: &str,
     text: &str,
     model_id: &str,
 ) -> Result<usize> {
     let ranges = embedder
         .document_chunks(text)
-        .map_err(|e| anyhow::anyhow!("Cannot chunk post {doc_id}: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("Cannot chunk {doc_type} document {doc_id}: {e}"))?;
     let chunks: Vec<_> = ranges
         .iter()
         .map(|range| {
@@ -753,7 +782,13 @@ pub(crate) fn embed_post_chunks(
     let model_name = crate::model_registry::ModelRegistry::canonical_name(embedder.model_name())
         .unwrap_or_else(|| embedder.model_name());
     if storage.get_embedding_model(model_id)?.as_deref() == Some(model_name)
-        && storage.document_chunks_match(doc_id, model_id, &chunks, embedder.dimension())?
+        && storage.document_chunks_match(
+            doc_id,
+            doc_type,
+            model_id,
+            &chunks,
+            embedder.dimension(),
+        )?
     {
         return Ok(0);
     }
@@ -762,16 +797,18 @@ pub(crate) fn embed_post_chunks(
         let texts: Vec<_> = batch.iter().map(|range| &text[range.clone()]).collect();
         let batch_embeddings = embedder
             .embed_batch(&texts)
-            .map_err(|e| anyhow::anyhow!("Cannot embed post {doc_id}: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("Cannot embed {doc_type} document {doc_id}: {e}"))?;
         if batch_embeddings.len() != texts.len() {
-            return Err(anyhow::anyhow!("Missing chunk vectors for post {doc_id}").into());
+            return Err(
+                anyhow::anyhow!("Missing chunk vectors for {doc_type} document {doc_id}").into(),
+            );
         }
         embeddings.extend(batch_embeddings);
     }
     for embedding in &embeddings {
         validate_generated_embedding(embedding, embedder.dimension(), doc_id)?;
     }
-    storage.store_document_chunks(doc_id, model_id, &chunks, &embeddings)?;
+    storage.store_document_chunks(doc_id, doc_type, model_id, &chunks, &embeddings)?;
     Ok(chunks.len())
 }
 
@@ -952,9 +989,15 @@ fn generate_embeddings_for_model(
         let mut candidates: Vec<(String, &'static str, String, [u8; 32])> = Vec::new();
 
         for (doc_id, text, doc_type) in chunk {
-            if *doc_type == "tweet" {
-                stored_count +=
-                    embed_post_chunks(staged_storage, embedder, doc_id, text, model_id)?;
+            if document_needs_chunks(embedder, doc_id, doc_type, text)? {
+                stored_count += embed_document_chunks(
+                    staged_storage,
+                    embedder,
+                    doc_id,
+                    doc_type,
+                    text,
+                    model_id,
+                )?;
                 if let Some(ref pb) = pb {
                     pb.inc(1);
                 }
@@ -1221,20 +1264,54 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_chunk_batches_preserve_existing_post_vectors() -> Result<()> {
+    fn incomplete_chunk_batches_preserve_existing_typed_document_vectors() -> Result<()> {
         let storage = Storage::open_memory()?;
         let chunks = [(0..3, [1; 32])];
-        storage.store_document_chunks("post", "default", &chunks, &[vec![1.0, 0.0]])?;
+        let kinds = ["tweet", "like", "dm", "grok", "bookmark"];
+        for kind in kinds {
+            storage.store_document_chunks(
+                "shared",
+                kind,
+                "default",
+                &chunks,
+                &[vec![1.0, 0.0]],
+            )?;
+        }
         let generation = storage.get_embedding_generation("default")?;
         let embedder = FailingEmbedder {
             missing_batch: true,
         };
-        assert!(
-            super::embed_post_chunks(&storage, &embedder, "post", "replacement text", "default")
+        for kind in kinds {
+            assert!(
+                super::embed_document_chunks(
+                    &storage,
+                    &embedder,
+                    "shared",
+                    kind,
+                    "replacement text",
+                    "default",
+                )
                 .is_err()
-        );
-        assert!(storage.document_chunks_match("post", "default", &chunks, 2)?);
+            );
+            assert!(storage.document_chunks_match("shared", kind, "default", &chunks, 2)?);
+        }
+        assert_eq!(storage.embedding_count()?, i64::try_from(kinds.len())?);
         assert_eq!(storage.get_embedding_generation("default")?, generation);
+        Ok(())
+    }
+
+    #[test]
+    fn non_post_chunk_selection_obeys_model_windows_and_skips_blank_text() -> Result<()> {
+        let embedder = HashEmbedder::default();
+        let short = "é".repeat(800);
+        let long = format!("{short}é");
+        let blank = " \t\n".repeat(800);
+        for kind in ["like", "dm", "grok", "bookmark"] {
+            assert!(!super::document_needs_chunks(&embedder, "id", kind, &short)?);
+            assert!(super::document_needs_chunks(&embedder, "id", kind, &long)?);
+            assert!(!super::document_needs_chunks(&embedder, "id", kind, "")?);
+            assert!(!super::document_needs_chunks(&embedder, "id", kind, &blank)?);
+        }
         Ok(())
     }
 
@@ -1269,11 +1346,12 @@ mod tests {
             "opening paragraph ".repeat(250),
             "let middle = 42;\n".repeat(100)
         );
-        let count = super::embed_post_chunks(&storage, &embedder, "post", &text, "default")?;
+        let count =
+            super::embed_document_chunks(&storage, &embedder, "post", "tweet", &text, "default")?;
         assert!(count > 5);
         storage.set_embedding_model("default", "hash-fnv1a-384")?;
         assert_eq!(
-            super::embed_post_chunks(&storage, &embedder, "post", &text, "default")?,
+            super::embed_document_chunks(&storage, &embedder, "post", "tweet", &text, "default")?,
             0
         );
         assert_eq!(storage.embedding_count()?, i64::try_from(count)?);
@@ -1293,10 +1371,21 @@ mod tests {
         );
         // An edit limited to the previously truncated tail must invalidate it.
         let changed = format!("{text} New ending: geothermal energy.");
-        assert!(super::embed_post_chunks(&storage, &embedder, "post", &changed, "default")? > 0);
+        assert!(
+            super::embed_document_chunks(
+                &storage, &embedder, "post", "tweet", &changed, "default",
+            )? > 0
+        );
         // Shortening a post removes all its obsolete chunk vectors.
         assert_eq!(
-            super::embed_post_chunks(&storage, &embedder, "post", "short edited post", "default")?,
+            super::embed_document_chunks(
+                &storage,
+                &embedder,
+                "post",
+                "tweet",
+                "short edited post",
+                "default",
+            )?,
             1
         );
         assert_eq!(storage.embedding_count()?, 1);

@@ -452,8 +452,15 @@ impl EmbeddingPass<'_> {
                 if idx % store_batch_size == 0 && !storage.embedding_job_is_running(job_id)? {
                     return Ok(());
                 }
-                if *doc_type == "tweet" {
-                    crate::embed_post_chunks(staged_storage, embedder, doc_id, text, model_id)?;
+                if crate::document_needs_chunks(embedder, doc_id, doc_type, text)? {
+                    crate::embed_document_chunks(
+                        staged_storage,
+                        embedder,
+                        doc_id,
+                        doc_type,
+                        text,
+                        model_id,
+                    )?;
                     completed_docs += 1;
                     continue;
                 }
@@ -667,6 +674,74 @@ mod tests {
                 assert_eq!(job.status, crate::storage::EmbeddingJobStatus::Completed);
                 assert_eq!((job.completed_docs, job.total_docs), (0, 0));
                 assert_eq!(storage.embedding_count_for_model(&job.model_id)?, 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_chunks_long_non_post_documents_in_each_slot() -> anyhow::Result<()> {
+        use crate::embedder::Embedder;
+        use crate::hash_embedder::HashEmbedder;
+        use crate::model::{GrokMessage, Like};
+        use crate::storage::EmbeddingJobStatus;
+        use crate::vector::{VectorIndex, vector_index_filename};
+
+        let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("archive.db");
+        let mut storage = Storage::open(&db_path)?;
+        let tail = "orbital telescope spectroscopy";
+        let text = format!(
+            "{} {}",
+            "ordinary introduction ".repeat(200),
+            format!("{tail} ").repeat(12)
+        );
+        storage.store_grok_messages(&[GrokMessage {
+            chat_id: "chat_with_underscores".to_string(),
+            message: text.clone(),
+            sender: "grok_assistant".to_string(),
+            created_at: chrono::DateTime::UNIX_EPOCH,
+            grok_mode: None,
+        }])?;
+        storage.store_likes(&[Like {
+            tweet_id: "short-like".to_string(),
+            full_text: Some("ordinary short document".to_string()),
+            expanded_url: None,
+        }])?;
+        let embedder = HashEmbedder::default();
+        let query = embedder.embed(tail)?;
+        let legacy = embedder.embed(&crate::canonicalize::canonicalize_for_embedding(&text))?;
+        let legacy_score = crate::embedder::dot_product(&query, &legacy);
+
+        for two_tier in [false, true] {
+            let slots: &[&str] = if two_tier {
+                &["fast", "quality"]
+            } else {
+                &["default"]
+            };
+            let config = EmbeddingJobConfig {
+                db_path: db_path.clone(),
+                index_path: directory.path().join("index"),
+                two_tier,
+                fast_model: Some("hash".to_string()),
+                quality_model: Some("hash".to_string()),
+            };
+            let submitted = storage.submit_embedding_jobs(&db_path.to_string_lossy(), slots, 2)?;
+            EmbeddingWorker::process_job(&config, &submitted)?;
+            for job_id in submitted.job_ids {
+                let job = storage.get_embedding_job(job_id)?.unwrap();
+                assert_eq!(job.status, EmbeddingJobStatus::Completed);
+                assert_eq!((job.completed_docs, job.total_docs), (2, 2));
+                assert!(storage.embedding_count_for_model(&job.model_id)? > 2);
+                let vectors = VectorIndex::load_named(
+                    &config.index_path,
+                    vector_index_filename(&job.model_id)?,
+                )?
+                .unwrap();
+                let hits = vectors.search_top_k(&query, 10, Some(&["grok"]));
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].doc_id, "chat_with_underscores_0_0_grok_assistant");
+                assert!(hits[0].score > legacy_score);
             }
         }
         Ok(())

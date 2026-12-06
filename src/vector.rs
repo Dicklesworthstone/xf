@@ -1433,7 +1433,7 @@ mod tests {
         let ranges: Vec<_> = (0..20).map(|i| (i..i + 1, [0; 32])).collect();
         let mut vectors = vec![vec![0.9, 0.1]; 20];
         vectors[19] = vec![1.0, 0.0]; // Best match is in the last chunk.
-        storage.store_document_chunks("long", "default", &ranges, &vectors)?;
+        storage.store_document_chunks("long", "tweet", "default", &ranges, &vectors)?;
         storage.store_embedding("other", "tweet", &[0.8, 0.2], None)?;
         storage.store_embedding("long", "like", &[0.7, 0.3], None)?;
         let dir = tempfile::tempdir()?;
