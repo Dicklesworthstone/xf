@@ -364,7 +364,7 @@ pub fn render_repl_help(output: &Output) {
         println!("  :history    - Show search history");
         println!("  :status     - Show archive and index status");
         println!("  :clear      - Clear screen");
-        println!("  :limit N    - Set result limit");
+        println!("  :limit N    - Set results per page");
         println!("  :type TYPE  - Filter by type (tweet|like|dm|grok|bookmark)");
         println!("  :quit       - Exit REPL");
         println!();
@@ -399,7 +399,7 @@ pub fn render_repl_help(output: &Output) {
             (":history", "Show search history"),
             (":status", "Show archive and index status"),
             (":clear", "Clear screen"),
-            (":limit <n>", "Set result limit"),
+            (":limit <n>", "Set results per page"),
             (
                 ":type <type>",
                 "Filter by doc type (tweet|like|dm|grok|bookmark)",
@@ -428,7 +428,7 @@ pub fn render_repl_help(output: &Output) {
             (":history", "Show search history"),
             (":status", "Show archive and index status"),
             (":clear", "Clear screen"),
-            (":limit <n>", "Set result limit"),
+            (":limit <n>", "Set results per page"),
             (
                 ":type <type>",
                 "Filter by doc type (tweet|like|dm|grok|bookmark)",
@@ -494,6 +494,8 @@ pub struct ReplSession {
     prompt_context: PromptContext,
     /// Current offset for pagination
     current_offset: usize,
+    /// End of the last displayed page, independent of the next page's size.
+    next_offset: usize,
     /// Page size for results
     page_size: usize,
     /// Custom prompt string
@@ -957,6 +959,10 @@ impl Helper for XfCompleter {}
 ///
 /// Returns an error if readline setup, history persistence, or command execution fails.
 pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConfig) -> Result<()> {
+    anyhow::ensure!(
+        repl_config.page_size > 0,
+        "Page size must be greater than 0."
+    );
     let rl_config = Config::builder()
         .history_ignore_space(true)
         .history_ignore_dups(true)?
@@ -1000,6 +1006,7 @@ pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConf
         history_path,
         prompt_context: PromptContext::Normal,
         current_offset: 0,
+        next_offset: 0,
         page_size: repl_config.page_size,
         prompt_str: repl_config.prompt,
         last_selected: None,
@@ -1200,7 +1207,7 @@ impl ReplSession {
                 }
                 self.page_size = limit;
                 println!(
-                    "Result limit set to {}",
+                    "Results per page set to {}",
                     format_number_usize(limit).cyan().bold()
                 );
             }
@@ -1308,11 +1315,22 @@ impl ReplSession {
         let type_filter_copy = self.type_filter;
         let doc_types_slice = type_filter_copy.as_ref().map(std::slice::from_ref);
 
+        // Cache one complete ranking for this query. Growing the candidate set
+        // on `more` would reorder hybrid RRF results and could skip or repeat
+        // documents. Refinement, export, and numbered references use this same
+        // snapshot, including matches beyond the first displayed page.
         let lexical_results = match self.search_mode {
-            SearchMode::Lexical | SearchMode::Hybrid => self.search.as_ref().map_or_else(
-                || self.storage.search_fts(query, doc_types_slice, 100),
-                |engine| engine.search(query, doc_types_slice, 100),
-            )?,
+            SearchMode::Lexical | SearchMode::Hybrid => {
+                if let Some(engine) = &self.search {
+                    let limit = usize::try_from(engine.doc_count())
+                        .context("Too many indexed documents for this platform")?;
+                    engine.search(query, doc_types_slice, limit)?
+                } else {
+                    let limit = usize::try_from(self.storage.indexable_document_count()?)
+                        .context("Invalid searchable document count")?;
+                    self.storage.search_fts(query, doc_types_slice, limit)?
+                }
+            }
             SearchMode::Semantic => Vec::new(),
         };
 
@@ -1334,6 +1352,7 @@ impl ReplSession {
         self.last_results = results;
         self.last_query = Some(query.to_string());
         self.current_offset = 0;
+        self.next_offset = self.page_size.min(count);
         self.last_selected = None; // Reset: new search invalidates previous selection
         self.prompt_context = PromptContext::WithResults(count);
 
@@ -1436,7 +1455,7 @@ impl ReplSession {
                             .map(crate::search::DocType::as_str)
                             .collect()
                     });
-                    vector_index.search_top_k(&query_vec, 100, type_strs.as_deref())
+                    vector_index.search_top_k(&query_vec, vector_index.len(), type_strs.as_deref())
                 },
             )
         } else {
@@ -1453,11 +1472,7 @@ impl ReplSession {
                 .iter()
                 .map(|h| crate::search::DocLookup::with_type(&h.doc_id, h.doc_type))
                 .collect();
-            let fetched = if let Some(ref engine) = self.search {
-                engine.get_by_ids(&lookups)?
-            } else {
-                self.storage.get_search_results_by_ids(&lookups)?
-            };
+            let fetched = self.hydrate_search_results(&lookups)?;
             let mut hydrated = Vec::with_capacity(semantic_hits.len());
             for (hit, item) in semantic_hits.into_iter().zip(fetched) {
                 if let Some(mut res) = item {
@@ -1468,43 +1483,50 @@ impl ReplSession {
             return Ok(hydrated);
         }
 
-        let fused = crate::hybrid::rrf_fuse(&lexical_results, &semantic_hits, 100, 0);
-        let mut lexical_map: HashMap<(String, String), &SearchResult> =
-            HashMap::with_capacity(lexical_results.len());
-        for r in &lexical_results {
-            lexical_map.insert((r.id.clone(), r.result_type.to_string()), r);
-        }
+        let result_limit = lexical_results.len().saturating_add(semantic_hits.len());
+        let fused = crate::hybrid::rrf_fuse(&lexical_results, &semantic_hits, result_limit, 0);
         let missing_lookups: Vec<_> = fused
             .iter()
-            .filter(|h| !lexical_map.contains_key(&(h.doc_id.to_string(), h.doc_type.to_string())))
+            .filter(|hit| hit.lexical_rank.is_none())
             .map(|h| crate::search::DocLookup::with_type(h.doc_id, h.doc_type))
             .collect();
-        let fetched = if missing_lookups.is_empty() {
-            Vec::new()
-        } else if let Some(ref engine) = self.search {
-            engine.get_by_ids(&missing_lookups)?
-        } else {
-            self.storage.get_search_results_by_ids(&missing_lookups)?
-        };
-        let mut fetched_map: HashMap<(String, String), SearchResult> = HashMap::new();
-        for (lookup, res) in missing_lookups.iter().zip(fetched) {
-            if let (Some(dt), Some(r)) = (lookup.doc_type, res) {
-                fetched_map.insert((lookup.id.to_string(), dt.to_string()), r);
-            }
-        }
-        let mut out = Vec::with_capacity(fused.len());
-        for hit in fused {
-            let key = (hit.doc_id.to_string(), hit.doc_type.to_string());
-            if let Some(&existing) = lexical_map.get(&key) {
-                let mut r = existing.clone();
-                r.score = hit.score;
-                out.push(r);
-            } else if let Some(mut r) = fetched_map.remove(&key) {
-                r.score = hit.score;
-                out.push(r);
+        let mut fetched = self.hydrate_search_results(&missing_lookups)?.into_iter();
+        // Keep only ranks and scores before moving the owned lexical rows;
+        // retaining the full snapshot must not clone every matched body.
+        let ranked: Vec<_> = fused
+            .into_iter()
+            .map(|hit| (hit.lexical_rank, hit.score))
+            .collect();
+        let mut lexical_rows: Vec<_> = lexical_results.into_iter().map(Some).collect();
+        let mut out = Vec::with_capacity(ranked.len());
+        for (lexical_rank, score) in ranked {
+            let result = lexical_rank.map_or_else(
+                || fetched.next().flatten(),
+                |rank| lexical_rows[rank].take(),
+            );
+            if let Some(mut result) = result {
+                result.score = score;
+                out.push(result);
             }
         }
         Ok(out)
+    }
+
+    fn hydrate_search_results(
+        &self,
+        lookups: &[crate::search::DocLookup<'_>],
+    ) -> Result<Vec<Option<SearchResult>>> {
+        let mut results = Vec::with_capacity(lookups.len());
+        // Large result snapshots must not become one enormous Boolean query.
+        for batch in lookups.chunks(256) {
+            let fetched = if let Some(engine) = &self.search {
+                engine.get_by_ids(batch)?
+            } else {
+                self.storage.get_search_results_by_ids(batch)?
+            };
+            results.extend(fetched);
+        }
+        Ok(results)
     }
 
     fn format_stats_report(&self) -> Result<String> {
@@ -1827,6 +1849,7 @@ impl ReplSession {
         let count = self.last_results.len();
         debug!(original = original_count, filtered = count, filter = %filter, "Refined results");
         self.current_offset = 0;
+        self.next_offset = self.page_size.min(count);
         self.last_selected = None; // Reset: refine changes indices, invalidating previous selection
         self.prompt_context = PromptContext::WithResults(count);
 
@@ -1848,7 +1871,7 @@ impl ReplSession {
         }
 
         let total = self.last_results.len();
-        let new_offset = self.current_offset + self.page_size;
+        let new_offset = self.next_offset;
 
         if new_offset >= total {
             println!("{}", "No more results.".dimmed());
@@ -1856,11 +1879,12 @@ impl ReplSession {
         }
 
         self.current_offset = new_offset;
+        self.next_offset = new_offset.saturating_add(self.page_size).min(total);
         debug!(offset = new_offset, total, "Showing more results");
 
         print_results(&self.last_results, self.current_offset, self.page_size);
         let start = self.current_offset + 1;
-        let end = (self.current_offset + self.page_size).min(total);
+        let end = self.next_offset;
         println!(
             "{}",
             format!(
@@ -1935,34 +1959,7 @@ impl ReplSession {
             "Exporting results"
         );
 
-        match format {
-            ExportFormat::Json => {
-                let json = serde_json::to_string_pretty(&self.last_results)?;
-                println!("{json}");
-            }
-            ExportFormat::Jsonl => {
-                for r in &self.last_results {
-                    println!("{}", serde_json::to_string(r)?);
-                }
-            }
-            ExportFormat::Csv => {
-                println!("id,type,score,created_at,text");
-                for r in &self.last_results {
-                    let created = r.created_at.to_rfc3339();
-                    // Escape quotes and replace newlines/carriage returns for valid CSV
-                    let text_escaped = csv_escape_text(&r.text);
-                    println!(
-                        "{},{},{:.2},{},\"{}\"",
-                        r.id, r.result_type, r.score, created, text_escaped
-                    );
-                }
-            }
-            ExportFormat::Toon => {
-                let json = serde_json::to_value(&self.last_results)?;
-                println!("{}", toon_rust::encode(json, None));
-            }
-        }
-
+        self.write_export(format, &mut std::io::stdout().lock())?;
         println!(
             "{}",
             format!(
@@ -1971,6 +1968,40 @@ impl ReplSession {
             )
             .dimmed()
         );
+        Ok(())
+    }
+
+    /// Stream the complete snapshot without constructing a second JSON string.
+    fn write_export(&self, format: ExportFormat, writer: &mut impl Write) -> Result<()> {
+        match format {
+            ExportFormat::Json => {
+                serde_json::to_writer_pretty(&mut *writer, &self.last_results)?;
+                writeln!(writer)?;
+            }
+            ExportFormat::Jsonl => {
+                for r in &self.last_results {
+                    serde_json::to_writer(&mut *writer, r)?;
+                    writeln!(writer)?;
+                }
+            }
+            ExportFormat::Csv => {
+                writeln!(writer, "id,type,score,created_at,text")?;
+                for r in &self.last_results {
+                    let created = r.created_at.to_rfc3339();
+                    // Escape quotes and replace newlines/carriage returns for valid CSV
+                    let text_escaped = csv_escape_text(&r.text);
+                    writeln!(
+                        writer,
+                        "{},{},{:.2},{},\"{}\"",
+                        r.id, r.result_type, r.score, created, text_escaped
+                    )?;
+                }
+            }
+            ExportFormat::Toon => {
+                let json = serde_json::to_value(&self.last_results)?;
+                writeln!(writer, "{}", toon_rust::encode(json, None))?;
+            }
+        }
         Ok(())
     }
 }
@@ -2134,7 +2165,9 @@ fn print_results(results: &[SearchResult], offset: usize, page_size: usize) {
         };
         println!("{:>3}. [{}] {}", offset + idx + 1, type_badge, text);
     }
-    let remaining = results.len().saturating_sub(offset + page_size);
+    let remaining = results
+        .len()
+        .saturating_sub(offset.saturating_add(page_size));
     if remaining > 0 {
         println!(
             "{}",
@@ -3685,6 +3718,7 @@ mod tests {
             history_path: None,
             prompt_context: PromptContext::Normal,
             current_offset: 0,
+            next_offset: 0,
             page_size: 10,
             prompt_str: "xf> ".to_string(),
             last_selected: None,
@@ -3748,6 +3782,7 @@ mod tests {
             history_path: None,
             prompt_context: PromptContext::Normal,
             current_offset: 0,
+            next_offset: 0,
             page_size: 10,
             prompt_str: "xf> ".to_string(),
             last_selected: None,
@@ -3766,6 +3801,268 @@ mod tests {
         // Second search reuses the cached vector_index and embedder
         session.run_search("zero copy").unwrap();
         assert_eq!(session.last_results.len(), 1);
+    }
+
+    fn pagination_test_session(with_index: bool) -> Result<ReplSession> {
+        use crate::embedder::Embedder;
+
+        let mut storage = Storage::open_memory()?;
+        let mut tweets: Vec<_> = (0..260)
+            .map(|index| {
+                sample_stats_tweet(
+                    &format!("tweet-{index:04}"),
+                    "2025-01-01T00:00:00Z",
+                    "paginationneedle searchable post",
+                    0,
+                    0,
+                    &[],
+                    &[],
+                )
+            })
+            .collect();
+        tweets[259].full_text = "paginationneedle searchable post tailtarget".into();
+        tweets[259].created_at = "2026-01-01T00:00:00Z".parse()?;
+        tweets[259].in_reply_to_status_id = Some("parent".into());
+        tweets.push(sample_stats_tweet(
+            "semantic-only",
+            "2025-01-01T00:00:00Z",
+            "A document found only by vector retrieval",
+            0,
+            0,
+            &[],
+            &[],
+        ));
+        storage.store_tweets(&tweets)?;
+        let likes: Vec<_> = (0..5)
+            .map(|index| crate::model::Like {
+                tweet_id: format!("tweet-{index:04}"),
+                full_text: Some("paginationneedle liked content".into()),
+                expanded_url: None,
+            })
+            .collect();
+        storage.store_likes(&likes)?;
+
+        // Equal query scores make the vector ordering deterministic. This
+        // fixture exercises pagination and type identity, not model quality.
+        let embedder = crate::hash_embedder::HashEmbedder::default();
+        let vector = embedder.embed("paginationneedle")?;
+        let embeddings: Vec<_> = tweets
+            .iter()
+            .map(|tweet| (tweet.id.clone(), "tweet".into(), vector.clone(), None))
+            .chain(
+                likes
+                    .iter()
+                    .map(|like| (like.tweet_id.clone(), "like".into(), vector.clone(), None)),
+            )
+            .collect();
+        storage.store_embeddings_batch_with_model(&embeddings, "default")?;
+        storage.set_embedding_model("default", embedder.model_name())?;
+
+        let search = if with_index {
+            let search = SearchEngine::open_memory()?;
+            let mut writer = search.writer(15_000_000)?;
+            search.index_tweets(&mut writer, &tweets)?;
+            search.index_likes(&mut writer, &likes)?;
+            writer.commit()?;
+            drop(writer);
+            Some(search)
+        } else {
+            None
+        };
+        let mut session = make_stats_test_session(storage);
+        session.search = search;
+        session.page_size = 17;
+        Ok(session)
+    }
+
+    fn result_keys(results: &[SearchResult]) -> Vec<(String, crate::SearchResultType)> {
+        results
+            .iter()
+            .map(|result| (result.id.clone(), result.result_type))
+            .collect()
+    }
+
+    #[test]
+    fn repl_paginates_complete_rankings_without_skipping_after_limit_changes() -> Result<()> {
+        for with_index in [false, true] {
+            let mut session = pagination_test_session(with_index)?;
+            for mode in [
+                SearchMode::Lexical,
+                SearchMode::Semantic,
+                SearchMode::Hybrid,
+            ] {
+                session.search_mode = mode;
+                session.page_size = 17;
+                session.run_search("paginationneedle")?;
+                let expected_count = if mode == SearchMode::Lexical {
+                    265
+                } else {
+                    266
+                };
+                assert_eq!(session.last_results.len(), expected_count, "{mode}");
+                assert_eq!(
+                    session.history_entries.last().unwrap().result_count,
+                    expected_count
+                );
+                let ranking = result_keys(&session.last_results);
+                assert!(ranking.contains(&("tweet-0000".into(), crate::SearchResultType::Tweet)));
+                assert!(ranking.contains(&("tweet-0000".into(), crate::SearchResultType::Like)));
+                assert!(ranking.contains(&("tweet-0259".into(), crate::SearchResultType::Tweet)));
+                let mut displayed = result_keys(&session.last_results[..session.next_offset]);
+                assert!(session.execute_single(":limit 0").is_err());
+                assert_eq!(session.next_offset, 17);
+
+                session.execute_single(":limit 113")?;
+                session.run_more()?;
+                assert_eq!((session.current_offset, session.next_offset), (17, 130));
+                displayed.extend(result_keys(
+                    &session.last_results[session.current_offset..session.next_offset],
+                ));
+
+                session.execute_single(":limit 7")?;
+                session.run_more()?;
+                assert_eq!((session.current_offset, session.next_offset), (130, 137));
+                displayed.extend(result_keys(
+                    &session.last_results[session.current_offset..session.next_offset],
+                ));
+
+                session.execute_single(&format!(":limit {}", usize::MAX))?;
+                session.run_more()?;
+                assert_eq!(session.current_offset, 137);
+                assert_eq!(session.next_offset, expected_count);
+                displayed.extend(result_keys(
+                    &session.last_results[session.current_offset..session.next_offset],
+                ));
+                assert_eq!(displayed, ranking, "{mode}, Tantivy={with_index}");
+                session.run_more()?;
+                assert_eq!(session.current_offset, 137);
+
+                // Page size never changes the candidate universe or hybrid ranking.
+                session.page_size = 150;
+                session.run_search("paginationneedle")?;
+                assert_eq!(result_keys(&session.last_results), ranking);
+                assert_eq!(session.next_offset, 150);
+                assert_eq!(
+                    session.substitute_vars("$260"),
+                    session.last_results[259].id
+                );
+                session.run_show(260)?;
+                assert_eq!(session.last_selected, Some(259));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repl_refines_the_full_snapshot_and_keeps_type_filters_on_every_page() -> Result<()> {
+        for with_index in [false, true] {
+            let mut session = pagination_test_session(with_index)?;
+            for mode in [
+                SearchMode::Lexical,
+                SearchMode::Semantic,
+                SearchMode::Hybrid,
+            ] {
+                session.search_mode = mode;
+                session.type_filter = Some(crate::search::DocType::Tweet);
+                session.page_size = 11;
+                session.run_search("paginationneedle")?;
+                assert!(session.last_results.len() > 100);
+                assert!(
+                    session
+                        .last_results
+                        .iter()
+                        .all(|result| { result.result_type == crate::SearchResultType::Tweet })
+                );
+                let target_rank = session
+                    .last_results
+                    .iter()
+                    .position(|result| result.id == "tweet-0259")
+                    .unwrap();
+                assert!(
+                    target_rank >= 100,
+                    "Target must expose the old cap ({mode})"
+                );
+                session.run_more()?;
+                session.run_show(1)?;
+                session.run_refine(
+                    "tailtarget --types tweet --since 2026-01-01T00:00:00Z --replies-only",
+                )?;
+                assert_eq!(session.last_results.len(), 1);
+                assert_eq!(session.last_results[0].id, "tweet-0259");
+                assert_eq!((session.current_offset, session.next_offset), (0, 1));
+                assert_eq!(session.last_selected, None);
+                assert_eq!(session.substitute_vars("$*"), "tweet-0259");
+                session.run_more()?;
+                assert_eq!(session.current_offset, 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repl_exports_all_matches_before_pagination_and_only_refined_matches_afterward() -> Result<()>
+    {
+        for with_index in [false, true] {
+            let mut session = pagination_test_session(with_index)?;
+            for mode in [
+                SearchMode::Lexical,
+                SearchMode::Semantic,
+                SearchMode::Hybrid,
+            ] {
+                session.search_mode = mode;
+                session.run_search("paginationneedle")?;
+                let expected_count = if mode == SearchMode::Lexical {
+                    265
+                } else {
+                    266
+                };
+                let mut json = Vec::new();
+                session.write_export(ExportFormat::Json, &mut json)?;
+                let exported: Vec<SearchResult> = serde_json::from_slice(&json)?;
+                assert_eq!(exported.len(), expected_count);
+                assert_eq!(result_keys(&exported), result_keys(&session.last_results));
+
+                let mut jsonl = Vec::new();
+                session.write_export(ExportFormat::Jsonl, &mut jsonl)?;
+                let exported: Vec<SearchResult> = String::from_utf8(jsonl)?
+                    .lines()
+                    .map(serde_json::from_str)
+                    .collect::<serde_json::Result<_>>()?;
+                assert_eq!(exported.len(), expected_count);
+                assert_eq!(result_keys(&exported), result_keys(&session.last_results));
+
+                let mut csv = Vec::new();
+                session.write_export(ExportFormat::Csv, &mut csv)?;
+                let csv = String::from_utf8(csv)?;
+                assert_eq!(csv.lines().count(), expected_count + 1);
+                assert!(csv.starts_with("id,type,score,created_at,text\n"));
+                assert!(csv.contains("tweet-0259,tweet,"));
+
+                session.run_refine("tailtarget --types tweet")?;
+                let mut refined = Vec::new();
+                session.write_export(ExportFormat::Json, &mut refined)?;
+                let exported: Vec<SearchResult> = serde_json::from_slice(&refined)?;
+                assert_eq!(exported.len(), 1);
+                assert_eq!(exported[0].id, "tweet-0259");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repl_rejects_zero_page_size_before_opening_the_terminal() -> Result<()> {
+        let config = ReplConfig {
+            page_size: 0,
+            no_history: true,
+            ..ReplConfig::default()
+        };
+        let error = run(Storage::open_memory()?, None, config).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Page size must be greater than 0")
+        );
+        Ok(())
     }
 
     #[test]
@@ -4178,6 +4475,7 @@ mod tests {
             history_path: None,
             prompt_context: PromptContext::Normal,
             current_offset: 0,
+            next_offset: 0,
             page_size: 10,
             prompt_str: "xf> ".to_string(),
             last_selected: None,
