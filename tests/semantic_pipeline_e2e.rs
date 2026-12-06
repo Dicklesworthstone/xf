@@ -225,7 +225,10 @@ mod long_archive_documents {
         );
         generate_all_slots(&storage)?;
         let mut after = storage.load_all_embeddings_raw()?;
-        assert_eq!(after.iter().filter(|(_, kind, _)| kind == "like").count(), 3);
+        assert_eq!(
+            after.iter().filter(|(_, kind, _)| kind == "like").count(),
+            3
+        );
         after.retain(|(_, kind, _)| kind != "like");
         after.sort();
         assert_eq!(after, retained);

@@ -1170,14 +1170,14 @@ impl ReplSession {
                 clear_screen(&output);
             }
             Command::Status => {
-                self.refresh_lexical_index()?;
+                let index_current = self.refresh_lexical_index()?;
                 let output = Output::new_tty();
                 let theme = Theme::for_terminal();
                 let archive_name = self.storage.get_archive_info().ok().flatten().map_or_else(
                     || PathBuf::from("archive"),
                     |info| PathBuf::from(format!("@{}", info.username)),
                 );
-                let doc_count = self.search.as_ref().map_or_else(
+                let doc_count = self.search.as_ref().filter(|_| index_current).map_or_else(
                     || {
                         self.storage.get_stats().map_or(0, |s| {
                             usize::try_from(
@@ -1192,8 +1192,10 @@ impl ReplSession {
                     },
                     |se| usize::try_from(se.doc_count()).unwrap_or(0),
                 );
-                let index_status = if self.search.is_some() {
+                let index_status = if index_current {
                     IndexStatus::Ready
+                } else if self.search.is_some() {
+                    IndexStatus::Stale
                 } else {
                     IndexStatus::Missing
                 };
@@ -1310,7 +1312,10 @@ impl ReplSession {
     }
 
     fn run_search(&mut self, query: &str) -> Result<()> {
-        self.refresh_lexical_index()?;
+        // Capture the source before checking the index so a concurrent import
+        // cannot publish a snapshot assembled from different archive versions.
+        let source_generation = self.storage.lexical_generation()?;
+        let index_current = self.refresh_lexical_index()?;
         let start = std::time::Instant::now();
         let type_filter_copy = self.type_filter;
         let doc_types_slice = type_filter_copy.as_ref().map(std::slice::from_ref);
@@ -1321,7 +1326,7 @@ impl ReplSession {
         // snapshot, including matches beyond the first displayed page.
         let lexical_results = match self.search_mode {
             SearchMode::Lexical | SearchMode::Hybrid => {
-                if let Some(engine) = &self.search {
+                if let Some(engine) = self.search.as_ref().filter(|_| index_current) {
                     let limit = usize::try_from(engine.doc_count())
                         .context("Too many indexed documents for this platform")?;
                     engine.search(query, doc_types_slice, limit)?
@@ -1336,10 +1341,18 @@ impl ReplSession {
 
         let results = match self.search_mode {
             SearchMode::Lexical => lexical_results,
-            SearchMode::Semantic | SearchMode::Hybrid => {
-                self.execute_semantic_or_hybrid(query, doc_types_slice, lexical_results)?
-            }
+            SearchMode::Semantic | SearchMode::Hybrid => self.execute_semantic_or_hybrid(
+                query,
+                doc_types_slice,
+                lexical_results,
+                index_current,
+            )?,
         };
+
+        anyhow::ensure!(
+            self.storage.lexical_generation()? == source_generation,
+            "Archive changed during the search; retry with the current archive"
+        );
 
         let count = results.len();
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -1365,14 +1378,16 @@ impl ReplSession {
         Ok(())
     }
 
-    fn refresh_lexical_index(&self) -> Result<()> {
+    fn refresh_lexical_index(&self) -> Result<bool> {
         if let Some(engine) = &self.search {
             // An interactive session may outlive several archive imports.
-            // Refresh before both retrieval and semantic-hit hydration.
+            // Keep the engine so a later successful reindex can restore it,
+            // but use SQLite for both retrieval and hydration while stale.
             engine.reload()?;
             engine.check_database_account(&self.storage)?;
+            return engine.is_current_for_storage(&self.storage);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn current_semantic_identity(&self) -> Result<(String, Option<String>)> {
@@ -1423,6 +1438,7 @@ impl ReplSession {
         query: &str,
         doc_types_slice: Option<&[crate::search::DocType]>,
         lexical_results: Vec<SearchResult>,
+        index_current: bool,
     ) -> Result<Vec<SearchResult>> {
         let model_id = self.storage.primary_embedding_model_id()?;
         let has_embeddings = self.storage.embedding_count_for_model(&model_id)? > 0;
@@ -1472,7 +1488,7 @@ impl ReplSession {
                 .iter()
                 .map(|h| crate::search::DocLookup::with_type(&h.doc_id, h.doc_type))
                 .collect();
-            let fetched = self.hydrate_search_results(&lookups)?;
+            let fetched = self.hydrate_search_results(&lookups, index_current)?;
             let mut hydrated = Vec::with_capacity(semantic_hits.len());
             for (hit, item) in semantic_hits.into_iter().zip(fetched) {
                 if let Some(mut res) = item {
@@ -1490,7 +1506,9 @@ impl ReplSession {
             .filter(|hit| hit.lexical_rank.is_none())
             .map(|h| crate::search::DocLookup::with_type(h.doc_id, h.doc_type))
             .collect();
-        let mut fetched = self.hydrate_search_results(&missing_lookups)?.into_iter();
+        let mut fetched = self
+            .hydrate_search_results(&missing_lookups, index_current)?
+            .into_iter();
         // Keep only ranks and scores before moving the owned lexical rows;
         // retaining the full snapshot must not clone every matched body.
         let ranked: Vec<_> = fused
@@ -1515,11 +1533,12 @@ impl ReplSession {
     fn hydrate_search_results(
         &self,
         lookups: &[crate::search::DocLookup<'_>],
+        index_current: bool,
     ) -> Result<Vec<Option<SearchResult>>> {
         let mut results = Vec::with_capacity(lookups.len());
         // Large result snapshots must not become one enormous Boolean query.
         for batch in lookups.chunks(256) {
-            let fetched = if let Some(engine) = &self.search {
+            let fetched = if let Some(engine) = self.search.as_ref().filter(|_| index_current) {
                 engine.get_by_ids(batch)?
             } else {
                 self.storage.get_search_results_by_ids(batch)?
@@ -3863,7 +3882,7 @@ mod tests {
             let mut writer = search.writer(15_000_000)?;
             search.index_tweets(&mut writer, &tweets)?;
             search.index_likes(&mut writer, &likes)?;
-            writer.commit()?;
+            search.commit_for_storage(&mut writer, &storage)?;
             drop(writer);
             Some(search)
         } else {
@@ -4358,11 +4377,230 @@ mod tests {
     }
 
     #[test]
+    fn repl_falls_back_from_stale_index_and_recovers_after_reindex() -> Result<()> {
+        use crate::embedder::Embedder;
+
+        let mut storage = Storage::open_memory()?;
+        let original = sample_stats_tweet(
+            "live",
+            "2025-01-01T00:00:00Z",
+            "beforeimport original body",
+            0,
+            0,
+            &[],
+            &[],
+        );
+        storage.store_tweets(std::slice::from_ref(&original))?;
+        let search = SearchEngine::open_memory()?;
+        let mut writer = search.writer(15_000_000)?;
+        search.index_tweets(&mut writer, std::slice::from_ref(&original))?;
+        search.commit_for_storage(&mut writer, &storage)?;
+        drop(writer);
+        let mut session = make_stats_test_session(storage);
+        session.search = Some(search);
+        session.search_mode = SearchMode::Lexical;
+        assert!(session.refresh_lexical_index()?);
+        session.run_search("beforeimport")?;
+        assert_eq!(session.last_results[0].text, original.full_text);
+
+        // Same document count, different body: count equality cannot establish
+        // index currency, and both retrieval and hydration must use SQLite.
+        let revised = crate::model::Tweet {
+            full_text: "afterimport current body".into(),
+            ..original
+        };
+        session
+            .storage
+            .store_tweets(std::slice::from_ref(&revised))?;
+        assert!(!session.refresh_lexical_index()?);
+        session.run_search("beforeimport")?;
+        assert!(session.last_results.is_empty());
+        session.run_search("afterimport")?;
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(session.last_results[0].text, revised.full_text);
+
+        let added = sample_stats_tweet(
+            "added",
+            "2025-01-02T00:00:00Z",
+            "a new document absent from the stale index",
+            0,
+            0,
+            &[],
+            &[],
+        );
+        session.storage.store_tweets(std::slice::from_ref(&added))?;
+        let embedder = crate::hash_embedder::HashEmbedder::default();
+        let vector = embedder.embed("vectorquery")?;
+        for id in ["live", "added", "missing-source"] {
+            session
+                .storage
+                .store_embedding(id, "tweet", &vector, None)?;
+        }
+        session
+            .storage
+            .set_embedding_model("default", embedder.model_name())?;
+        for mode in [SearchMode::Semantic, SearchMode::Hybrid] {
+            session.search_mode = mode;
+            session.run_search("vectorquery")?;
+            assert_eq!(session.last_results.len(), 2, "{mode}");
+            assert!(
+                session
+                    .last_results
+                    .iter()
+                    .any(|result| result.id == "live" && result.text == revised.full_text)
+            );
+            assert!(
+                session
+                    .last_results
+                    .iter()
+                    .any(|result| result.id == "added" && result.text == added.full_text)
+            );
+            assert!(
+                session
+                    .last_results
+                    .iter()
+                    .all(|result| result.id != "missing-source")
+            );
+        }
+
+        // The same retained engine becomes usable after a successful rebuild.
+        let engine = session.search.as_ref().unwrap();
+        let mut writer = engine.writer(15_000_000)?;
+        engine.index_tweets(&mut writer, &[revised, added])?;
+        engine.commit_for_storage(&mut writer, &session.storage)?;
+        drop(writer);
+        assert!(session.refresh_lexical_index()?);
+        assert_eq!(session.search.as_ref().unwrap().doc_count(), 2);
+        for mode in [
+            SearchMode::Lexical,
+            SearchMode::Semantic,
+            SearchMode::Hybrid,
+        ] {
+            session.search_mode = mode;
+            session.run_search("afterimport")?;
+            let live = session
+                .last_results
+                .iter()
+                .find(|result| result.id == "live")
+                .unwrap();
+            assert_eq!(live.text, "afterimport current body", "{mode}");
+            assert!(
+                session
+                    .last_results
+                    .iter()
+                    .all(|result| result.id != "missing-source")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repl_rejects_archive_changes_during_search_without_replacing_snapshot() -> Result<()> {
+        use crate::embedder::{Embedder, EmbedderError, EmbedderResult};
+
+        struct ArchiveChangingEmbedder {
+            database_path: PathBuf,
+            revised: crate::model::Tweet,
+            inner: crate::hash_embedder::HashEmbedder,
+        }
+
+        impl Embedder for ArchiveChangingEmbedder {
+            fn embed(&self, text: &str) -> EmbedderResult<Vec<f32>> {
+                let mut storage = Storage::open(&self.database_path)
+                    .map_err(|error| EmbedderError::Internal(error.to_string()))?;
+                storage
+                    .store_tweets(std::slice::from_ref(&self.revised))
+                    .map_err(|error| EmbedderError::Internal(error.to_string()))?;
+                self.inner.embed(text)
+            }
+
+            fn dimension(&self) -> usize {
+                self.inner.dimension()
+            }
+
+            fn id(&self) -> &str {
+                self.inner.id()
+            }
+
+            fn model_name(&self) -> &str {
+                self.inner.model_name()
+            }
+
+            fn is_semantic(&self) -> bool {
+                self.inner.is_semantic()
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let database_path = temp.path().join("archive.db");
+        let mut storage = Storage::open(&database_path)?;
+        let original = sample_stats_tweet(
+            "live",
+            "2025-01-01T00:00:00Z",
+            "stablequery original body",
+            0,
+            0,
+            &[],
+            &[],
+        );
+        storage.store_tweets(std::slice::from_ref(&original))?;
+        let embedder = crate::hash_embedder::HashEmbedder::default();
+        storage.store_embedding("live", "tweet", &embedder.embed("stablequery")?, None)?;
+        storage.set_embedding_model("default", embedder.model_name())?;
+        let search = SearchEngine::open_memory()?;
+        let mut writer = search.writer(15_000_000)?;
+        search.index_tweets(&mut writer, std::slice::from_ref(&original))?;
+        search.commit_for_storage(&mut writer, &storage)?;
+        drop(writer);
+        let mut session = make_stats_test_session(storage);
+        session.search = Some(search);
+        session.search_mode = SearchMode::Hybrid;
+        session.run_search("stablequery")?;
+        session.last_selected = Some(0);
+        let snapshot = serde_json::to_value(&session.last_results)?;
+        let history_len = session.history_entries.len();
+        let source_generation = session.storage.lexical_generation()?;
+        let semantic_identity = session.current_semantic_identity()?;
+
+        // Changing metadata leaves the embedding generation intact. Only the
+        // archive-generation check can reject the mixed-version query.
+        let revised = crate::model::Tweet {
+            favorite_count: 42,
+            ..original
+        };
+        session.embedder = Some(Box::new(ArchiveChangingEmbedder {
+            database_path,
+            revised,
+            inner: embedder,
+        }));
+        let error = session.run_search("nextquery").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Archive changed during the search")
+        );
+        assert_ne!(session.storage.lexical_generation()?, source_generation);
+        assert_eq!(session.current_semantic_identity()?, semantic_identity);
+        assert_eq!(serde_json::to_value(&session.last_results)?, snapshot);
+        assert_eq!(session.history_entries.len(), history_len);
+        assert_eq!(session.last_query.as_deref(), Some("stablequery"));
+        assert_eq!((session.current_offset, session.next_offset), (0, 1));
+        assert_eq!(session.last_selected, Some(0));
+        assert!(matches!(
+            session.prompt_context,
+            PromptContext::WithResults(1)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn repl_refreshes_committed_documents_before_search_and_hydration() -> Result<()> {
         use crate::embedder::Embedder;
 
+        let temp = tempfile::tempdir()?;
+        let index_path = temp.path().join("index");
         let mut session = make_stats_test_session(Storage::open_memory()?);
-        session.search = Some(SearchEngine::open_memory()?);
+        session.search = Some(SearchEngine::open(&index_path)?);
         session.search_mode = SearchMode::Lexical;
         session.run_search("newlyimported")?;
         assert!(session.last_results.is_empty());
@@ -4377,14 +4615,23 @@ mod tests {
             &[],
         );
         session.storage.store_tweets(std::slice::from_ref(&tweet))?;
-        let engine = session.search.as_ref().unwrap();
+        let engine = SearchEngine::open(&index_path)?;
         let mut writer = engine.writer(15_000_000)?;
         engine.index_tweets(&mut writer, std::slice::from_ref(&tweet))?;
-        writer.commit()?;
+        engine.commit_for_storage(&mut writer, &session.storage)?;
         drop(writer);
-        // The session itself must refresh its reader, without an external reload.
+        // Publication reloads only the separate writer's reader. The session
+        // must refresh its own reader before selecting the Tantivy path.
+        assert_eq!(session.search.as_ref().unwrap().doc_count(), 0);
         session.run_search("newlyimported")?;
         assert_eq!(session.last_results[0].id, "imported");
+        assert!(
+            session
+                .search
+                .as_ref()
+                .unwrap()
+                .is_current_for_storage(&session.storage)?
+        );
 
         let revised = crate::model::Tweet {
             full_text: "updated body".to_string(),
@@ -4393,11 +4640,20 @@ mod tests {
         session
             .storage
             .store_tweets(std::slice::from_ref(&revised))?;
-        let engine = session.search.as_ref().unwrap();
+        let engine = SearchEngine::open(&index_path)?;
         let mut writer = engine.writer(15_000_000)?;
         engine.index_tweets(&mut writer, &[revised])?;
-        writer.commit()?;
+        engine.commit_for_storage(&mut writer, &session.storage)?;
         drop(writer);
+        assert_eq!(
+            session
+                .search
+                .as_ref()
+                .unwrap()
+                .search("newlyimported", None, 1)?[0]
+                .text,
+            "newlyimported text"
+        );
         let embedder = crate::hash_embedder::HashEmbedder::default();
         session
             .storage
@@ -4408,6 +4664,13 @@ mod tests {
         session.search_mode = SearchMode::Semantic;
         session.run_search("query")?;
         assert_eq!(session.last_results[0].text, "updated body");
+        assert!(
+            session
+                .search
+                .as_ref()
+                .unwrap()
+                .is_current_for_storage(&session.storage)?
+        );
         Ok(())
     }
 

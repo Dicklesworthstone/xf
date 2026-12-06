@@ -3450,3 +3450,326 @@ fn force_refuses_unrelated_databases_and_nonempty_index_directories() {
         );
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn test_index_repairs_stale_nonempty_index_from_retained_database() {
+    let (_original, original) = create_minimal_archive();
+    let (_empty, empty) = create_empty_archive();
+    let (_delta, delta) = create_test_archive(
+        Some(
+            r#"window.YTD.tweets.part0 = [{"tweet":{
+                "id_str":"excluded-tweet","created_at":"Wed Jan 08 12:00:00 +0000 2025",
+                "full_text":"excludedmarker"
+            }}]"#,
+        ),
+        Some(
+            r#"window.YTD.like.part0 = [{"like":{
+                "tweetId":"new-like","fullText":"deltalikemarker retained new like"
+            }}]"#,
+        ),
+        None,
+        None,
+        None,
+    );
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    xf_cmd_with_isolated_models(&db, &index)
+        .arg("index")
+        .arg(&original)
+        .arg("--no-embeddings")
+        .assert()
+        .success();
+
+    let search = |query: &str| {
+        let output = xf_cmd_with_isolated_models(&db, &index)
+            .args([
+                "search", query, "--mode", "lexical", "--format", "json", "--quiet",
+            ])
+            .output()
+            .unwrap();
+        parse_search_results(&output)
+    };
+    let keys = |results: Vec<SearchResult>| {
+        results
+            .into_iter()
+            .map(|result| (result.result_type.to_string(), result.id, result.text))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let mut old_query = "Hello";
+    for (archive, marker, count) in [
+        (&empty, "currentalphamarker", 5_i64),
+        (&delta, "currentbetamarker", 6_i64),
+    ] {
+        let replacement = format!("{marker} complete replacement body");
+        {
+            let mut storage = Storage::open(&db).unwrap();
+            let engine = SearchEngine::open(&index).unwrap();
+            assert!(engine.is_current_for_storage(&storage).unwrap());
+            let previous_generation = storage.lexical_generation().unwrap();
+            let mut tweet = storage
+                .get_all_tweets(None)
+                .unwrap()
+                .into_iter()
+                .find(|tweet| tweet.id == "1234567890123456789")
+                .unwrap();
+            // A stale index can also contain records absent from the database.
+            // Recovery must replace its corpus, not just add incoming records.
+            let mut ghost = tweet.clone();
+            ghost.id = "index-only-ghost".to_string();
+            ghost.full_text = "indexonlyghost".to_string();
+            {
+                let mut writer = engine.writer(20_000_000).unwrap();
+                engine.index_tweets(&mut writer, &[ghost]).unwrap();
+                engine.commit_for_storage(&mut writer, &storage).unwrap();
+            }
+            engine.reload().unwrap();
+            assert_eq!(engine.search("indexonlyghost", None, 10).unwrap().len(), 1);
+
+            tweet.full_text.clone_from(&replacement);
+            storage.store_tweets(std::slice::from_ref(&tweet)).unwrap();
+            assert_ne!(storage.lexical_generation().unwrap(), previous_generation);
+            assert!(!engine.is_current_for_storage(&storage).unwrap());
+            assert_eq!(engine.search(old_query, None, 10).unwrap().len(), 1);
+            assert!(engine.search(marker, None, 10).unwrap().is_empty());
+        }
+
+        let fresh = search(marker);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].id, "1234567890123456789");
+        assert_eq!(fresh[0].text, replacement);
+        assert!(search(old_query).is_empty());
+        assert!(search("indexonlyghost").is_empty());
+
+        xf_cmd_with_isolated_models(&db, &index)
+            .arg("index")
+            .arg(archive)
+            .args(["--only", "like", "--no-embeddings"])
+            .assert()
+            .success();
+        let storage = Storage::open(&db).unwrap();
+        let engine = SearchEngine::open(&index).unwrap();
+        assert!(engine.is_current_for_storage(&storage).unwrap());
+        assert_eq!(storage.indexable_document_count().unwrap(), count);
+        assert_eq!(engine.doc_count(), u64::try_from(count).unwrap());
+        assert_eq!(
+            keys(engine.search("", None, 100).unwrap()),
+            keys(storage.search_fts("", None, 100).unwrap())
+        );
+        assert_eq!(
+            engine.search(marker, None, 10).unwrap()[0].text,
+            replacement
+        );
+        for absent in [old_query, "indexonlyghost", "excludedmarker"] {
+            assert!(engine.search(absent, None, 10).unwrap().is_empty());
+        }
+        assert_eq!(search(marker)[0].text, replacement);
+        old_query = marker;
+    }
+    assert_eq!(search("deltalikemarker")[0].id, "new-like");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn test_index_late_write_failure_rolls_back_sources_fts_and_vectors() {
+    let (_original, original) = create_minimal_archive();
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    xf_cmd_with_isolated_models(&db, &index)
+        .arg("index")
+        .arg(&original)
+        .args(["--sync-embeddings", "--model", "hash-fnv1a-384", "--quiet"])
+        .assert()
+        .success();
+
+    let storage = Storage::open(&db).unwrap();
+    assert!(
+        SearchEngine::open(&index)
+            .unwrap()
+            .is_current_for_storage(&storage)
+            .unwrap()
+    );
+    let lexical_generation = storage.lexical_generation().unwrap();
+    let embedding_generation = storage.get_embedding_generation("default").unwrap();
+    let original_tweets = serde_json::to_value(storage.get_all_tweets(None).unwrap()).unwrap();
+    let original_likes = serde_json::to_value(storage.get_all_likes(None).unwrap()).unwrap();
+    let original_metadata = serde_json::to_value(storage.get_archive_info().unwrap()).unwrap();
+    let mut original_vectors = storage.load_all_embeddings_raw().unwrap();
+    original_vectors.sort();
+    assert_eq!(original_vectors.len(), 5);
+    storage
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER reject_like BEFORE INSERT ON likes
+             BEGIN SELECT RAISE(ABORT, 'reject_like'); END;",
+        )
+        .unwrap();
+    drop(storage);
+    let index_metadata = fs::read(index.join("meta.json")).unwrap();
+    let vector_file = fs::read(index.join(xf::vector::VECTOR_INDEX_FILENAME)).unwrap();
+
+    let changed_tweets = SAMPLE_TWEETS.replace("Hello world!", "uncommittedtweetmarker");
+    let changed_likes = SAMPLE_LIKES.replace("Great article", "uncommittedlikemarker");
+    let (_incoming, incoming) = create_test_archive(
+        Some(&changed_tweets),
+        Some(&changed_likes),
+        None,
+        None,
+        None,
+    );
+    fs::write(
+        incoming.join("data/manifest.js"),
+        SAMPLE_MANIFEST.replace("test_user", "renamed_user"),
+    )
+    .unwrap();
+    // Parsing succeeds. The database rejects the later likes write, after the
+    // importer has attempted metadata, tweet, FTS, and vector invalidation edits.
+    xf_cmd_with_isolated_models(&db, &index)
+        .arg("index")
+        .arg(&incoming)
+        .args(["--only", "tweet,like", "--no-embeddings"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("reject_like"));
+
+    let storage = Storage::open(&db).unwrap();
+    assert_eq!(storage.lexical_generation().unwrap(), lexical_generation);
+    assert_eq!(
+        storage.get_embedding_generation("default").unwrap(),
+        embedding_generation
+    );
+    assert_eq!(
+        serde_json::to_value(storage.get_all_tweets(None).unwrap()).unwrap(),
+        original_tweets
+    );
+    assert_eq!(
+        serde_json::to_value(storage.get_all_likes(None).unwrap()).unwrap(),
+        original_likes
+    );
+    assert_eq!(
+        serde_json::to_value(storage.get_archive_info().unwrap()).unwrap(),
+        original_metadata
+    );
+    let mut vectors = storage.load_all_embeddings_raw().unwrap();
+    vectors.sort();
+    assert_eq!(vectors, original_vectors);
+    assert_eq!(
+        storage.search_fts("Hello", None, 10).unwrap()[0].id,
+        "1234567890123456789"
+    );
+    for query in ["uncommittedtweetmarker", "uncommittedlikemarker"] {
+        assert!(storage.search_fts(query, None, 10).unwrap().is_empty());
+        let output = xf_cmd_with_isolated_models(&db, &index)
+            .args([
+                "search", query, "--mode", "lexical", "--format", "json", "--quiet",
+            ])
+            .output()
+            .unwrap();
+        assert!(parse_search_results(&output).is_empty());
+    }
+    let engine = SearchEngine::open(&index).unwrap();
+    assert!(engine.is_current_for_storage(&storage).unwrap());
+    assert_eq!(engine.doc_count(), 5);
+    assert_eq!(engine.search("Hello", None, 10).unwrap().len(), 1);
+    assert_eq!(fs::read(index.join("meta.json")).unwrap(), index_metadata);
+    assert_eq!(
+        fs::read(index.join(xf::vector::VECTOR_INDEX_FILENAME)).unwrap(),
+        vector_file
+    );
+    assert!(
+        VectorIndex::load_current_named(
+            &index,
+            &storage,
+            xf::vector::VECTOR_INDEX_FILENAME,
+            "default",
+        )
+        .unwrap()
+        .is_some()
+    );
+}
+
+#[test]
+fn test_search_recovers_when_index_publish_precedes_archive_rollback() {
+    let (_original, original) = create_minimal_archive();
+    let (_empty, empty) = create_empty_archive();
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    xf_cmd_with_isolated_models(&db, &index)
+        .arg("index")
+        .arg(&original)
+        .arg("--no-embeddings")
+        .assert()
+        .success();
+
+    let mut storage = Storage::open(&db).unwrap();
+    let engine = SearchEngine::open(&index).unwrap();
+    let original_generation = storage.lexical_generation().unwrap();
+    let mut tweet = storage
+        .get_all_tweets(None)
+        .unwrap()
+        .into_iter()
+        .find(|tweet| tweet.id == "1234567890123456789")
+        .unwrap();
+    let original_text = tweet.full_text.clone();
+    tweet.full_text = "uncommittedpublishmarker".to_string();
+    let mut writer = engine.writer(20_000_000).unwrap();
+    let result = storage.with_archive_transaction(|storage| -> anyhow::Result<()> {
+        storage.store_tweets(std::slice::from_ref(&tweet))?;
+        engine.index_tweets(&mut writer, std::slice::from_ref(&tweet))?;
+        engine.commit_for_storage(&mut writer, storage)?;
+        Err(anyhow::anyhow!("simulate failure after index publication"))
+    });
+    assert!(result.is_err());
+    drop(writer);
+    engine.reload().unwrap();
+    assert_eq!(storage.lexical_generation().unwrap(), original_generation);
+    assert!(!engine.is_current_for_storage(&storage).unwrap());
+    assert_eq!(
+        engine
+            .search("uncommittedpublishmarker", None, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let search = |query: &str| {
+        let output = xf_cmd_with_isolated_models(&db, &index)
+            .args([
+                "search", query, "--mode", "lexical", "--format", "json", "--quiet",
+            ])
+            .output()
+            .unwrap();
+        parse_search_results(&output)
+    };
+    assert!(search("uncommittedpublishmarker").is_empty());
+    let restored = search("Hello");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].id, "1234567890123456789");
+    assert_eq!(restored[0].text, original_text);
+    drop(engine);
+    drop(storage);
+
+    xf_cmd_with_isolated_models(&db, &index)
+        .arg("index")
+        .arg(&empty)
+        .args(["--only", "like", "--no-embeddings"])
+        .assert()
+        .success();
+    let storage = Storage::open(&db).unwrap();
+    let engine = SearchEngine::open(&index).unwrap();
+    assert!(engine.is_current_for_storage(&storage).unwrap());
+    assert_eq!(engine.doc_count(), 5);
+    assert_eq!(
+        engine.search("Hello", None, 10).unwrap()[0].text,
+        original_text
+    );
+    assert!(
+        engine
+            .search("uncommittedpublishmarker", None, 10)
+            .unwrap()
+            .is_empty()
+    );
+}

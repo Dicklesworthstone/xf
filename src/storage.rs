@@ -43,6 +43,20 @@ pub struct Storage {
     conn: Connection,
 }
 
+/// Roll back every collection together if importing or publishing fails.
+struct ArchiveTransaction<'a> {
+    storage: &'a mut Storage,
+    committed: bool,
+}
+
+impl Drop for ArchiveTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.storage.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
 /// Identifies queued passes in the archive that registered them. Rebuilding an
 /// archive at the same path can reuse SQLite row IDs.
 #[derive(Clone, Debug)]
@@ -244,6 +258,29 @@ impl Storage {
         &self.conn
     }
 
+    /// Update an archive atomically, including its FTS and generation metadata.
+    /// Collection writers use savepoints so their standalone guarantees also
+    /// hold inside this transaction. The callback may publish a derived index
+    /// before returning; its generation remains untrusted until SQLite commits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the writer lock, import, or commit fails.
+    pub fn with_archive_transaction<T>(
+        &mut self,
+        import: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let mut transaction = ArchiveTransaction {
+            storage: self,
+            committed: false,
+        };
+        let result = import(transaction.storage)?;
+        transaction.storage.conn.execute_batch("COMMIT")?;
+        transaction.committed = true;
+        Ok(result)
+    }
+
     /// Run database migrations
     fn migrate(&self) -> Result<()> {
         if self.get_schema_version()? == SCHEMA_VERSION {
@@ -347,6 +384,41 @@ impl Storage {
             )
             .optional()?;
         Ok(result)
+    }
+
+    /// Identity of the searchable source records, independent of vector slots.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if source generation metadata cannot be read.
+    pub fn lexical_generation(&self) -> Result<Option<String>> {
+        self.get_meta("lexical_generation")
+    }
+
+    /// Assign an identity to an older or empty archive before indexing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the identity cannot be initialized or read.
+    pub fn ensure_lexical_generation(&self) -> Result<String> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value)
+             VALUES ('lexical_generation', lower(hex(randomblob(16))))",
+            [],
+        )?;
+        self.lexical_generation()?
+            .context("Missing lexical generation after initialization")
+    }
+
+    fn invalidate_lexical_generation(conn: &Connection, changed: usize) -> Result<()> {
+        if changed > 0 {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value)
+                 VALUES ('lexical_generation', lower(hex(randomblob(16))))",
+                [],
+            )?;
+        }
+        Ok(())
     }
 
     /// Meta key under which the embedder model for a given embedding
@@ -1074,7 +1146,7 @@ impl Storage {
     ///
     /// Returns an error if any tweet insert fails.
     pub fn store_tweets(&mut self, tweets: &[Tweet]) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let mut count = 0;
         let mut invalidated_slots = HashSet::new();
 
@@ -1139,6 +1211,7 @@ impl Storage {
         }
 
         Self::invalidate_embedding_slots(&tx, &invalidated_slots)?;
+        Self::invalidate_lexical_generation(&tx, count)?;
         tx.commit()?;
         info!("Stored {} tweets", count);
         Ok(count)
@@ -1150,7 +1223,7 @@ impl Storage {
     ///
     /// Returns an error if any like insert fails.
     pub fn store_likes(&mut self, likes: &[Like]) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let mut count = 0;
         let mut invalidated_slots = HashSet::new();
 
@@ -1197,6 +1270,7 @@ impl Storage {
         }
 
         Self::invalidate_embedding_slots(&tx, &invalidated_slots)?;
+        Self::invalidate_lexical_generation(&tx, count)?;
         tx.commit()?;
         info!("Stored {} likes", count);
         Ok(count)
@@ -1208,7 +1282,7 @@ impl Storage {
     ///
     /// Returns an error if any conversation or message insert fails.
     pub fn store_dm_conversations(&mut self, conversations: &[DmConversation]) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let mut message_count = 0;
         let mut invalidated_slots = HashSet::new();
 
@@ -1325,6 +1399,7 @@ impl Storage {
             }
         }
         Self::invalidate_embedding_slots(&tx, &invalidated_slots)?;
+        Self::invalidate_lexical_generation(&tx, message_count)?;
         tx.commit()?;
         info!(
             "Stored {} conversations with {} messages",
@@ -1340,7 +1415,7 @@ impl Storage {
     ///
     /// Returns an error if any follower insert fails.
     pub fn store_followers(&mut self, followers: &[Follower]) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let mut count = 0;
 
         {
@@ -1365,7 +1440,7 @@ impl Storage {
     ///
     /// Returns an error if any following insert fails.
     pub fn store_following(&mut self, following: &[Following]) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let mut count = 0;
 
         {
@@ -1390,7 +1465,7 @@ impl Storage {
     ///
     /// Returns an error if any block insert fails.
     pub fn store_blocks(&mut self, blocks: &[Block]) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let mut count = 0;
 
         {
@@ -1414,7 +1489,7 @@ impl Storage {
     ///
     /// Returns an error if any mute insert fails.
     pub fn store_mutes(&mut self, mutes: &[Mute]) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let mut count = 0;
 
         {
@@ -1438,7 +1513,7 @@ impl Storage {
     ///
     /// Returns an error if any Grok message insert fails.
     pub fn store_grok_messages(&mut self, messages: &[GrokMessage]) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let mut count = 0;
         let mut invalidated_slots = HashSet::new();
 
@@ -1498,6 +1573,7 @@ impl Storage {
         }
 
         Self::invalidate_embedding_slots(&tx, &invalidated_slots)?;
+        Self::invalidate_lexical_generation(&tx, count)?;
         tx.commit()?;
         info!("Stored {} Grok messages", count);
         Ok(count)
@@ -1509,7 +1585,7 @@ impl Storage {
     ///
     /// Returns an error if any bookmark insert fails.
     pub fn store_bookmarks(&mut self, bookmarks: &[Bookmark]) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let mut count = 0;
         let mut invalidated_slots = HashSet::new();
 
@@ -1555,6 +1631,7 @@ impl Storage {
         }
 
         Self::invalidate_embedding_slots(&tx, &invalidated_slots)?;
+        Self::invalidate_lexical_generation(&tx, count)?;
         tx.commit()?;
         info!("Stored {} bookmarks", count);
         Ok(count)
@@ -4471,6 +4548,116 @@ mod tests {
         let storage = Storage::open_memory().unwrap();
         let stats = storage.get_stats().unwrap();
         assert_eq!(stats.tweets_count, 0);
+    }
+
+    #[test]
+    fn archive_transaction_rolls_back_earlier_collections_and_vectors() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        storage.store_tweets(&[create_test_tweet("kept", "originalmarker")])?;
+        storage.store_embedding("kept", "tweet", &[1.0, 0.0], None)?;
+        storage.set_meta("import_probe", "original")?;
+        let generation = storage.lexical_generation()?;
+        let vector_generation = storage.get_embedding_generation("default")?;
+        storage.connection().execute_batch(
+            "CREATE TRIGGER reject_like BEFORE INSERT ON likes
+             BEGIN SELECT RAISE(ABORT, 'injected late collection failure'); END;",
+        )?;
+
+        let result = storage.with_archive_transaction(|storage| {
+            storage.set_meta("import_probe", "changed")?;
+            storage.store_tweets(&[
+                create_test_tweet("kept", "replacementmarker"),
+                create_test_tweet("new", "additionmarker"),
+            ])?;
+            storage.store_followers(&[Follower {
+                account_id: "new-follower".into(),
+                user_link: None,
+            }])?;
+            storage.store_likes(&[create_test_like("like", Some("rejectedmarker"))])?;
+            Ok(())
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("injected late collection failure")
+        );
+        assert_eq!(
+            storage.get_meta("import_probe")?.as_deref(),
+            Some("original")
+        );
+        assert_eq!(
+            storage.get_tweet("kept")?.unwrap().full_text,
+            "originalmarker"
+        );
+        assert!(storage.get_tweet("new")?.is_none());
+        assert_eq!(storage.get_stats()?.followers_count, 0);
+        assert_eq!(storage.search_tweets("originalmarker", 10)?.len(), 1);
+        assert!(storage.search_tweets("replacementmarker", 10)?.is_empty());
+        assert_eq!(storage.lexical_generation()?, generation);
+        assert_eq!(
+            storage.get_embedding_generation("default")?,
+            vector_generation
+        );
+        assert_eq!(
+            storage.get_embedding("kept", "tweet")?,
+            Some(vec![1.0, 0.0])
+        );
+
+        // A failed import releases its writer lock and leaves the connection usable.
+        storage.with_archive_transaction(|storage| {
+            storage.store_tweets(&[create_test_tweet("new", "committedmarker")])?;
+            Ok(())
+        })?;
+        assert_eq!(storage.search_tweets("committedmarker", 10)?.len(), 1);
+        assert_ne!(storage.lexical_generation()?, generation);
+        Ok(())
+    }
+
+    #[test]
+    fn archive_transaction_rolls_back_on_unwind() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let generation = storage.ensure_lexical_generation()?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<()> = storage.with_archive_transaction(|storage| {
+                storage.store_tweets(&[create_test_tweet("uncommitted", "panicmarker")])?;
+                panic!("injected import panic");
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(storage.get_stats()?.tweets_count, 0);
+        assert_eq!(
+            storage.lexical_generation()?.as_deref(),
+            Some(generation.as_str())
+        );
+        assert!(storage.connection().is_autocommit());
+        Ok(())
+    }
+
+    #[test]
+    fn lexical_generation_ignores_empty_batches_and_embedding_work() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let generation = storage.ensure_lexical_generation()?;
+        storage.store_tweets(&[])?;
+        storage.store_likes(&[])?;
+        storage.store_dm_conversations(&[])?;
+        storage.store_grok_messages(&[])?;
+        storage.store_bookmarks(&[])?;
+        storage.store_embedding("vector-only", "tweet", &[1.0, 0.0], None)?;
+        storage.set_embedding_model("default", "hash-fnv1a-384")?;
+        assert_eq!(
+            storage.lexical_generation()?.as_deref(),
+            Some(generation.as_str())
+        );
+        storage.store_bookmarks(&[Bookmark {
+            tweet_id: "bookmarked".into(),
+            full_text: Some("new searchable source".into()),
+        }])?;
+        assert_ne!(
+            storage.lexical_generation()?.as_deref(),
+            Some(generation.as_str())
+        );
+        Ok(())
     }
 
     #[test]

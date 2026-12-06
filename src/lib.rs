@@ -1269,13 +1269,7 @@ mod tests {
         let chunks = [(0..3, [1; 32])];
         let kinds = ["tweet", "like", "dm", "grok", "bookmark"];
         for kind in kinds {
-            storage.store_document_chunks(
-                "shared",
-                kind,
-                "default",
-                &chunks,
-                &[vec![1.0, 0.0]],
-            )?;
+            storage.store_document_chunks("shared", kind, "default", &chunks, &[vec![1.0, 0.0]])?;
         }
         let generation = storage.get_embedding_generation("default")?;
         let embedder = FailingEmbedder {
@@ -1307,10 +1301,14 @@ mod tests {
         let long = format!("{short}é");
         let blank = " \t\n".repeat(800);
         for kind in ["like", "dm", "grok", "bookmark"] {
-            assert!(!super::document_needs_chunks(&embedder, "id", kind, &short)?);
+            assert!(!super::document_needs_chunks(
+                &embedder, "id", kind, &short
+            )?);
             assert!(super::document_needs_chunks(&embedder, "id", kind, &long)?);
             assert!(!super::document_needs_chunks(&embedder, "id", kind, "")?);
-            assert!(!super::document_needs_chunks(&embedder, "id", kind, &blank)?);
+            assert!(!super::document_needs_chunks(
+                &embedder, "id", kind, &blank
+            )?);
         }
         Ok(())
     }

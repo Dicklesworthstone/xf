@@ -10,6 +10,7 @@ use crate::model::{
 use crate::storage::Storage;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -319,8 +320,15 @@ pub struct SearchEngine {
     index: Index,
     schema: Schema,
     reader: IndexReader,
+    commit_payload: RwLock<Option<String>>,
     index_path: Option<PathBuf>,
     fuzzy: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LexicalIdentity {
+    account_id: Option<String>,
+    generation: String,
 }
 
 impl SearchEngine {
@@ -345,16 +353,19 @@ impl SearchEngine {
 
         let reader = index
             .reader_builder()
-            .reload_policy(ReloadPolicy::OnCommitWithDelay)
+            .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
 
-        Ok(Self {
+        let engine = Self {
             index,
             schema,
             reader,
+            commit_payload: RwLock::new(None),
             index_path: Some(index_path.to_path_buf()),
             fuzzy: false,
-        })
+        };
+        engine.reload()?;
+        Ok(engine)
     }
 
     /// Create an in-memory index (for testing).
@@ -371,13 +382,16 @@ impl SearchEngine {
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
 
-        Ok(Self {
+        let engine = Self {
             index,
             schema,
             reader,
+            commit_payload: RwLock::new(None),
             index_path: None,
             fuzzy: false,
-        })
+        };
+        engine.reload()?;
+        Ok(engine)
     }
 
     /// Return the on-disk index path when available.
@@ -394,7 +408,50 @@ impl SearchEngine {
 
     /// Account ID published with the indexed documents. Older indexes have no payload.
     pub fn account_id(&self) -> Result<Option<String>> {
-        Ok(self.index.load_metas()?.payload)
+        let payload = self.commit_payload.read();
+        match payload.as_deref() {
+            Some(payload) if payload.starts_with('{') => {
+                Ok(serde_json::from_str::<LexicalIdentity>(payload)?.account_id)
+            }
+            Some(account_id) => Ok(Some(account_id.to_string())),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether this reader represents the current `SQLite` source generation.
+    /// Legacy, interrupted, or independently rebuilt indexes must use FTS5 until
+    /// they can be reconstructed from the complete stored archive.
+    /// This check is invalidated by a reload; callers sharing an engine must
+    /// synchronize reloads with their queries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either identity cannot be read.
+    pub fn is_current_for_storage(&self, storage: &Storage) -> Result<bool> {
+        let payload = self.commit_payload.read();
+        let Some(payload) = payload.as_deref().filter(|value| value.starts_with('{')) else {
+            return Ok(false);
+        };
+        let identity: LexicalIdentity = serde_json::from_str(payload)?;
+        Ok(storage.lexical_generation()?.as_deref() == Some(identity.generation.as_str()))
+    }
+
+    /// Publish documents with the identity of their source transaction.
+    /// The caller holds the `SQLite` archive transaction until this succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if source metadata or the index commit fails.
+    pub fn commit_for_storage(&self, writer: &mut IndexWriter, storage: &Storage) -> Result<()> {
+        let identity = LexicalIdentity {
+            account_id: storage.get_archive_info()?.map(|info| info.account_id),
+            generation: storage.ensure_lexical_generation()?,
+        };
+        let payload = serde_json::to_string(&identity)?;
+        let mut commit = writer.prepare_commit()?;
+        commit.set_payload(&payload);
+        commit.commit()?;
+        self.reload()
     }
 
     /// Check ownership before combining search hits with records from SQLite.
@@ -427,8 +484,20 @@ impl SearchEngine {
     ///
     /// Returns an error if the reader cannot be reloaded.
     pub fn reload(&self) -> Result<()> {
-        self.reader.reload()?;
-        Ok(())
+        // The identity must describe this reader, never a newer commit it has
+        // not loaded yet. Clear the old identity on every failure path.
+        let mut payload = self.commit_payload.write();
+        *payload = None;
+        for _ in 0..3 {
+            let before = self.index.load_metas()?;
+            self.reader.reload()?;
+            let after = self.index.load_metas()?;
+            if before.opstamp == after.opstamp && before.payload == after.payload {
+                *payload = after.payload;
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Search index changed repeatedly while loading; retry the operation")
     }
 
     /// Get schema fields
@@ -1540,6 +1609,111 @@ mod tests {
     fn test_search_engine_memory() {
         let engine = SearchEngine::open_memory().unwrap();
         assert_eq!(engine.doc_count(), 0);
+    }
+
+    #[test]
+    fn lexical_generation_tracks_the_reader_and_exact_source_database() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = SearchEngine::open(dir.path())?;
+        let mut writer = engine.writer(15_000_000)?;
+        let mut storage = Storage::open_memory()?;
+        let original = create_test_tweet("same-id", "originalmarker");
+        storage.with_archive_transaction(|storage| {
+            storage.store_tweets(std::slice::from_ref(&original))?;
+            engine.index_tweets(&mut writer, std::slice::from_ref(&original))?;
+            engine.commit_for_storage(&mut writer, storage)
+        })?;
+        let older_reader = SearchEngine::open(dir.path())?;
+        assert!(older_reader.is_current_for_storage(&storage)?);
+
+        let mut different_db = Storage::open_memory()?;
+        different_db.store_tweets(std::slice::from_ref(&original))?;
+        assert!(!engine.is_current_for_storage(&different_db)?);
+
+        let changed = create_test_tweet("same-id", "replacementmarker");
+        storage.with_archive_transaction(|storage| {
+            storage.store_tweets(std::slice::from_ref(&changed))?;
+            engine.index_tweets(&mut writer, std::slice::from_ref(&changed))?;
+            engine.commit_for_storage(&mut writer, storage)
+        })?;
+        assert!(engine.is_current_for_storage(&storage)?);
+        assert!(!older_reader.is_current_for_storage(&storage)?);
+        assert_eq!(older_reader.search("originalmarker", None, 10)?.len(), 1);
+        assert!(
+            older_reader
+                .search("replacementmarker", None, 10)?
+                .is_empty()
+        );
+        older_reader.reload()?;
+        assert!(older_reader.is_current_for_storage(&storage)?);
+        assert_eq!(older_reader.search("replacementmarker", None, 10)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn lexical_generation_rejects_index_published_before_source_rollback() -> Result<()> {
+        let engine = SearchEngine::open_memory()?;
+        let mut writer = engine.writer(15_000_000)?;
+        let mut storage = Storage::open_memory()?;
+        let original = [
+            create_test_tweet("changed", "originalmarker"),
+            create_test_tweet("retained", "retainedmarker"),
+        ];
+        storage.with_archive_transaction(|storage| {
+            storage.store_tweets(&original)?;
+            engine.index_tweets(&mut writer, &original)?;
+            engine.commit_for_storage(&mut writer, storage)
+        })?;
+        let generation = storage.lexical_generation()?;
+        let result: Result<()> = storage.with_archive_transaction(|storage| {
+            let changed = create_test_tweet("changed", "uncommittedmarker");
+            storage.store_tweets(std::slice::from_ref(&changed))?;
+            engine.index_tweets(&mut writer, &[changed])?;
+            engine.commit_for_storage(&mut writer, storage)?;
+            anyhow::bail!("injected failure after Tantivy publication")
+        });
+        assert!(result.is_err());
+        assert_eq!(storage.lexical_generation()?, generation);
+        assert!(!engine.is_current_for_storage(&storage)?);
+        assert_eq!(engine.search("uncommittedmarker", None, 10)?.len(), 1);
+        assert!(
+            storage
+                .search_fts("uncommittedmarker", None, 10)?
+                .is_empty()
+        );
+        assert_eq!(storage.search_fts("originalmarker", None, 10)?.len(), 1);
+
+        // Recovery uses the full retained corpus, including records absent from
+        // the failed import, and removes the unpublished source revision.
+        storage.with_archive_transaction(|storage| {
+            writer.delete_all_documents()?;
+            engine.index_tweets(&mut writer, &storage.get_all_tweets(None)?)?;
+            engine.commit_for_storage(&mut writer, storage)
+        })?;
+        assert!(engine.is_current_for_storage(&storage)?);
+        assert_eq!(engine.doc_count(), 2);
+        assert_eq!(engine.search("retainedmarker", None, 10)?.len(), 1);
+        assert!(engine.search("uncommittedmarker", None, 10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn lexical_generation_accepts_empty_archives_but_not_legacy_payloads() -> Result<()> {
+        let engine = SearchEngine::open_memory()?;
+        let mut writer = engine.writer(15_000_000)?;
+        let mut storage = Storage::open_memory()?;
+        let mut legacy = writer.prepare_commit()?;
+        legacy.set_payload("account-123");
+        legacy.commit()?;
+        engine.reload()?;
+        assert_eq!(engine.account_id()?.as_deref(), Some("account-123"));
+        assert!(!engine.is_current_for_storage(&storage)?);
+        storage
+            .with_archive_transaction(|storage| engine.commit_for_storage(&mut writer, storage))?;
+        assert!(storage.lexical_generation()?.is_some());
+        assert!(engine.is_current_for_storage(&storage)?);
+        assert_eq!(engine.doc_count(), 0);
+        Ok(())
     }
 
     #[test]

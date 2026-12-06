@@ -1364,15 +1364,16 @@ fn force_index_files(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Restore a missing lexical index from one complete database snapshot.
+/// Restore a stale or missing lexical index from one complete database snapshot.
 /// An incoming archive may contain only a subset of the records kept here.
+/// The caller holds the archive transaction throughout rebuilding and publication.
 fn rebuild_lexical_index_from_storage(
     storage: &Storage,
     engine: &SearchEngine,
     writer: &mut tantivy::IndexWriter,
 ) -> Result<usize> {
-    let snapshot = storage.connection().unchecked_transaction()?;
     let expected = usize::try_from(storage.indexable_document_count()?)?;
+    writer.delete_all_documents()?;
     let mut indexed = engine.index_tweets(writer, &storage.get_all_tweets(None)?)?;
     indexed += engine.index_likes(writer, &storage.get_all_likes(None)?)?;
     {
@@ -1398,7 +1399,6 @@ fn rebuild_lexical_index_from_storage(
         indexed == expected,
         "Could not rebuild the complete search index: loaded {indexed} of {expected} stored documents"
     );
-    snapshot.commit()?;
     Ok(indexed)
 }
 
@@ -1607,8 +1607,8 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     // Another writer may have published between opening the reader and taking
     // this lock. Decide whether to restore records using the committed index.
     search_engine.reload()?;
-    let rebuild_lexical_index =
-        search_engine.doc_count() == 0 && storage.indexable_document_count()? > 0;
+    storage.with_archive_transaction(|storage| {
+    let rebuild_lexical_index = !search_engine.is_current_for_storage(storage)?;
 
     // Parse and store manifest, account, and profile metadata
     // Hold the writer lock while checking ownership. Both paths are independently configurable.
@@ -1799,7 +1799,7 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     pb.finish_and_clear();
 
     if rebuild_lexical_index {
-        let restored = rebuild_lexical_index_from_storage(&storage, &search_engine, &mut writer)?;
+        let restored = rebuild_lexical_index_from_storage(storage, &search_engine, &mut writer)?;
         output.print(&format!(
             "  [green]✓[/] Restored search index from {} stored documents",
             format_number_usize(restored)
@@ -1808,11 +1808,10 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
 
     // Commit search index
     let commit_timer = xf::perf::Timer::start(xf::perf::INDEX_COMMIT);
-    let mut commit = writer.prepare_commit()?;
-    commit.set_payload(&manifest.account_id);
-    commit.commit()?;
+    search_engine.commit_for_storage(&mut writer, storage)?;
     let _ = commit_timer.stop();
-    search_engine.reload()?;
+    Ok(())
+    })?;
 
     // Handle embeddings based on flags
     let effective_dims = config.semantic.effective_dimensions(args.dimensions);
@@ -1989,12 +1988,24 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         validate_output_fields(fields)?;
     }
 
-    let (mut search_engine, total_indexed_docs) =
+    let source_generation = storage.lexical_generation()?;
+    let (mut search_engine, mut total_indexed_docs) =
         open_lexical_index(&index_path, || storage.indexable_document_count())?;
     if let Some(engine) = &mut search_engine {
         engine.check_database_account(&storage)?;
         engine.set_fuzzy(config.search.fuzzy);
-    } else if config.search.fuzzy && !matches!(effective_mode, SearchMode::Semantic) {
+        if !engine.is_current_for_storage(&storage)? {
+            warn!(
+                "Tantivy index does not match the stored archive; using SQLite FTS5. Run 'xf index' to rebuild it."
+            );
+            total_indexed_docs = usize::try_from(storage.indexable_document_count()?)?;
+            search_engine = None;
+        }
+    }
+    if search_engine.is_none()
+        && config.search.fuzzy
+        && !matches!(effective_mode, SearchMode::Semantic)
+    {
         warn!("Typo tolerance requires a Tantivy index; using exact SQLite FTS5 search");
     }
 
@@ -2670,6 +2681,10 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         results.truncate(effective_limit);
     }
 
+    anyhow::ensure!(
+        storage.lexical_generation()? == source_generation,
+        "Archive changed during search; retry the query"
+    );
     let search_elapsed = search_timer.stop();
 
     if results.is_empty() {
