@@ -1,0 +1,289 @@
+//! Recover the lexical index using retained `SQLite` data without an archive export.
+
+use anyhow::{Context, Result};
+use assert_cmd::Command;
+use assert_cmd::cargo::cargo_bin_cmd;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+use xf::embedder::Embedder;
+use xf::hash_embedder::HashEmbedder;
+use xf::model::{ArchiveInfo, Bookmark, DirectMessage, DmConversation, GrokMessage, Like, Tweet};
+use xf::{SearchEngine, SearchResult, Storage};
+
+fn sample_tweet(id: &str, text: &str) -> Tweet {
+    Tweet {
+        id: id.into(),
+        created_at: "2025-01-01T00:00:00Z".parse().unwrap(),
+        full_text: text.into(),
+        source: None,
+        favorite_count: 0,
+        retweet_count: 0,
+        lang: None,
+        in_reply_to_status_id: None,
+        in_reply_to_user_id: None,
+        in_reply_to_screen_name: None,
+        is_retweet: false,
+        hashtags: Vec::new(),
+        user_mentions: Vec::new(),
+        urls: Vec::new(),
+        media: Vec::new(),
+    }
+}
+
+fn stored_archive(path: &Path, account_id: &str, tweet: &Tweet) -> Result<Storage> {
+    let mut storage = Storage::open(path)?;
+    storage.store_archive_info(&ArchiveInfo {
+        account_id: account_id.into(),
+        username: format!("user-{account_id}"),
+        display_name: None,
+        archive_size_bytes: 0,
+        generation_date: tweet.created_at,
+        is_partial: false,
+    })?;
+    storage.store_tweets(std::slice::from_ref(tweet))?;
+    Ok(storage)
+}
+
+fn publish_tweets(storage: &mut Storage, path: &Path) -> Result<()> {
+    let engine = SearchEngine::open(path)?;
+    let mut writer = engine.writer(15_000_000)?;
+    storage.with_archive_transaction(|storage| {
+        engine.index_tweets(&mut writer, &storage.get_all_tweets(None)?)?;
+        engine.commit_for_storage(&mut writer, storage)
+    })
+}
+
+fn doctor_command(db: &Path, index: &Path) -> Command {
+    let mut command = cargo_bin_cmd!("xf");
+    command
+        .env("XDG_CONFIG_HOME", db.with_extension("config"))
+        .env("XF_DAEMON", "0")
+        .env_remove("XF_MODEL")
+        .env_remove("XF_DIMS")
+        .arg("--db")
+        .arg(db)
+        .arg("--index")
+        .arg(index)
+        .args(["--quiet", "--format", "json", "doctor"]);
+    command
+}
+
+fn doctor_report(db: &Path, index: &Path, fix: bool) -> Result<(std::process::Output, Value)> {
+    let mut command = doctor_command(db, index);
+    if fix {
+        command.arg("--fix");
+    }
+    let output = command.output()?;
+    let report = serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "Invalid doctor JSON: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })?;
+    Ok((output, report))
+}
+
+fn check<'a>(report: &'a Value, name: &str) -> &'a Value {
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == name)
+        .unwrap_or_else(|| panic!("Missing {name} check in {report}"))
+}
+
+fn result_keys(results: Vec<SearchResult>) -> BTreeSet<(String, String, String)> {
+    results
+        .into_iter()
+        .map(|result| (result.result_type.to_string(), result.id, result.text))
+        .collect()
+}
+
+#[test]
+fn doctor_rebuilds_a_missing_index_from_all_retained_document_types() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = temp.path().join("archive.db");
+    let index = temp.path().join("missing-index");
+    let tweet = sample_tweet("tweet", "retainedtweet");
+    let mut storage = stored_archive(&db, "account-a", &tweet)?;
+    storage.store_likes(&[Like {
+        tweet_id: "liked".into(),
+        full_text: Some("retainedlike".into()),
+        expanded_url: None,
+    }])?;
+    storage.store_dm_conversations(&[DmConversation {
+        conversation_id: "a-b".into(),
+        messages: vec![DirectMessage {
+            id: "message".into(),
+            conversation_id: "a-b".into(),
+            sender_id: "a".into(),
+            recipient_id: "b".into(),
+            text: "retaineddm".into(),
+            created_at: tweet.created_at,
+            urls: Vec::new(),
+            media_urls: Vec::new(),
+        }],
+    }])?;
+    storage.store_grok_messages(&[GrokMessage {
+        chat_id: "chat".into(),
+        message: "retainedgrok".into(),
+        sender: "user".into(),
+        created_at: tweet.created_at,
+        grok_mode: None,
+    }])?;
+    storage.store_bookmarks(&[Bookmark {
+        tweet_id: "saved".into(),
+        full_text: Some("retainedbookmark".into()),
+    }])?;
+    let generation = storage.lexical_generation()?;
+    let expected = result_keys(storage.search_fts("", None, 20)?);
+    assert_eq!(expected.len(), 5);
+
+    // A read-only diagnosis must not create the missing index.
+    let (output, report) = doctor_report(&db, &index, false)?;
+    assert!(output.status.success(), "{report}");
+    assert_eq!(check(&report, "Index Directory")["status"], "warning");
+    assert!(!index.exists());
+
+    let (output, report) = doctor_report(&db, &index, true)?;
+    assert!(output.status.success(), "{report}");
+    assert_eq!(check(&report, "Auto-fix (Lexical index)")["status"], "pass");
+    assert_eq!(check(&report, "Source Consistency")["status"], "pass");
+    let engine = SearchEngine::open(&index)?;
+    assert_eq!(engine.doc_count(), 5);
+    assert_eq!(engine.account_id()?.as_deref(), Some("account-a"));
+    assert!(engine.is_current_for_storage(&storage)?);
+    assert_eq!(result_keys(engine.search("", None, 20)?), expected);
+    assert_eq!(storage.lexical_generation()?, generation);
+
+    // Repeating the repair leaves an already-current commit untouched.
+    let metadata = fs::read(index.join("meta.json"))?;
+    let (output, report) = doctor_report(&db, &index, true)?;
+    assert!(output.status.success(), "{report}");
+    assert_eq!(check(&report, "Source Consistency")["status"], "pass");
+    assert_eq!(fs::read(index.join("meta.json"))?, metadata);
+    assert!(
+        !report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| { item["name"] == "Auto-fix (Lexical index)" })
+    );
+    Ok(())
+}
+
+#[test]
+fn doctor_detects_and_repairs_same_count_stale_source_generation() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = temp.path().join("archive.db");
+    let index = temp.path().join("index");
+    let original = sample_tweet("tweet", "oldbodymarker");
+    let mut storage = stored_archive(&db, "account-a", &original)?;
+    publish_tweets(&mut storage, &index)?;
+    let revised = Tweet {
+        full_text: "newbodymarker".into(),
+        favorite_count: 42,
+        ..original
+    };
+    storage.store_tweets(std::slice::from_ref(&revised))?;
+    let engine = SearchEngine::open(&index)?;
+    assert_eq!(engine.doc_count(), 1);
+    assert_eq!(storage.indexable_document_count()?, 1);
+    assert!(!engine.is_current_for_storage(&storage)?);
+
+    let (output, report) = doctor_report(&db, &index, false)?;
+    assert!(output.status.success(), "{report}");
+    assert_eq!(check(&report, "Document Count")["status"], "pass");
+    assert_eq!(check(&report, "Source Consistency")["status"], "warning");
+    assert!(
+        check(&report, "Source Consistency")["suggestion"]
+            .as_str()
+            .unwrap()
+            .contains("doctor --fix")
+    );
+    assert_eq!(engine.search("oldbodymarker", None, 10)?.len(), 1);
+
+    let (output, report) = doctor_report(&db, &index, true)?;
+    assert!(output.status.success(), "{report}");
+    assert_eq!(check(&report, "Auto-fix (Lexical index)")["status"], "pass");
+    assert_eq!(check(&report, "Source Consistency")["status"], "pass");
+    engine.reload()?;
+    assert!(engine.is_current_for_storage(&storage)?);
+    assert_eq!(
+        engine.search("newbodymarker", None, 10)?[0].text,
+        revised.full_text
+    );
+    assert!(engine.search("oldbodymarker", None, 10)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn doctor_repairs_wrong_document_count_even_with_current_source_generation() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = temp.path().join("archive.db");
+    let index = temp.path().join("index");
+    let tweet = sample_tweet("tweet", "retainedbody");
+    let mut storage = stored_archive(&db, "account-a", &tweet)?;
+    let engine = SearchEngine::open(&index)?;
+    let mut writer = engine.writer(15_000_000)?;
+    storage.with_archive_transaction(|storage| engine.commit_for_storage(&mut writer, storage))?;
+    drop(writer);
+    assert!(engine.is_current_for_storage(&storage)?);
+    assert_eq!(engine.doc_count(), 0);
+
+    let (output, report) = doctor_report(&db, &index, true)?;
+    assert!(output.status.success(), "{report}");
+    assert_eq!(check(&report, "Auto-fix (Lexical index)")["status"], "pass");
+    engine.reload()?;
+    assert_eq!(engine.doc_count(), 1);
+    assert_eq!(engine.search("retainedbody", None, 10)?[0].id, "tweet");
+    Ok(())
+}
+
+#[test]
+fn doctor_refuses_a_different_accounts_index_without_overwriting_its_caches() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = temp.path().join("archive-a.db");
+    let other_db = temp.path().join("archive-b.db");
+    let index = temp.path().join("foreign-index");
+    let storage = stored_archive(&db, "account-a", &sample_tweet("a", "source-a"))?;
+    let embedder = HashEmbedder::default();
+    storage.store_embedding("a", "tweet", &embedder.embed("source-a")?, None)?;
+    storage.set_embedding_model("default", embedder.model_name())?;
+    let mut other = stored_archive(&other_db, "account-b", &sample_tweet("b", "source-b"))?;
+    publish_tweets(&mut other, &index)?;
+    let vector_marker = b"foreign-vector-cache";
+    fs::write(index.join("vector.idx"), vector_marker)?;
+    let metadata = fs::read(index.join("meta.json"))?;
+    let generation = storage.lexical_generation()?;
+
+    for fix in [false, true] {
+        let (output, report) = doctor_report(&db, &index, fix)?;
+        assert!(!output.status.success(), "{report}");
+        assert_eq!(check(&report, "Source Consistency")["status"], "error");
+        if fix {
+            assert_eq!(
+                check(&report, "Auto-fix (Lexical index)")["status"],
+                "error"
+            );
+            assert!(
+                !report["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| { item["message"] == "No structural issues detected" })
+            );
+        }
+        assert_eq!(fs::read(index.join("meta.json"))?, metadata);
+        assert_eq!(fs::read(index.join("vector.idx"))?, vector_marker);
+        assert_eq!(storage.lexical_generation()?, generation);
+        let engine = SearchEngine::open(&index)?;
+        assert_eq!(engine.account_id()?.as_deref(), Some("account-b"));
+        assert!(engine.is_current_for_storage(&other)?);
+        assert_eq!(engine.search("", None, 10)?[0].id, "b");
+    }
+    Ok(())
+}

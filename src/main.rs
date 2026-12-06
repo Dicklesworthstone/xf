@@ -1996,7 +1996,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         engine.set_fuzzy(config.search.fuzzy);
         if !engine.is_current_for_storage(&storage)? {
             warn!(
-                "Tantivy index does not match the stored archive; using SQLite FTS5. Run 'xf index' to rebuild it."
+                "Tantivy index does not match the stored archive; using SQLite FTS5. Run 'xf doctor --fix' to rebuild it from SQLite."
             );
             total_indexed_docs = usize::try_from(storage.indexable_document_count()?)?;
             search_engine = None;
@@ -5187,7 +5187,68 @@ fn cmd_doctor(cli: &Cli, args: &cli::DoctorArgs, output: &Output) -> Result<()> 
                         }
                     }
 
+                    let lexical_repair = (|| -> Result<Option<String>> {
+                        let engine = SearchEngine::open(&index_path)?;
+                        let buffer_bytes = config
+                            .indexing
+                            .buffer_size_mb
+                            .max(15)
+                            .saturating_mul(1_000_000);
+                        let mut writer = engine.writer(buffer_bytes)?;
+                        // Follow the same writer-lock order as archive imports,
+                        // then decide against the latest committed index.
+                        engine.reload()?;
+                        storage.with_archive_transaction(|storage| {
+                            engine.check_database_account(storage)?;
+                            let expected = u64::try_from(storage.indexable_document_count()?)
+                                .context("Invalid searchable document count")?;
+                            if engine.is_current_for_storage(storage)?
+                                && engine.doc_count() == expected
+                            {
+                                return Ok(None);
+                            }
+                            let rebuilt =
+                                rebuild_lexical_index_from_storage(storage, &engine, &mut writer)?;
+                            engine.commit_for_storage(&mut writer, storage)?;
+                            Ok(Some(format!(
+                                "Rebuilt lexical index from the retained SQLite archive ({} documents)",
+                                format_number_usize(rebuilt)
+                            )))
+                        })
+                    })();
+                    let lexical_issue = lexical_repair.is_err();
+                    match lexical_repair {
+                        Ok(Some(message)) => {
+                            applied_any = true;
+                            fix_checks.push(HealthCheck {
+                                category: CheckCategory::Index,
+                                name: "Auto-fix (Lexical index)".into(),
+                                status: CheckStatus::Pass,
+                                message,
+                                suggestion: None,
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            fix_checks.push(HealthCheck {
+                                category: CheckCategory::Index,
+                                name: "Auto-fix (Lexical index)".into(),
+                                status: CheckStatus::Error,
+                                message: format!("Failed to repair the lexical index: {err}"),
+                                suggestion: Some(
+                                    "Check that --db and --index belong to the same archive and are writable."
+                                        .into(),
+                                ),
+                            });
+                        }
+                    }
+
                     let vector_repair = (|| -> Result<Option<String>> {
+                        if lexical_issue {
+                            // A mismatched or inaccessible index must not have
+                            // its vector files replaced using another archive.
+                            return Ok(None);
+                        }
                         let model_id = storage.primary_embedding_model_id()?;
                         let filename = vector_index_filename(&model_id)?;
                         let count = usize::try_from(storage.embedding_count_for_model(&model_id)?)
@@ -5264,7 +5325,7 @@ fn cmd_doctor(cli: &Cli, args: &cli::DoctorArgs, output: &Output) -> Result<()> 
                         }
                     }
 
-                    if !applied_any && !fts_issue && !dm_issue && !vector_issue {
+                    if !applied_any && !fts_issue && !dm_issue && !lexical_issue && !vector_issue {
                         fix_checks.push(HealthCheck {
                             category: CheckCategory::Database,
                             name: "Auto-fix".into(),
@@ -5343,7 +5404,8 @@ fn cmd_doctor(cli: &Cli, args: &cli::DoctorArgs, output: &Output) -> Result<()> 
                         status: CheckStatus::Warning,
                         message: format!("No index found at {}", index_path.display()),
                         suggestion: Some(
-                            "Run 'xf index <archive_path>' to create the index".into(),
+                            "Run 'xf doctor --fix' to rebuild the index from the retained SQLite archive"
+                                .into(),
                         ),
                     });
                 }

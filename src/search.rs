@@ -1190,9 +1190,46 @@ impl SearchEngine {
             self.check_index_version(),
             self.check_segment_count(),
             self.check_document_count(storage),
+            self.check_source_consistency(storage),
             self.check_sample_query(),
             self.check_index_size(),
         ]
+    }
+
+    fn check_source_consistency(&self, storage: &Storage) -> HealthCheck {
+        let current = self
+            .check_database_account(storage)
+            .and_then(|()| self.is_current_for_storage(storage));
+        let (status, message, suggestion) = match current {
+            Ok(true) => (
+                CheckStatus::Pass,
+                "Index matches the current SQLite archive generation".to_string(),
+                None,
+            ),
+            Ok(false) => (
+                CheckStatus::Warning,
+                "Index is stale or has no trusted SQLite source generation".to_string(),
+                Some(
+                    "Run 'xf doctor --fix' to rebuild the index from the retained SQLite archive"
+                        .to_string(),
+                ),
+            ),
+            Err(err) => (
+                CheckStatus::Error,
+                format!("Cannot verify the index source: {err}"),
+                Some(
+                    "Use matching --db and --index paths; check database and index permissions."
+                        .to_string(),
+                ),
+            ),
+        };
+        HealthCheck {
+            category: CheckCategory::Index,
+            name: "Source Consistency".to_string(),
+            status,
+            message,
+            suggestion,
+        }
     }
 
     fn check_index_directory(&self) -> HealthCheck {
@@ -1314,7 +1351,7 @@ impl SearchEngine {
                     None
                 } else {
                     Some(
-                        "Run 'xf index --force' to rebuild the index (ignore if you skipped data types)"
+                        "Run 'xf doctor --fix' to rebuild the index from the retained SQLite archive"
                             .to_string(),
                     )
                 };
