@@ -3159,19 +3159,21 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_tweet_thread(&self, id: &str) -> Result<Vec<Tweet>> {
-        // Follow archived reply edges in both directions. UNION admits each tweet
-        // once, including when malformed data contains a self-reply or cycle.
+        // Follow known reply IDs in both directions, including an absent parent
+        // as a link between its archived replies. Hydrate only stored tweets.
+        // UNION visits each ID once, terminating self-replies and cycles.
         let mut stmt = self.conn.prepare(
             r"
-            WITH RECURSIVE thread_ids(id, parent_id) AS (
-                    SELECT id, in_reply_to_status_id
+            WITH RECURSIVE thread_ids(id) AS (
+                    SELECT id
                     FROM tweets WHERE id = ?1
                     UNION
-                    SELECT parent.id, parent.in_reply_to_status_id
-                    FROM thread_ids ti JOIN tweets parent ON parent.id = ti.parent_id
-                    WHERE ti.parent_id <> ''
+                    SELECT tweet.in_reply_to_status_id
+                    FROM thread_ids ti JOIN tweets tweet ON tweet.id = ti.id
+                    WHERE tweet.in_reply_to_status_id IS NOT NULL
+                      AND tweet.in_reply_to_status_id <> ''
                     UNION
-                    SELECT child.id, child.in_reply_to_status_id
+                    SELECT child.id
                     FROM thread_ids ti JOIN tweets child ON child.in_reply_to_status_id = ti.id
                 )
             SELECT t.id, t.created_at, t.full_text, t.source,
@@ -4983,6 +4985,58 @@ mod tests {
         assert!(thread.iter().any(|t| t.id == "sibling"));
         assert_eq!(storage.get_tweet_thread("a")?.len(), 2);
         assert!(storage.get_tweet_thread("missing")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn thread_lookup_connects_archived_replies_through_an_absent_parent() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let first_date = DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z")?.with_timezone(&Utc);
+        let next_date = DateTime::parse_from_rfc3339("2024-01-02T00:00:00Z")?.with_timezone(&Utc);
+        let external_parent = "9007199254740993";
+        let left = "9007199254740994";
+        let right = "9007199254740995";
+        let followup = "9007199254740996";
+        let tweets: Vec<_> = [
+            (followup, Some(right), next_date),
+            (right, Some(external_parent), first_date),
+            (left, Some(external_parent), first_date),
+            ("nearby-parent-reply", Some("9007199254740992"), first_date),
+            ("root-null", None, first_date),
+            ("root-empty", Some(""), first_date),
+            ("self-reply", Some("self-reply"), first_date),
+        ]
+        .into_iter()
+        .map(|(id, parent, created_at)| {
+            let mut tweet = create_test_tweet(id, id);
+            tweet.in_reply_to_status_id = parent.map(str::to_owned);
+            tweet.created_at = created_at;
+            tweet
+        })
+        .collect();
+        storage.store_tweets(&tweets)?;
+
+        // Every entry point reaches the same complete archived context. Ties
+        // sort by the exact string ID, independent of insertion order.
+        for anchor in [left, right, followup] {
+            let thread = storage.get_tweet_thread(anchor)?;
+            let ids: Vec<_> = thread.iter().map(|tweet| tweet.id.as_str()).collect();
+            assert_eq!(ids, [left, right, followup]);
+        }
+        for anchor in [
+            "nearby-parent-reply",
+            "root-null",
+            "root-empty",
+            "self-reply",
+        ] {
+            let thread = storage.get_tweet_thread(anchor)?;
+            assert_eq!(thread.len(), 1);
+            assert_eq!(thread[0].id, anchor);
+        }
+        // An absent parent is a traversal link, never a fabricated tweet or a
+        // new valid seed for the existing public lookup contract.
+        assert!(storage.get_tweet_thread(external_parent)?.is_empty());
+        assert!(storage.get_tweet_thread("unknown")?.is_empty());
         Ok(())
     }
 
