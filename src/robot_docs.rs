@@ -582,6 +582,13 @@ fn commands() -> Vec<CommandDoc> {
             usage: "xf export <TARGET> [OPTIONS]".into(),
             flags: vec![
                 FlagDoc {
+                    name: "--conversation".into(),
+                    short: None,
+                    description: "Export messages for one exact conversation ID, oldest first (dms only)".into(),
+                    default: None,
+                    required: false,
+                },
+                FlagDoc {
                     name: "--output".into(),
                     short: Some("-o".into()),
                     description: "Output file (stdout if not specified)".into(),
@@ -1270,7 +1277,7 @@ fn schemas() -> Vec<SchemaDoc> {
         },
         SchemaDoc {
             name: "list-conversations".into(),
-            description: "Output of `xf list conversations` with --format json. Array of DM conversation summaries.".into(),
+            description: "DM conversation summaries from `xf list conversations` and `xf export conversations` with --format json.".into(),
             schema: json!({
                 "$schema": "http://json-schema.org/draft-07/schema#",
                 "type": "array",
@@ -1279,6 +1286,7 @@ fn schemas() -> Vec<SchemaDoc> {
                     "required": ["conversation_id", "participant_ids", "message_count"],
                     "properties": {
                         "conversation_id": { "type": "string" },
+                        "name": { "type": ["string", "null"], "description": "Latest observed group name" },
                         "participant_ids": {
                             "type": "array",
                             "items": { "type": "string" }

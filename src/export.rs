@@ -7,8 +7,8 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use xf::storage::ArchiveRecord;
 use xf::{
-    Block, Bookmark, DirectMessage, ExportFormat, ExportTarget, Follower, Following, GrokMessage,
-    Like, Mute, Storage, Tweet,
+    Block, Bookmark, DirectMessage, DmConversationSummary, ExportFormat, ExportTarget, Follower,
+    Following, GrokMessage, Like, Mute, Storage, Tweet,
 };
 
 /// Section names in combined JSON and record types in combined JSONL.
@@ -33,55 +33,6 @@ fn visit<R: ArchiveRecord + Serialize>(
     storage.visit_records::<R>(limit, |record| consume(serde_json::to_value(record)?))
 }
 
-fn rows(
-    storage: &Storage,
-    target: &ExportTarget,
-    limit: Option<usize>,
-    consume: impl FnMut(Value) -> Result<()>,
-) -> Result<()> {
-    match target {
-        ExportTarget::Tweets => visit::<Tweet>(storage, limit, consume),
-        ExportTarget::Likes => visit::<Like>(storage, limit, consume),
-        ExportTarget::Dms => visit::<DirectMessage>(storage, limit, consume),
-        ExportTarget::Bookmarks => visit::<Bookmark>(storage, limit, consume),
-        ExportTarget::Grok => visit::<GrokMessage>(storage, limit, consume),
-        ExportTarget::Followers => visit::<Follower>(storage, limit, consume),
-        ExportTarget::Following => visit::<Following>(storage, limit, consume),
-        ExportTarget::Blocks => visit::<Block>(storage, limit, consume),
-        ExportTarget::Mutes => visit::<Mute>(storage, limit, consume),
-        ExportTarget::Conversations => {
-            visit::<xf::model::DmConversationSummary>(storage, limit, consume)
-        }
-        ExportTarget::All => unreachable!("combined exports iterate individual sections"),
-    }
-}
-
-fn json_array(
-    out: &mut impl Write,
-    storage: &Storage,
-    target: &ExportTarget,
-    limit: Option<usize>,
-    indent: &str,
-) -> Result<()> {
-    out.write_all(b"[")?;
-    let mut first = true;
-    rows(storage, target, limit, |value| {
-        if !first {
-            out.write_all(b",")?;
-        }
-        first = false;
-        for line in serde_json::to_string_pretty(&value)?.lines() {
-            write!(out, "\n{indent}  {line}")?;
-        }
-        Ok(())
-    })?;
-    if !first {
-        write!(out, "\n{indent}")?;
-    }
-    out.write_all(b"]")?;
-    Ok(())
-}
-
 fn write_csv_field(out: &mut impl Write, value: &Value) -> Result<()> {
     if value.is_null() {
         return Ok(());
@@ -101,182 +52,236 @@ fn write_csv_field(out: &mut impl Write, value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn toon_rows(storage: &Storage, target: &ExportTarget, limit: Option<usize>) -> Result<Value> {
-    let mut values = Vec::new();
-    rows(storage, target, limit, |value| {
-        values.push(value);
-        Ok(())
-    })?;
-    Ok(Value::Array(values))
+pub(super) struct Export<'a> {
+    storage: &'a Storage,
+    target: &'a ExportTarget,
+    limit: Option<usize>,
+    conversation: Option<&'a str>,
 }
 
-fn write_data(
-    out: &mut impl Write,
-    storage: &Storage,
-    target: &ExportTarget,
-    format: &ExportFormat,
-    limit: Option<usize>,
-) -> Result<()> {
-    let all = matches!(target, ExportTarget::All);
-    // A combined export must observe the same archive across all collection cursors.
-    let snapshot = storage.connection().unchecked_transaction()?;
-    match format {
-        ExportFormat::Json if all => {
-            out.write_all(b"{")?;
-            for (i, (section, name, _)) in SECTIONS.iter().enumerate() {
-                if i > 0 {
-                    out.write_all(b",")?;
-                }
-                write!(out, "\n  \"{name}\": ")?;
-                json_array(out, storage, section, limit, "  ")?;
+impl<'a> Export<'a> {
+    pub(super) fn new(
+        storage: &'a Storage,
+        target: &'a ExportTarget,
+        limit: Option<usize>,
+        conversation: Option<&'a str>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            conversation.is_none() || matches!(target, ExportTarget::Dms),
+            "--conversation can only be used with 'export dms'"
+        );
+        Ok(Self {
+            storage,
+            target,
+            limit,
+            conversation,
+        })
+    }
+
+    fn rows(
+        &self,
+        target: &ExportTarget,
+        mut consume: impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
+        match target {
+            ExportTarget::Tweets => visit::<Tweet>(self.storage, self.limit, consume),
+            ExportTarget::Likes => visit::<Like>(self.storage, self.limit, consume),
+            ExportTarget::Conversations => {
+                visit::<DmConversationSummary>(self.storage, self.limit, consume)
             }
-            out.write_all(b"\n}\n")?;
+            ExportTarget::Dms => match self.conversation {
+                Some(id) => self
+                    .storage
+                    .visit_conversation_messages(id, self.limit, |record| {
+                        consume(serde_json::to_value(record)?)
+                    }),
+                None => visit::<DirectMessage>(self.storage, self.limit, consume),
+            },
+            ExportTarget::Bookmarks => visit::<Bookmark>(self.storage, self.limit, consume),
+            ExportTarget::Grok => visit::<GrokMessage>(self.storage, self.limit, consume),
+            ExportTarget::Followers => visit::<Follower>(self.storage, self.limit, consume),
+            ExportTarget::Following => visit::<Following>(self.storage, self.limit, consume),
+            ExportTarget::Blocks => visit::<Block>(self.storage, self.limit, consume),
+            ExportTarget::Mutes => visit::<Mute>(self.storage, self.limit, consume),
+            ExportTarget::All => unreachable!("combined exports iterate individual sections"),
         }
-        ExportFormat::Json => {
-            json_array(out, storage, target, limit, "")?;
-            out.write_all(b"\n")?;
-        }
-        ExportFormat::Jsonl if all => {
-            for (section, _, kind) in SECTIONS {
-                rows(storage, section, limit, |data| {
-                    write!(out, "{{\"type\":\"{kind}\",\"data\":")?;
-                    serde_json::to_writer(&mut *out, &data)?;
-                    out.write_all(b"}\n")?;
-                    Ok(())
-                })?;
+    }
+
+    fn json_array(&self, out: &mut impl Write, target: &ExportTarget, indent: &str) -> Result<()> {
+        out.write_all(b"[")?;
+        let mut first = true;
+        self.rows(target, |value| {
+            if !first {
+                out.write_all(b",")?;
             }
-        }
-        ExportFormat::Jsonl => rows(storage, target, limit, |value| {
-            serde_json::to_writer(&mut *out, &value)?;
-            out.write_all(b"\n")?;
+            first = false;
+            for line in serde_json::to_string_pretty(&value)?.lines() {
+                write!(out, "\n{indent}  {line}")?;
+            }
             Ok(())
-        })?,
-        ExportFormat::Csv => {
-            anyhow::ensure!(
-                !all,
-                "CSV export not supported for 'all' target. Export individual types instead."
-            );
-            let mut header = None;
-            rows(storage, target, limit, |value| {
-                let row = value
-                    .as_object()
-                    .context("Expected a record for CSV export")?;
-                if header.is_none() {
-                    let keys: Vec<_> = row.keys().cloned().collect();
-                    writeln!(out, "{}", keys.join(","))?;
-                    header = Some(keys);
-                }
-                for (i, key) in header.as_ref().unwrap().iter().enumerate() {
+        })?;
+        if !first {
+            write!(out, "\n{indent}")?;
+        }
+        out.write_all(b"]")?;
+        Ok(())
+    }
+
+    fn toon_rows(&self, target: &ExportTarget) -> Result<Value> {
+        let mut values = Vec::new();
+        self.rows(target, |value| {
+            values.push(value);
+            Ok(())
+        })?;
+        Ok(Value::Array(values))
+    }
+
+    fn write_data(&self, out: &mut impl Write, format: &ExportFormat) -> Result<()> {
+        let target = self.target;
+        let all = matches!(target, ExportTarget::All);
+        // A combined export must observe the same archive across all collections.
+        let snapshot = self.storage.connection().unchecked_transaction()?;
+        match format {
+            ExportFormat::Json if all => {
+                out.write_all(b"{")?;
+                for (i, (section, name, _)) in SECTIONS.iter().enumerate() {
                     if i > 0 {
                         out.write_all(b",")?;
                     }
-                    if let Some(field) = row.get(key) {
-                        write_csv_field(out, field)?;
-                    }
+                    write!(out, "\n  \"{name}\": ")?;
+                    self.json_array(out, section, "  ")?;
                 }
+                out.write_all(b"\n}\n")?;
+            }
+            ExportFormat::Json => {
+                self.json_array(out, target, "")?;
+                out.write_all(b"\n")?;
+            }
+            ExportFormat::Jsonl if all => {
+                for (section, _, kind) in SECTIONS {
+                    self.rows(section, |data| {
+                        write!(out, "{{\"type\":\"{kind}\",\"data\":")?;
+                        serde_json::to_writer(&mut *out, &data)?;
+                        out.write_all(b"}\n")?;
+                        Ok(())
+                    })?;
+                }
+            }
+            ExportFormat::Jsonl => self.rows(target, |value| {
+                serde_json::to_writer(&mut *out, &value)?;
                 out.write_all(b"\n")?;
                 Ok(())
-            })?;
+            })?,
+            ExportFormat::Csv => {
+                anyhow::ensure!(
+                    !all,
+                    "CSV export not supported for 'all' target. Export individual types instead."
+                );
+                let mut header = None;
+                self.rows(target, |value| {
+                    let row = value
+                        .as_object()
+                        .context("Expected a record for CSV export")?;
+                    if header.is_none() {
+                        let keys: Vec<_> = row.keys().cloned().collect();
+                        writeln!(out, "{}", keys.join(","))?;
+                        header = Some(keys);
+                    }
+                    for (i, key) in header.as_ref().unwrap().iter().enumerate() {
+                        if i > 0 {
+                            out.write_all(b",")?;
+                        }
+                        if let Some(field) = row.get(key) {
+                            write_csv_field(out, field)?;
+                        }
+                    }
+                    out.write_all(b"\n")?;
+                    Ok(())
+                })?;
+            }
+            ExportFormat::Toon => {
+                // The TOON codec selects a tabular layout using the collection as a whole.
+                let value = if all {
+                    let mut obj = Map::new();
+                    for (section, name, _) in SECTIONS {
+                        obj.insert((*name).into(), self.toon_rows(section)?);
+                    }
+                    Value::Object(obj)
+                } else {
+                    self.toon_rows(target)?
+                };
+                writeln!(out, "{}", toon_rust::encode(value, None))?;
+            }
         }
-        ExportFormat::Toon => {
-            // The TOON codec selects a tabular layout using the collection as a whole.
-            let value = if all {
-                let mut obj = Map::new();
-                for (section, name, _) in SECTIONS {
-                    obj.insert((*name).into(), toon_rows(storage, section, limit)?);
-                }
-                Value::Object(obj)
-            } else {
-                toon_rows(storage, target, limit)?
-            };
-            writeln!(out, "{}", toon_rust::encode(value, None))?;
-        }
+        snapshot.commit()?;
+        out.flush()?;
+        Ok(())
     }
-    snapshot.commit()?;
-    out.flush()?;
-    Ok(())
-}
 
-pub(super) fn to_stdout(
-    storage: &Storage,
-    target: &ExportTarget,
-    format: &ExportFormat,
-    limit: Option<usize>,
-) -> Result<()> {
-    let mut out = BufWriter::new(io::stdout().lock());
-    match write_data(&mut out, storage, target, format, limit) {
-        Err(error)
-            if error.chain().any(|cause| {
-                cause
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
-                    || cause
-                        .downcast_ref::<serde_json::Error>()
-                        .is_some_and(|e| e.io_error_kind() == Some(io::ErrorKind::BrokenPipe))
-            }) =>
-        {
-            Ok(())
+    pub(super) fn to_stdout(&self, format: &ExportFormat) -> Result<()> {
+        let mut out = BufWriter::new(io::stdout().lock());
+        match self.write_data(&mut out, format) {
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+                        || cause
+                            .downcast_ref::<serde_json::Error>()
+                            .is_some_and(|e| e.io_error_kind() == Some(io::ErrorKind::BrokenPipe))
+                }) =>
+            {
+                Ok(())
+            }
+            result => result,
         }
-        result => result,
     }
-}
 
-pub(super) fn to_file(
-    path: &Path,
-    db: &Path,
-    storage: &Storage,
-    target: &ExportTarget,
-    format: &ExportFormat,
-    limit: Option<usize>,
-) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = path.file_name().context("Expected an export filename")?;
-    let dest = if path.exists() {
-        path.canonicalize()?
-    } else {
-        parent.canonicalize()?.join(name)
-    };
-    let database = db.canonicalize()?;
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut protected = database.as_os_str().to_owned();
-        protected.push(suffix);
-        anyhow::ensure!(
-            dest != PathBuf::from(protected),
-            "Export destination would overwrite the archive database: {}",
-            path.display()
-        );
+    pub(super) fn to_file(&self, path: &Path, db: &Path, format: &ExportFormat) -> Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = path.file_name().context("Expected an export filename")?;
+        let dest = if path.exists() {
+            path.canonicalize()?
+        } else {
+            parent.canonicalize()?.join(name)
+        };
+        let database = db.canonicalize()?;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut protected = database.as_os_str().to_owned();
+            protected.push(suffix);
+            anyhow::ensure!(
+                dest != PathBuf::from(protected),
+                "Export destination would overwrite the archive database: {}",
+                path.display()
+            );
+        }
+        let meta = match fs::metadata(&dest) {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if meta.as_ref().is_some_and(|m| !m.is_file()) {
+            let output = fs::OpenOptions::new().write(true).open(&dest)?;
+            return self.write_data(&mut BufWriter::new(output), format);
+        }
+        if meta.is_some() {
+            // Preserve the write permission check that opening an existing export requires.
+            fs::OpenOptions::new().write(true).open(&dest)?;
+        }
+        let mut file = tempfile::NamedTempFile::new_in(
+            dest.parent().context("Expected an export directory")?,
+        )?;
+        self.write_data(&mut BufWriter::new(file.as_file_mut()), format)?;
+        if let Some(meta) = meta {
+            file.as_file().set_permissions(meta.permissions())?;
+        }
+        file.persist(&dest)
+            .with_context(|| format!("Publishing export to {}", dest.display()))?;
+        Ok(())
     }
-    let meta = match fs::metadata(&dest) {
-        Ok(meta) => Some(meta),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
-    if meta.as_ref().is_some_and(|m| !m.is_file()) {
-        let output = fs::OpenOptions::new().write(true).open(&dest)?;
-        return write_data(&mut BufWriter::new(output), storage, target, format, limit);
-    }
-    if meta.is_some() {
-        // Preserve the write permission check that opening an existing export requires.
-        fs::OpenOptions::new().write(true).open(&dest)?;
-    }
-    let mut file =
-        tempfile::NamedTempFile::new_in(dest.parent().context("Expected an export directory")?)?;
-    write_data(
-        &mut BufWriter::new(file.as_file_mut()),
-        storage,
-        target,
-        format,
-        limit,
-    )?;
-    if let Some(meta) = meta {
-        file.as_file().set_permissions(meta.permissions())?;
-    }
-    file.persist(&dest)
-        .with_context(|| format!("Publishing export to {}", dest.display()))?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -314,23 +319,13 @@ mod tests {
             peer: Storage::open(&db)?,
             bytes: Vec::new(),
         };
-        write_data(
-            &mut sink,
-            &store,
-            &ExportTarget::All,
-            &ExportFormat::Jsonl,
-            None,
-        )?;
+        Export::new(&store, &ExportTarget::All, None, None)?
+            .write_data(&mut sink, &ExportFormat::Jsonl)?;
         let first: Value = serde_json::from_slice(&sink.bytes)?;
         assert_eq!(first["type"], "like");
         let mut next = Vec::new();
-        write_data(
-            &mut next,
-            &store,
-            &ExportTarget::All,
-            &ExportFormat::Json,
-            Some(1),
-        )?;
+        Export::new(&store, &ExportTarget::All, Some(1), None)?
+            .write_data(&mut next, &ExportFormat::Json)?;
         let next: Value = serde_json::from_slice(&next)?;
         assert_eq!(next["bookmarks"][0]["tweet_id"], "later");
         assert_eq!(next["conversations"], serde_json::json!([]));
@@ -349,28 +344,16 @@ mod tests {
         )?;
         fs::write(&dest, b"previous export")?;
         assert!(
-            to_file(
-                &dest,
-                &db,
-                &store,
-                &ExportTarget::Likes,
-                &ExportFormat::Jsonl,
-                None
-            )
-            .is_err()
+            Export::new(&store, &ExportTarget::Likes, None, None)?
+                .to_file(&dest, &db, &ExportFormat::Jsonl)
+                .is_err()
         );
         assert_eq!(fs::read(&dest)?, b"previous export");
         for path in [&db, &temp.path().join("archive.db-wal")] {
             assert!(
-                to_file(
-                    path,
-                    &db,
-                    &store,
-                    &ExportTarget::Likes,
-                    &ExportFormat::Json,
-                    Some(0)
-                )
-                .is_err()
+                Export::new(&store, &ExportTarget::Likes, Some(0), None)?
+                    .to_file(path, &db, &ExportFormat::Json)
+                    .is_err()
             );
         }
         let count: u32 = store
@@ -399,13 +382,8 @@ mod tests {
         })?;
 
         let mut single = Vec::new();
-        write_data(
-            &mut single,
-            &store,
-            &ExportTarget::Conversations,
-            &ExportFormat::Json,
-            Some(1),
-        )?;
+        Export::new(&store, &ExportTarget::Conversations, Some(1), None)?
+            .write_data(&mut single, &ExportFormat::Json)?;
         let rows: Vec<Value> = serde_json::from_slice(&single)?;
         let expected = serde_json::json!({
             "conversation_id": "room", "name": "Book club", "participant_ids": ["42", "73"],
@@ -413,18 +391,43 @@ mod tests {
         });
         assert_eq!(rows.as_slice(), std::slice::from_ref(&expected));
         let mut combined = Vec::new();
-        write_data(
-            &mut combined,
-            &store,
-            &ExportTarget::All,
-            &ExportFormat::Jsonl,
-            None,
-        )?;
+        Export::new(&store, &ExportTarget::All, None, None)?
+            .write_data(&mut combined, &ExportFormat::Jsonl)?;
         let record: Value = serde_json::from_slice(&combined)?;
         assert_eq!(
             record,
             serde_json::json!({"type": "conversation", "data": expected})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn transcript_selects_one_exact_conversation_in_chronological_order() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Storage::open(temp.path().join("archive.db"))?;
+        store.connection().execute_batch(r#"
+            INSERT INTO dm_conversations(conversation_id, participant_ids, message_count)
+                VALUES ('room_1', 'a,group', 3), ('roomA1', 'x,y', 1);
+            INSERT INTO direct_messages
+                (id, conversation_id, sender_id, recipient_id, text, created_at, urls_json, media_urls_json)
+                VALUES ('3','room_1','a','group','last','2024-01-02T00:00:00Z','[]','[]'),
+                       ('x','roomA1','x','y','separate','2024-01-01T00:00:00Z','[]','[]'),
+                       ('2','room_1','a','group','second','2024-01-01T00:00:00Z','[]','[]'),
+                       ('1','room_1','a','group','first','2024-01-01T00:00:00Z','[]','[]');
+        "#)?;
+        let transcript = Export::new(&store, &ExportTarget::Dms, Some(2), Some("room_1"))?;
+        let mut bytes = Vec::new();
+        transcript.write_data(&mut bytes, &ExportFormat::Jsonl)?;
+        let messages = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<DirectMessage>()
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        assert_eq!(
+            messages.iter().map(|dm| dm.id.as_str()).collect::<Vec<_>>(),
+            ["1", "2"]
+        );
+        assert!(messages.iter().all(|dm| dm.conversation_id == "room_1"));
+
+        assert!(Export::new(&store, &ExportTarget::All, None, Some("room_1")).is_err());
         Ok(())
     }
 
@@ -437,13 +440,8 @@ mod tests {
             ["line 1,\r\n\"line 2\""],
         )?;
         let mut bytes = Vec::new();
-        write_data(
-            &mut bytes,
-            &store,
-            &ExportTarget::Likes,
-            &ExportFormat::Csv,
-            None,
-        )?;
+        Export::new(&store, &ExportTarget::Likes, None, None)?
+            .write_data(&mut bytes, &ExportFormat::Csv)?;
         assert_eq!(
             String::from_utf8(bytes)?,
             "expanded_url,full_text,tweet_id\n,\"line 1,\r\n\"\"line 2\"\"\",1\n"

@@ -4442,16 +4442,22 @@ fn cmd_export(cli: &Cli, args: &cli::ExportArgs, output: &Output) -> Result<()> 
     }
 
     let storage = Storage::open(&db_path)?;
+    let export = export::Export::new(
+        &storage,
+        &args.what,
+        args.limit,
+        args.conversation.as_deref(),
+    )?;
     let format = ExportFormat::from_output(&cli.format);
 
     if let Some(path) = &args.output {
-        export::to_file(path, &db_path, &storage, &args.what, &format, args.limit)?;
+        export.to_file(path, &db_path, &format)?;
         output.print(&format!(
             "[green]✓[/] Exported to [bold]{}[/]",
             path.display()
         ));
     } else {
-        export::to_stdout(&storage, &args.what, &format, args.limit)?;
+        export.to_stdout(&format)?;
     }
     Ok(())
 }

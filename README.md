@@ -630,12 +630,13 @@ xf list account --format json
 
 Export indexed records (`tweets`, `likes`, `dms`, `conversations`, `bookmarks`, `grok`, `followers`, `following`, `blocks`, `mutes`) in `json`, `jsonl`, `csv`, or `toon`. JSON, JSONL and CSV stream from a single SQLite snapshot. Use `xf export all --format jsonl` for a combined stream with a type on each record. File output replaces an existing export after the complete archive has been written.
 
-Use `conversations` to export group names, observed participants, message counts, and first and last message dates. Groups with only membership or rename events appear here with zero messages. Combined exports include these summaries alongside individual DMs, joined by `conversation_id`.
+Use `conversations` to export group names, observed participants, message counts, and first and last message dates. Groups with only membership or rename events appear here with zero messages. Combined exports include these summaries alongside individual DMs, joined by `conversation_id`. To export one transcript, pass its ID to `export dms --conversation`. The transcript starts at the oldest message and includes up to `--limit N` messages when specified.
 
 ```bash
 xf export tweets --format jsonl -o tweets.jsonl
 xf export bookmarks --format toon
 xf export conversations --format jsonl -o conversations.jsonl
+xf export dms --conversation 123-456 --format jsonl -o transcript.jsonl
 xf export likes --format csv -o likes.csv
 ```
 

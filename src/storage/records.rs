@@ -22,11 +22,34 @@ impl Storage {
     pub fn visit_records<R: ArchiveRecord>(
         &self,
         limit: Option<usize>,
+        visit: impl FnMut(R) -> Result<()>,
+    ) -> Result<()> {
+        let limit = limit.map_or(-1, super::limit_to_i64);
+        self.visit_query(R::LIST_QUERY, [limit], visit)
+    }
+
+    /// Visit one DM conversation in transcript order, oldest messages first.
+    pub fn visit_conversation_messages(
+        &self,
+        conversation_id: &str,
+        limit: Option<usize>,
+        visit: impl FnMut(DirectMessage) -> Result<()>,
+    ) -> Result<()> {
+        const QUERY: &str = "SELECT id, conversation_id, sender_id, recipient_id, text,
+            created_at, urls_json, media_urls_json FROM direct_messages
+            WHERE conversation_id = ? ORDER BY created_at ASC, id ASC LIMIT ?";
+        let limit = limit.map_or(-1, super::limit_to_i64);
+        self.visit_query(QUERY, rusqlite::params![conversation_id, limit], visit)
+    }
+
+    fn visit_query<R: ArchiveRecord>(
+        &self,
+        query: &str,
+        params: impl rusqlite::Params,
         mut visit: impl FnMut(R) -> Result<()>,
     ) -> Result<()> {
-        let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
-        let mut stmt = self.conn.prepare_cached(R::LIST_QUERY)?;
-        let mut rows = stmt.query([limit])?;
+        let mut stmt = self.conn.prepare_cached(query)?;
+        let mut rows = stmt.query(params)?;
         while let Some(row) = rows.next()? {
             visit(R::read(row)?)?;
         }
@@ -38,7 +61,7 @@ impl Storage {
         query: &str,
         limit: Option<usize>,
     ) -> Result<Vec<R>> {
-        let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+        let limit = limit.map_or(-1, super::limit_to_i64);
         let mut stmt = self.conn.prepare_cached(query)?;
         let rows = stmt.query_map([limit], R::read)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

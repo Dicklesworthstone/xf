@@ -383,6 +383,10 @@ pub struct ExportArgs {
     /// What to export
     pub what: ExportTarget,
 
+    /// Export messages from this exact DM conversation, oldest first
+    #[arg(long, value_name = "ID")]
+    pub conversation: Option<String>,
+
     /// Output file path (stdout if not specified)
     #[arg(long, short = 'o')]
     pub output: Option<PathBuf>,
@@ -779,6 +783,7 @@ pub enum ExportTarget {
     Likes,
     #[value(alias = "dm")]
     Dms,
+    /// DM conversation names, observed participants, and message counts
     #[value(alias = "conversation")]
     Conversations,
     #[value(alias = "bookmark")]

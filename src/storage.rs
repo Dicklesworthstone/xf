@@ -2649,30 +2649,11 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_conversation_messages(&self, conversation_id: &str) -> Result<Vec<DirectMessage>> {
-        let mut stmt = self.conn.prepare(
-            r"
-            SELECT id, conversation_id, sender_id, recipient_id, text, created_at, urls_json, media_urls_json
-            FROM direct_messages
-            WHERE conversation_id = ?
-            ORDER BY created_at ASC, id ASC
-            ",
-        )?;
-
-        let messages = stmt
-            .query_map(params![conversation_id], |row| {
-                Ok(DirectMessage {
-                    id: row.get(0)?,
-                    conversation_id: row.get(1)?,
-                    sender_id: row.get(2)?,
-                    recipient_id: row.get(3)?,
-                    text: row.get(4)?,
-                    created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(5)?),
-                    urls: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or_default(),
-                    media_urls: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
+        let mut messages = Vec::new();
+        self.visit_conversation_messages(conversation_id, None, |message| {
+            messages.push(message);
+            Ok(())
+        })?;
         Ok(messages)
     }
 
