@@ -206,7 +206,7 @@ impl ArchiveParser {
         for (note_index, (note, _)) in notes.iter().enumerate() {
             if let Some(candidates) = tweets_by_second.get(&note.created_at.timestamp()) {
                 for &(tweet_index, prefix) in candidates {
-                    if note.text.len() > prefix.len() && note.text.starts_with(prefix) {
+                    if Self::note_extends_preview(prefix, &tweets[tweet_index].urls, &note.text) {
                         matches[tweet_index].push(note_index);
                         note_matches[note_index] += 1;
                     }
@@ -264,6 +264,68 @@ impl ArchiveParser {
             }
         })?;
         (!prefix.trim().is_empty()).then_some(prefix)
+    }
+
+    /// Compare the entire preview, allowing the status export's HTML escapes
+    /// and shortened URLs to represent literal text in the note export.
+    fn note_extends_preview(prefix: &str, urls: &[TweetUrl], body: &str) -> bool {
+        static TOKENS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"&(?:amp|lt|gt);|https?://t\.co/[A-Za-z0-9]+")
+                .expect("valid preview token regex")
+        });
+        if let Some(tail) = body.strip_prefix(prefix) {
+            return !tail.is_empty();
+        }
+        let mut remaining = body;
+        let mut offset = 0;
+        for token in TOKENS.find_iter(prefix) {
+            let Some(after_literal) = remaining.strip_prefix(&prefix[offset..token.start()]) else {
+                return false;
+            };
+            offset = token.end();
+            let raw = token.as_str();
+            if let Some(tail) = after_literal.strip_prefix(raw) {
+                remaining = tail;
+                continue;
+            }
+            let equivalent = match raw {
+                "&amp;" => "&",
+                "&lt;" => "<",
+                "&gt;" => ">",
+                short_url => {
+                    let mut expansions = urls
+                        .iter()
+                        .filter(|url| url.url == short_url)
+                        .filter_map(|url| url.expanded_url.as_deref());
+                    let Some(expanded) = expansions.next() else {
+                        return false;
+                    };
+                    if !(expanded.starts_with("https://") || expanded.starts_with("http://"))
+                        || expansions.any(|other| other != expanded)
+                    {
+                        return false;
+                    }
+                    expanded
+                }
+            };
+            let Some(tail) = after_literal.strip_prefix(equivalent) else {
+                return false;
+            };
+            // If the preview ends at this shortened link, do not mistake a
+            // longer URL with the same initial path for the archived URL.
+            if offset == prefix.len()
+                && raw.starts_with("http")
+                && !tail
+                    .trim_start_matches(['.', ',', '!', '?', ')', ']', ':', ';'])
+                    .starts_with(char::is_whitespace)
+            {
+                return false;
+            }
+            remaining = tail;
+        }
+        remaining
+            .strip_prefix(&prefix[offset..])
+            .is_some_and(|tail| !tail.is_empty())
     }
 
     /// Retain overlapping records so archive diagnostics can detect duplicate IDs.
@@ -999,6 +1061,63 @@ mod tests {
         assert_eq!(
             actual.iter().map(|t| &t.full_text).collect::<Vec<_>>(),
             rows.iter().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn note_tweets_match_escaped_text_and_the_status_own_url_entities() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let preview = "🦀 A &amp; B &lt; C &gt; D https://t.co/abc (see https://t.co/Z9) summary";
+        let expanded = "🦀 A & B < C > D https://example.org/a (see https://t.co/Z9) summary";
+        let status = |id, text: &str| {
+            serde_json::json!({"tweet":{
+                "id_str":id, "created_at":"Fri Jan 09 15:12:21 +0000 2026",
+                "full_text":format!("{text}… https://t.co/preview"),
+                "entities":{"urls":[
+                    {"url":"https://t.co/abc", "expanded_url":"https://example.org/a"},
+                    {"url":"https://t.co/Z9", "expanded_url":"https://example.org/b"}
+                ]}
+            }})
+        };
+        let note = |id, text: &str| {
+            serde_json::json!({"noteTweet":{
+                "noteTweetId":id, "createdAt":"2026-01-09T15:12:21.321Z",
+                "core":{"text":text}
+            }})
+        };
+        let posts = serde_json::json!([status("status", preview)]);
+        let full = format!("{expanded} with a searchable tail");
+        let notes = serde_json::json!([
+            note("full", &full),
+            // Equal normalized text without a continuation is not a long-form body.
+            note("short", expanded),
+            note(
+                "different-url",
+                &full.replace("example.org/a", "example.org/z")
+            ),
+            note("different-ending", &full.replace("summary", "other"))
+        ]);
+        write_part(&data, "tweets.js", &posts);
+        write_part(&data, "note-tweet.js", &notes);
+        let parser = ArchiveParser::new(archive.path());
+        let tweets = parser.parse_tweets().unwrap();
+        assert_eq!(tweets[0].full_text, full);
+        assert_eq!(tweets[0].id, "status");
+        assert_eq!(tweets[0].urls.len(), 2);
+
+        // A verbatim preview competing with a normalized one is still ambiguous.
+        write_part(
+            &data,
+            "tweets-part1.js",
+            &serde_json::json!([status("second", expanded)]),
+        );
+        let tweets = parser.parse_tweets().unwrap();
+        assert!(
+            tweets
+                .iter()
+                .all(|t| t.full_text.ends_with("… https://t.co/preview"))
         );
     }
 

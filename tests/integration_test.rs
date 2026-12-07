@@ -118,8 +118,8 @@ fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Re
     let dir = TempDir::new()?;
     let data = dir.path().join("data");
     std::fs::create_dir(&data)?;
-    let prefix = "An archived long-form post whose later paragraphs must remain searchable";
-    let preview = format!("{prefix}…");
+    let prefix = "Archive research & results from https://example.org/report";
+    let preview = "Archive research &amp; results from https://t.co/archive…";
     let full_text = format!(
         "{prefix}. {} Final discovery: orbital telescope spectroscopy 🔭",
         "Background discussion of Rust archive preservation. ".repeat(150)
@@ -127,6 +127,7 @@ fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Re
     let posts = serde_json::json!([{"tweet":{
         "id_str":"9007199254740993123", "created_at":"Fri Jan 09 15:12:21 +0000 2026",
         "full_text":preview, "favorite_count":"42", "retweet_count":"7",
+        "entities":{"urls":[{"url":"https://t.co/archive","expanded_url":"https://example.org/report"}]},
         "in_reply_to_status_id_str":"9007199254740993000"
     }}]);
     let notes = serde_json::json!([{"noteTweet":{
@@ -192,7 +193,7 @@ fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Re
     assert_eq!(hits[0].doc_id, stored.id);
     // The hash model measures lexical overlap. Tail coverage must improve on
     // indexing only the source preview, independently of any model download.
-    let old_vector = embedder.embed(&canonicalize_for_embedding(&preview))?;
+    let old_vector = embedder.embed(&canonicalize_for_embedding(preview))?;
     assert!(hits[0].score > dot_product(&query, &old_vector));
     Ok(())
 }
