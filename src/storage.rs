@@ -9,7 +9,7 @@ use crate::doctor::{CheckCategory, CheckStatus, HealthCheck, TableStat};
 use crate::model::{
     Account, ArchiveInfo, ArchiveStats, Block, Bookmark, DirectMessage, DmArchive, DmConversation,
     DmConversationSummary, DmGroupDetails, Follower, Following, GrokMessage, Like, Mute, Profile,
-    Tweet,
+    Tweet, TweetArchive,
 };
 use crate::{format_bytes_i64, format_number};
 use anyhow::{Context, Result};
@@ -22,7 +22,7 @@ use std::path::Path;
 use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf};
 use tracing::info;
 
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 /// Input preparation and vector geometry used by newly published embeddings.
 pub const EMBEDDING_PIPELINE_REVISION: &str = "retrieval-v2";
@@ -1165,6 +1165,18 @@ impl Storage {
             CREATE INDEX IF NOT EXISTS idx_tweets_created_at ON tweets(created_at);
             CREATE INDEX IF NOT EXISTS idx_tweets_in_reply_to ON tweets(in_reply_to_status_id);
 
+            -- A replacement status row drops its old Note provenance automatically.
+            CREATE TABLE IF NOT EXISTS confirmed_note_tweets (
+                tweet_id TEXT PRIMARY KEY REFERENCES tweets(id) ON DELETE CASCADE
+            );
+            CREATE TRIGGER IF NOT EXISTS clear_changed_note_provenance
+            AFTER UPDATE OF created_at, full_text, is_retweet ON tweets
+            WHEN OLD.created_at IS NOT NEW.created_at OR OLD.full_text IS NOT NEW.full_text
+                 OR OLD.is_retweet IS NOT NEW.is_retweet
+            BEGIN
+                DELETE FROM confirmed_note_tweets WHERE tweet_id = OLD.id;
+            END;
+
             -- Likes
             CREATE TABLE IF NOT EXISTS likes (
                 tweet_id TEXT PRIMARY KEY,
@@ -1422,6 +1434,63 @@ impl Storage {
             .transpose()
     }
 
+    /// Restore a prior body when its status ID, timestamp, and complete marked preview agree.
+    fn stored_note_bodies(
+        tx: &Connection,
+        archive: &TweetArchive,
+    ) -> Result<HashMap<usize, (String, bool)>> {
+        let mut restored = HashMap::new();
+        if archive.unresolved_previews.is_empty() {
+            return Ok(restored);
+        }
+        let mut query = tx.prepare(
+            "SELECT created_at, full_text, EXISTS(
+                SELECT 1 FROM confirmed_note_tweets WHERE tweet_id = tweets.id
+             ) FROM tweets WHERE id = ?1 AND is_retweet = 0",
+        )?;
+        for &index in &archive.unresolved_previews {
+            let tweet = archive
+                .tweets
+                .get(index)
+                .context("Invalid staged tweet preview index")?;
+            let stored = query
+                .query_row([&tweet.id], |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                })
+                .optional()?;
+            if let Some((date, body, confirmed)) = stored
+                && parse_rfc3339_opt(date) == Some(tweet.created_at)
+                && crate::parser::ArchiveParser::stored_body_extends_preview(
+                    tweet, &body, confirmed,
+                )
+            {
+                restored.insert(index, (body, confirmed));
+            }
+        }
+        Ok(restored)
+    }
+
+    /// Merge stored Note bodies into unresolved previews and save the same text used for indexing.
+    pub fn store_tweet_archive(&mut self, archive: &mut TweetArchive) -> Result<usize> {
+        let tx = self.conn.savepoint()?;
+        let restored = Self::stored_note_bodies(&tx, archive)?;
+        let count =
+            Self::store_tweet_rows(&tx, &archive.tweets, &archive.confirmed_notes, &restored)?;
+        tx.commit()?;
+        for (index, (body, confirmed)) in restored {
+            archive.tweets[index].full_text = body;
+            if confirmed {
+                archive.confirmed_notes.push(index);
+            }
+        }
+        archive.unresolved_previews.clear();
+        Ok(count)
+    }
+
     /// Store tweets in a transaction.
     ///
     /// # Errors
@@ -1429,6 +1498,17 @@ impl Storage {
     /// Returns an error if any tweet insert fails.
     pub fn store_tweets(&mut self, tweets: &[Tweet]) -> Result<usize> {
         let tx = self.conn.savepoint()?;
+        let count = Self::store_tweet_rows(&tx, tweets, &[], &HashMap::new())?;
+        tx.commit()?;
+        Ok(count)
+    }
+
+    fn store_tweet_rows(
+        tx: &Connection,
+        tweets: &[Tweet],
+        confirmed_notes: &[usize],
+        restored: &HashMap<usize, (String, bool)>,
+    ) -> Result<usize> {
         let mut count = 0;
         let mut invalidated_slots = HashSet::new();
 
@@ -1448,11 +1528,19 @@ impl Storage {
 
             let mut stmt = tx.prepare(
                 r"
-                INSERT OR REPLACE INTO tweets
+                INSERT INTO tweets
                 (id, created_at, full_text, source, favorite_count, retweet_count, lang,
                  in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
                  is_retweet, hashtags_json, mentions_json, urls_json, media_json)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    (created_at, full_text, source, favorite_count, retweet_count, lang,
+                     in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
+                     is_retweet, hashtags_json, mentions_json, urls_json, media_json) =
+                    (excluded.created_at, excluded.full_text, excluded.source, excluded.favorite_count,
+                     excluded.retweet_count, excluded.lang, excluded.in_reply_to_status_id,
+                     excluded.in_reply_to_user_id, excluded.in_reply_to_screen_name, excluded.is_retweet,
+                     excluded.hashtags_json, excluded.mentions_json, excluded.urls_json, excluded.media_json)
                 ",
             )?;
             let mut fts_stmt =
@@ -1464,16 +1552,19 @@ impl Storage {
                  RETURNING model_id",
             )?;
 
-            for tweet in tweets {
+            for (index, tweet) in tweets.iter().enumerate() {
+                let body = restored
+                    .get(&index)
+                    .map_or(tweet.full_text.as_str(), |(body, _)| body.as_str());
                 Self::invalidate_changed_embeddings(
                     &mut invalidate,
-                    params![tweet.id, tweet.full_text],
+                    params![tweet.id, body],
                     &mut invalidated_slots,
                 )?;
                 stmt.execute(params![
                     tweet.id,
                     tweet.created_at.to_rfc3339(),
-                    tweet.full_text,
+                    body,
                     tweet.source,
                     tweet.favorite_count,
                     tweet.retweet_count,
@@ -1487,14 +1578,23 @@ impl Storage {
                     serde_json::to_string(&tweet.urls)?,
                     serde_json::to_string(&tweet.media)?,
                 ])?;
-                fts_stmt.execute(params![&tweet.id, &tweet.full_text])?;
+                fts_stmt.execute(params![&tweet.id, body])?;
                 count += 1;
             }
         }
 
-        Self::invalidate_embedding_slots(&tx, &invalidated_slots)?;
-        Self::invalidate_lexical_generation(&tx, count)?;
-        tx.commit()?;
+        if !confirmed_notes.is_empty() {
+            let mut insert =
+                tx.prepare("INSERT OR IGNORE INTO confirmed_note_tweets (tweet_id) VALUES (?)")?;
+            for &index in confirmed_notes {
+                let tweet = tweets
+                    .get(index)
+                    .context("Invalid staged Note Tweet index")?;
+                insert.execute([&tweet.id])?;
+            }
+        }
+        Self::invalidate_embedding_slots(tx, &invalidated_slots)?;
+        Self::invalidate_lexical_generation(tx, count)?;
         info!("Stored {} tweets", count);
         Ok(count)
     }
@@ -6288,6 +6388,58 @@ mod tests {
             Storage::open_existing(&path)?.get_meta("check")?.as_deref(),
             Some("persisted")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn v9_note_text_survives_upgrade_and_replacing_a_status_clears_its_provenance() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("archive.db");
+        let mut storage = Storage::open(&path)?;
+        let mut tweet = create_test_tweet("1", "Original unmarked long body");
+        storage.store_tweets(std::slice::from_ref(&tweet))?;
+        storage.conn.execute_batch(
+            "DROP TRIGGER clear_changed_note_provenance; DROP TABLE confirmed_note_tweets;",
+        )?;
+        storage.set_schema_version(9)?;
+        drop(storage);
+
+        let mut storage = Storage::open(&path)?;
+        assert_eq!(storage.get_schema_version()?, SCHEMA_VERSION);
+        tweet.full_text = "Original…".into();
+        let preview = || TweetArchive {
+            tweets: vec![tweet.clone()],
+            unresolved_previews: vec![0],
+            confirmed_notes: vec![],
+        };
+        let mut partial = preview();
+        storage.store_tweet_archive(&mut partial)?;
+        assert_eq!(partial.tweets[0].full_text, "Original unmarked long body");
+        let mut confirmed = preview();
+        confirmed.tweets[0].full_text = "Original confirmed Note…".into();
+        confirmed.unresolved_previews.clear();
+        confirmed.confirmed_notes.push(0);
+        storage.store_tweet_archive(&mut confirmed)?;
+
+        confirmed.tweets[0].favorite_count += 1;
+        storage.store_tweets(&confirmed.tweets)?;
+        let mut retry = preview();
+        storage.conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_update BEFORE UPDATE ON tweets
+             BEGIN SELECT RAISE(ABORT, 'forced update failure'); END;",
+        )?;
+        assert!(storage.store_tweet_archive(&mut retry).is_err());
+        assert_eq!(retry.tweets[0].full_text, "Original…");
+        storage.conn.execute("DROP TRIGGER reject_update", [])?;
+        storage.store_tweet_archive(&mut retry)?;
+        assert_eq!(retry.tweets[0].full_text, "Original confirmed Note…");
+
+        let mut replacement = tweet.clone();
+        replacement.full_text = "Original unrelated preview…".into();
+        storage.store_tweets(&[replacement])?;
+        let mut next = preview();
+        storage.store_tweet_archive(&mut next)?;
+        assert_eq!(next.tweets[0].full_text, "Original…");
         Ok(())
     }
 

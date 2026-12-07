@@ -234,6 +234,149 @@ fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Re
 }
 
 #[test]
+fn partial_import_keeps_note_tails_searchable_across_index_rebuilds() -> anyhow::Result<()> {
+    use std::process::Command;
+
+    let folder = TempDir::new()?;
+    let data = folder.path().join("data");
+    std::fs::create_dir(&data)?;
+    std::fs::write(
+        data.join("manifest.js"),
+        r#"window.YTD.manifest = {"userInfo":{"accountId":"1","userName":"test"}};"#,
+    )?;
+    let date = "Fri Jan 09 15:12:21 +0000 2026";
+    let post = |id: &str, text: &str, created_at: &str| {
+        serde_json::json!({
+            "tweet": {
+                "id_str": id,
+                "created_at": created_at,
+                "full_text": text,
+            }
+        })
+    };
+    let note = |id: &str, text: &str| {
+        serde_json::json!({"noteTweet":{
+            "noteTweetId":id,"createdAt":"2026-01-09T15:12:21.123Z","core":{"text":text}
+        }})
+    };
+    let write = |file: &str, items: &[serde_json::Value]| -> anyhow::Result<()> {
+        let records = serde_json::to_string(items)?;
+        let stem = file.replace('-', "_");
+        std::fs::write(
+            data.join(format!("{file}.js")),
+            format!("window.YTD.{stem}.part0 = {records};"),
+        )?;
+        Ok(())
+    };
+    let output = TempDir::new()?;
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let run = |index: &std::path::Path, embeddings: &[&str]| -> anyhow::Result<()> {
+        let result = Command::new(env!("CARGO_BIN_EXE_xf"))
+            .env("XDG_CONFIG_HOME", output.path().join("config"))
+            .env_remove("XF_DIMS")
+            .env("XF_DAEMON", "0")
+            .arg("--db")
+            .arg(&db)
+            .arg("--index")
+            .arg(index)
+            .arg("index")
+            .arg(folder.path())
+            .args(["--only", "tweet", "--quiet"])
+            .args(embeddings)
+            .output()?;
+        anyhow::ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(())
+    };
+    let preview = "Observations &amp; notes… https://t.co/report";
+    let body = "Observations & notes from an unusually bright kilonova";
+    write(
+        "tweets",
+        &[
+            post("1", preview, date),
+            post("2", "Draft…", date),
+            post("3", "Timing…", date),
+            post("4", "Latest…", date),
+            post("5", "Conflicting…", date),
+            post("6", "Unresolved same… https://t.co/old", date),
+            post("7", "Unresolved longer previous…", date),
+            post("8", "Astronomy…", date),
+        ],
+    )?;
+    write(
+        "note-tweet",
+        &[
+            note("101", body),
+            note("102", "Draft original longer version"),
+            note("103", "Timing original longer version"),
+            note("104", "Latest version kept expanding"),
+            note("105", "Conflicting original full text"),
+            note("108", "Astronomy evidence delayed…"),
+        ],
+    )?;
+    run(&index, &["--sync-embeddings", "--model", "hash"])?;
+    std::fs::remove_file(data.join("note-tweet.js"))?;
+    run(&index, &["--no-embeddings"])?;
+    assert_eq!(Storage::open(&db)?.get_tweet("1")?.unwrap().full_text, body);
+
+    let mut retained = post("1", preview, date);
+    retained["tweet"]["favorite_count"] = serde_json::json!("27");
+    write(
+        "tweets",
+        &[
+            retained,
+            post("2", "Draft", date),
+            post("3", "Timing…", "Fri Jan 09 15:12:22 +0000 2026"),
+            post("4", "Latest…", date),
+            post("5", "Conflicting…", date),
+            post("6", "Unresolved same… https://t.co/new", date),
+            post("7", "Unresolved…", date),
+            post("8", "Astronomy…", date),
+        ],
+    )?;
+    write(
+        "note-tweet",
+        &[
+            note("104", "Latest version…"),
+            note("105", "Conflicting version one"),
+            note("106", "Conflicting version two"),
+        ],
+    )?;
+    // Update an existing Tantivy index, then recover a fresh one from SQLite.
+    for destination in [&index, &output.path().join("rebuilt")] {
+        run(destination, &["--no-embeddings"])?;
+        let storage = Storage::open(&db)?;
+        let tweet = storage.get_tweet("1")?.unwrap();
+        assert_eq!(tweet.full_text, body);
+        assert_eq!(tweet.favorite_count, 27);
+        assert!(storage.get_embedding("1", "tweet")?.is_some());
+        assert!(storage.get_embedding("2", "tweet")?.is_none());
+        let sqlite_hits = storage.search_tweets("kilonova", 10)?;
+        assert_eq!(sqlite_hits.len(), 1);
+        assert_eq!(sqlite_hits[0].id, "1");
+        let lexical_hits = SearchEngine::open(destination)?.search("kilonova", None, 10)?;
+        assert_eq!(lexical_hits.len(), 1);
+        assert_eq!(lexical_hits[0].text, body);
+        for (id, expected) in [
+            ("2", "Draft"),
+            ("3", "Timing…"),
+            ("4", "Latest version…"),
+            ("5", "Conflicting…"),
+            ("6", "Unresolved same… https://t.co/new"),
+            ("7", "Unresolved…"),
+            ("8", "Astronomy evidence delayed…"),
+        ] {
+            assert_eq!(storage.get_tweet(id)?.unwrap().full_text, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn group_conversations_keep_names_and_observed_members_across_imports_and_repair()
 -> anyhow::Result<()> {
     let dir = TempDir::new()?;

@@ -5,8 +5,8 @@
 
 use crate::model::{
     Account, ArchiveInfo, Block, Bookmark, DirectMessage, DmArchive, DmConversation,
-    DmGroupDetails, Follower, Following, GrokMessage, Like, Mute, Profile, Tweet, TweetMedia,
-    TweetUrl, UserMention, VideoVariant,
+    DmGroupDetails, Follower, Following, GrokMessage, Like, Mute, Profile, Tweet, TweetArchive,
+    TweetMedia, TweetUrl, UserMention, VideoVariant,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -274,13 +274,23 @@ impl ArchiveParser {
     ///
     /// Returns an error if the tweets file cannot be read or parsed.
     pub fn parse_tweets(&self) -> Result<Vec<Tweet>> {
+        Ok(self.parse_tweet_archive()?.tweets)
+    }
+
+    /// Keep unresolved previews so an incremental import can consult prior bodies.
+    pub fn parse_tweet_archive(&self) -> Result<TweetArchive> {
         info!("Parsing tweets...");
 
         let mut tweets = self.parse_tweet_records()?;
         let mut seen_ids = HashSet::new();
         tweets.retain(|tweet| seen_ids.insert(tweet.id.clone()));
-        self.restore_note_tweet_text(&mut tweets)?;
-        if tweets.iter().any(|tweet| !tweet.media.is_empty()) {
+        let mut archive = TweetArchive {
+            tweets,
+            unresolved_previews: Vec::new(),
+            confirmed_notes: Vec::new(),
+        };
+        self.restore_note_tweet_text(&mut archive)?;
+        if archive.tweets.iter().any(|tweet| !tweet.media.is_empty()) {
             let directory_media;
             let files = match &self.zip_media {
                 Some(files) => files,
@@ -289,12 +299,12 @@ impl ArchiveParser {
                     &directory_media
                 }
             };
-            for tweet in &mut tweets {
+            for tweet in &mut archive.tweets {
                 files.resolve(tweet);
             }
         }
-        info!("Parsed {} tweets", tweets.len());
-        Ok(tweets)
+        info!("Parsed {} tweets", archive.tweets.len());
+        Ok(archive)
     }
 
     /// Restore only unambiguous long-form bodies; never substitute a note ID for
@@ -302,7 +312,8 @@ impl ArchiveParser {
     /// the same UTC second AND the complete prefix before a truncation marker.
     /// Both sides of the match must be unique. Ordinary posts and retweets keep
     /// their original text, and every other tweet field remains untouched.
-    fn restore_note_tweet_text(&self, tweets: &mut [Tweet]) -> Result<()> {
+    fn restore_note_tweet_text(&self, archive: &mut TweetArchive) -> Result<()> {
+        let tweets = &mut archive.tweets;
         let mut notes: HashMap<String, Vec<NoteTweet>> = HashMap::new();
         let mut invalid_records = 0;
         self.visit_parts(NOTE_TWEET_STEMS, |_, items| {
@@ -321,6 +332,11 @@ impl ArchiveParser {
             }
             Ok(())
         })?;
+        archive.unresolved_previews = tweets
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tweet)| Self::status_note_preview(tweet).map(|_| index))
+            .collect();
         let note_count = notes.len();
         if note_count == 0 && invalid_records == 0 {
             return Ok(());
@@ -333,10 +349,8 @@ impl ArchiveParser {
         let mut note_matches = vec![0; notes.len()];
 
         let mut tweets_by_second: HashMap<i64, Vec<(usize, &str)>> = HashMap::new();
-        for (index, tweet) in tweets.iter().enumerate() {
-            if tweet.is_retweet || tweet.full_text.starts_with("RT @") {
-                continue;
-            }
+        for &index in &archive.unresolved_previews {
+            let tweet = &tweets[index];
             if let Some(prefix) = Self::note_tweet_prefix(&tweet.full_text) {
                 tweets_by_second
                     .entry(tweet.created_at.timestamp())
@@ -355,16 +369,20 @@ impl ArchiveParser {
             }
         }
 
-        let mut restored = 0;
-        for (tweet, candidates) in tweets.iter_mut().zip(matches) {
+        // A supplied note, even an ambiguous one, takes precedence over history.
+        archive
+            .unresolved_previews
+            .retain(|&index| matches[index].is_empty());
+        for (index, (tweet, candidates)) in tweets.iter_mut().zip(matches).enumerate() {
             if let [note_index] = candidates.as_slice()
                 && note_matches[*note_index] == 1
                 && notes[*note_index].1
             {
                 tweet.full_text.clone_from(&notes[*note_index].0.text);
-                restored += 1;
+                archive.confirmed_notes.push(index);
             }
         }
+        let restored = archive.confirmed_notes.len();
         let unmatched = note_count - restored;
         if unmatched > 0 || invalid_records > 0 {
             warn!(
@@ -375,6 +393,21 @@ impl ArchiveParser {
             );
         }
         Ok(())
+    }
+
+    fn status_note_preview(tweet: &Tweet) -> Option<&str> {
+        if tweet.is_retweet || tweet.full_text.starts_with("RT @") {
+            return None;
+        }
+        Self::note_tweet_prefix(&tweet.full_text)
+    }
+
+    pub(crate) fn stored_body_extends_preview(tweet: &Tweet, body: &str, confirmed: bool) -> bool {
+        // Prior to schema v10 a stored body has no provenance. Only an unmarked
+        // body is evidence of a longer post. A confirmed Note can itself end in an ellipsis.
+        (confirmed || Self::note_tweet_prefix(body).is_none())
+            && Self::status_note_preview(tweet)
+                .is_some_and(|prefix| Self::note_extends_preview(prefix, &tweet.urls, body))
     }
 
     fn parse_note_tweet(item: &Value) -> Option<NoteTweet> {

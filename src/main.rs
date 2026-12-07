@@ -1575,11 +1575,12 @@ fn index_archive(
     for input in inputs {
         let item_start = Instant::now();
         match input? {
-            Collection::Tweets(tweets) => {
+            Collection::Tweets(mut archive) => {
                 pb.set_message("tweets");
-                storage.store_tweets(&tweets)?;
+                storage.store_tweet_archive(&mut archive)?;
+                let tweets = &archive.tweets;
                 if !rebuild_lexical_index {
-                    search_engine.index_tweets(&mut writer, &tweets)?;
+                    search_engine.index_tweets(&mut writer, tweets)?;
                 }
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(

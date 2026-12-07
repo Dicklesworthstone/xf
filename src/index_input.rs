@@ -8,7 +8,7 @@ use xf::{ArchiveParser, DataType};
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Collection {
-    Tweets(Vec<xf::Tweet>),
+    Tweets(xf::TweetArchive),
     Likes(Vec<xf::Like>),
     Dms(xf::DmArchive),
     Grok(Vec<xf::GrokMessage>),
@@ -22,7 +22,7 @@ pub(super) enum Collection {
 impl Collection {
     fn parse(parser: &ArchiveParser, kind: &DataType) -> Result<Self> {
         Ok(match kind {
-            DataType::Tweet => Self::Tweets(parser.parse_tweets()?),
+            DataType::Tweet => Self::Tweets(parser.parse_tweet_archive()?),
             DataType::Like => Self::Likes(parser.parse_likes()?),
             DataType::Dm => Self::Dms(parser.parse_dm_archive()?),
             DataType::Grok => Self::Grok(parser.parse_grok_messages()?),

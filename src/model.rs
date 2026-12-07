@@ -26,6 +26,14 @@ pub struct Tweet {
     pub media: Vec<TweetMedia>,
 }
 
+/// Status records and the unresolved truncation markers in this archive.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TweetArchive {
+    pub tweets: Vec<Tweet>,
+    pub(crate) unresolved_previews: Vec<usize>,
+    pub(crate) confirmed_notes: Vec<usize>,
+}
+
 /// A user mention in a tweet
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserMention {
