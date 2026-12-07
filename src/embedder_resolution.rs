@@ -34,6 +34,101 @@ use crate::model_registry::{
     EMBEDDER_HASH_FNV1A_384, EMBEDDER_MINILM_L6_V2, EmbedderConfig, ModelRegistry,
 };
 use crate::storage::Storage;
+use anyhow::Context as _;
+
+/// Inference for a resolved query model. Local weights are loaded on demand and
+/// reused until the caller replaces this handle when the index generation changes.
+pub struct QueryInference {
+    config: EmbedderConfig,
+    pub(crate) local: Option<Box<dyn Embedder>>,
+}
+
+impl QueryInference {
+    #[must_use]
+    pub const fn new(config: EmbedderConfig) -> Self {
+        Self {
+            config,
+            local: None,
+        }
+    }
+
+    /// Embed a single canonical query, optionally using the model daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if required daemon inference fails, local inference is
+    /// unavailable, or the resulting vector is invalid for the selected index.
+    pub fn embed(
+        &mut self,
+        text: &str,
+        prefer_daemon: bool,
+        require_daemon: bool,
+    ) -> anyhow::Result<Vec<f32>> {
+        let dimension = self
+            .config
+            .dimensions
+            .context("Missing query embedding dimension")?;
+        let is_semantic =
+            ModelRegistry::canonical_name(&self.config.model) != Some(EMBEDDER_HASH_FNV1A_384);
+        if require_daemon || (prefer_daemon && is_semantic) {
+            let client_cfg = crate::daemon::ClientConfig::default();
+            let mut client = crate::daemon::DaemonClient::with_config(if require_daemon {
+                client_cfg
+            } else {
+                client_cfg.without_auto_spawn()
+            });
+            if require_daemon || client.is_daemon_running() {
+                let attempt = (|| -> anyhow::Result<Vec<f32>> {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    let mut vectors = rt.block_on(client.embed(
+                        &[text],
+                        Some(&self.config.model),
+                        Some(dimension),
+                    ))?;
+                    anyhow::ensure!(
+                        vectors.len() == 1,
+                        "Daemon returned {} query embeddings, expected 1",
+                        vectors.len()
+                    );
+                    let embedding = vectors.swap_remove(0);
+                    validate_query_embedding(&embedding, dimension)?;
+                    Ok(embedding)
+                })();
+                match attempt {
+                    Ok(vector) => return Ok(vector),
+                    Err(err) if require_daemon => {
+                        return Err(err.context("Required daemon query embedding failed"));
+                    }
+                    Err(err) => tracing::warn!(
+                        "Daemon query embedding unavailable ({err}); trying the local model"
+                    ),
+                }
+            }
+        }
+        let local = match &mut self.local {
+            Some(embedder) => embedder,
+            slot @ None => slot.insert(ModelRegistry::new().cached_embedder(&self.config)?),
+        };
+        let embedding = local.embed(text)?;
+        validate_query_embedding(&embedding, dimension)?;
+        Ok(embedding)
+    }
+}
+
+fn validate_query_embedding(embedding: &[f32], dimension: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        embedding.len() == dimension,
+        "Query embedding dimension mismatch: got {}, expected {dimension}",
+        embedding.len()
+    );
+    anyhow::ensure!(
+        embedding.iter().all(|value| value.is_finite()),
+        "Query embedding contains non-finite values"
+    );
+    Ok(())
+}
 
 /// Model id used for single-pass (non two-tier) embeddings.
 pub const DEFAULT_MODEL_ID: &str = "default";

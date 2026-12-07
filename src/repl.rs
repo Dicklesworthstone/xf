@@ -483,7 +483,8 @@ pub struct ReplSession {
     search: Option<SearchEngine>,
     index_path: Option<PathBuf>,
     vector_index: Option<crate::vector::VectorIndex>,
-    embedder: Option<Box<dyn crate::embedder::Embedder>>,
+    embedder: Option<crate::embedder_resolution::QueryInference>,
+    prefer_daemon: bool,
     semantic_identity: Option<(String, Option<String>)>,
     search_mode: SearchMode,
     type_filter: Option<crate::search::DocType>,
@@ -997,6 +998,7 @@ pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConf
         index_path: repl_config.index_path,
         vector_index: None,
         embedder: None,
+        prefer_daemon: crate::config::Config::load().semantic.daemon,
         semantic_identity: None,
         search_mode: SearchMode::Hybrid,
         type_filter: None,
@@ -1412,7 +1414,7 @@ impl ReplSession {
             } else {
                 crate::vector::VectorIndex::load_from_storage_for_model(&self.storage, model_id)?
             };
-            let embedder = crate::embedder_resolution::tier_query_embedder(
+            let config = crate::embedder_resolution::tier_query_config(
                 &self.storage,
                 model_id,
                 None,
@@ -1423,10 +1425,10 @@ impl ReplSession {
                 self.current_semantic_identity()? == identity,
                 "Embeddings changed while loading; retry the search"
             );
-            debug!(model_id, embedder = %embedder.id(), "Resolved REPL query embedder");
+            debug!(model_id, embedder = %config.model, "Resolved REPL query embedder");
             // Publish the cached vectors and their query model as one pair.
             self.vector_index = Some(loaded);
-            self.embedder = Some(embedder);
+            self.embedder = Some(crate::embedder_resolution::QueryInference::new(config));
             self.semantic_identity = Some(identity);
         }
 
@@ -1460,11 +1462,10 @@ impl ReplSession {
         let semantic_hits = if canonical_query.is_empty() {
             Vec::new()
         } else if let (Some(embedder), Some(vector_index)) =
-            (self.embedder.as_ref(), self.vector_index.as_ref())
+            (self.embedder.as_mut(), self.vector_index.as_ref())
         {
-            embedder.embed(&canonical_query).map_or_else(
-                |_| Vec::new(),
-                |query_vec| {
+            match embedder.embed(&canonical_query, self.prefer_daemon, false) {
+                Ok(query_vec) => {
                     let type_strs: Option<Vec<&str>> = doc_types_slice.map(|ts| {
                         ts.iter()
                             .copied()
@@ -1472,8 +1473,13 @@ impl ReplSession {
                             .collect()
                     });
                     vector_index.search_top_k(&query_vec, vector_index.len(), type_strs.as_deref())
-                },
-            )
+                }
+                Err(err) if self.search_mode == SearchMode::Hybrid => {
+                    warn!("Semantic query embedding unavailable ({err}); using lexical results");
+                    Vec::new()
+                }
+                Err(err) => return Err(err.context("Semantic query embedding failed")),
+            }
         } else {
             Vec::new()
         };
@@ -3719,6 +3725,7 @@ mod tests {
             index_path: None,
             vector_index: None,
             embedder: None,
+            prefer_daemon: false,
             semantic_identity: None,
             search_mode: SearchMode::Hybrid,
             type_filter: None,
@@ -3792,6 +3799,7 @@ mod tests {
             index_path: None,
             vector_index: None,
             embedder: None,
+            prefer_daemon: false,
             semantic_identity: None,
             search_mode: SearchMode::Semantic,
             type_filter: None,
@@ -4568,7 +4576,7 @@ mod tests {
             favorite_count: 42,
             ..original
         };
-        session.embedder = Some(Box::new(ArchiveChangingEmbedder {
+        session.embedder.as_mut().unwrap().local = Some(Box::new(ArchiveChangingEmbedder {
             database_path,
             revised,
             inner: embedder,
@@ -4729,6 +4737,7 @@ mod tests {
             index_path: None,
             vector_index: None,
             embedder: None,
+            prefer_daemon: false,
             semantic_identity: None,
             search_mode: SearchMode::Hybrid,
             type_filter: None,

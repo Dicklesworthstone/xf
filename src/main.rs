@@ -28,6 +28,7 @@ use xf::cli;
 use xf::config::Config;
 use xf::date_parser;
 use xf::embedder::Embedder;
+use xf::embedder_resolution::QueryInference;
 use xf::hybrid::{self, SearchMode};
 use xf::model_registry::{EmbedderConfig, ModelRegistry};
 use xf::output::{Output, OutputFormat as OutFmt, Verbosity};
@@ -279,68 +280,6 @@ fn resolve_primary_query_config(
     Ok(query_config)
 }
 
-fn validate_query_embedding(embedding: &[f32], dimension: usize) -> Result<()> {
-    anyhow::ensure!(
-        embedding.len() == dimension,
-        "Query embedding dimension mismatch: got {}, expected {dimension}",
-        embedding.len()
-    );
-    anyhow::ensure!(
-        embedding.iter().all(|value| value.is_finite()),
-        "Query embedding contains non-finite values"
-    );
-    Ok(())
-}
-
-/// Try the warm daemon before loading model weights in this process.
-fn embed_search_query(
-    model: &EmbedderConfig,
-    text: &str,
-    try_daemon: bool,
-    require_daemon: bool,
-) -> Result<Vec<f32>> {
-    let dimension = model
-        .dimensions
-        .context("Missing query embedding dimension")?;
-    if try_daemon {
-        let mut client_cfg = xf::daemon::ClientConfig::default();
-        if !require_daemon {
-            client_cfg = client_cfg.without_auto_spawn();
-        }
-        let mut client = xf::daemon::DaemonClient::with_config(client_cfg);
-        if require_daemon || client.is_daemon_running() {
-            let attempt = (|| -> Result<Vec<f32>> {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                let mut vectors =
-                    rt.block_on(client.embed(&[text], Some(&model.model), Some(dimension)))?;
-                anyhow::ensure!(
-                    vectors.len() == 1,
-                    "Daemon returned {} query embeddings, expected 1",
-                    vectors.len()
-                );
-                let embedding = vectors.swap_remove(0);
-                validate_query_embedding(&embedding, dimension)?;
-                Ok(embedding)
-            })();
-            match attempt {
-                Ok(embedding) => return Ok(embedding),
-                Err(err) if require_daemon => {
-                    return Err(err.context("Required daemon query embedding failed"));
-                }
-                Err(err) => {
-                    warn!("Daemon query embedding unavailable ({err}); trying the local model");
-                }
-            }
-        }
-    }
-
-    let embedding = ModelRegistry::new().cached_embedder(model)?.embed(text)?;
-    validate_query_embedding(&embedding, dimension)?;
-    Ok(embedding)
-}
-
 /// Everything the optional quality phase needs, owned by its worker.
 /// Opening storage inside the worker keeps SQLite connections on one thread
 /// and includes cache loading, model loading, and inference in the deadline.
@@ -389,12 +328,9 @@ impl QualityQuery {
             self.shared_model.as_deref(),
             dimension,
         )?;
-        let is_semantic = ModelRegistry::canonical_name(&config.model)
-            != Some(xf::model_registry::EMBEDDER_HASH_FNV1A_384);
-        let query = embed_search_query(
-            &config,
+        let query = QueryInference::new(config).embed(
             &self.query,
-            self.require_daemon || (self.prefer_daemon && is_semantic),
+            self.prefer_daemon,
             self.require_daemon,
         )?;
         meta.ensure_generation(&storage)?;
@@ -2142,12 +2078,12 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         )
     };
 
-    let embed_query = |model: &EmbedderConfig, text: &str| -> Result<Vec<f32>> {
-        let is_semantic = ModelRegistry::canonical_name(&model.model)
-            != Some(xf::model_registry::EMBEDDER_HASH_FNV1A_384);
-        let try_daemon =
-            !args.no_daemon && (args.daemon || (config.semantic.daemon && is_semantic));
-        embed_search_query(model, text, try_daemon, args.daemon)
+    let embed_query = |model: EmbedderConfig, text: &str| -> Result<Vec<f32>> {
+        QueryInference::new(model).embed(
+            text,
+            !args.no_daemon && config.semantic.daemon,
+            args.daemon,
+        )
     };
 
     let hydrate_lookups =
@@ -2229,7 +2165,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             if canonical_query.is_empty() {
                 Vec::new()
             } else {
-                let query_embedding = embed_query(&query_config, &canonical_query)?;
+                let query_embedding = embed_query(query_config, &canonical_query)?;
                 VECTOR_INDEX_CACHE.current_meta(&storage, vector_index)?;
                 anyhow::ensure!(
                     query_embedding.len() == vector_index.dimension(),
@@ -2332,7 +2268,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             let lexical_results = run_lexical(candidate_count)?;
 
             // Get semantic results (if embeddings exist and query canonicalizes)
-            let semantic_results = if let Some(query_config) = query_config.as_ref() {
+            let semantic_results = if let Some(query_config) = query_config {
                 if canonical_query.is_empty() {
                     Vec::new()
                 } else {
@@ -2454,7 +2390,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     config.semantic.effective_model(args.model.as_deref()),
                     dimension,
                 )?;
-                let query = embed_query(&query_config, &canonical_query)?;
+                let query = embed_query(query_config, &canonical_query)?;
                 meta.ensure_generation(&storage)?;
                 anyhow::ensure!(query.len() == dimension, "{tier} query dimension mismatch");
                 Ok(index.search_top_k(&query, candidate_count, type_strs.as_deref()))

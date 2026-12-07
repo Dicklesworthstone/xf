@@ -406,7 +406,7 @@ mod search_inference {
         Ok(dir)
     }
 
-    fn command(dir: &TempDir) -> Command {
+    fn archive_command(dir: &TempDir) -> Command {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("xf"));
         cmd.current_dir(dir.path())
             .env("XF_DAEMON_SOCK", dir.path().join("daemon.sock"))
@@ -422,8 +422,13 @@ mod search_inference {
             .arg("--db")
             .arg(dir.path().join("archive.db"))
             .arg("--index")
-            .arg(dir.path().join("index"))
-            .args(["search", "needle", "--format", "json"]);
+            .arg(dir.path().join("index"));
+        cmd
+    }
+
+    fn command(dir: &TempDir) -> Command {
+        let mut cmd = archive_command(dir);
+        cmd.args(["search", "needle", "--format", "json"]);
         cmd
     }
 
@@ -698,6 +703,54 @@ mod search_inference {
                     assert_eq!(texts, ["needle"]);
                 }
                 other => panic!("expected query embedding, got {other:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shell_queries_use_the_configured_daemon_and_preserve_lexical_fallback() -> anyhow::Result<()>
+    {
+        let model = "embeddinggemma-300m";
+        for prefer_daemon in [true, false] {
+            let dir = fixture("default", model, 768)?;
+            let stub = if prefer_daemon {
+                Some(respond_once(&dir, quality_response())?)
+            } else {
+                None
+            };
+            let mut child = archive_command(&dir)
+                .env("XF_DAEMON", prefer_daemon.to_string())
+                .args(["shell", "--no-history"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let input = if prefer_daemon {
+                ":mode semantic\nsearch vectoronlyquery\n:quit\n"
+            } else {
+                ":mode semantic\nsearch vectoronlyquery\n:mode hybrid\nsearch needle\n:quit\n"
+            };
+            child
+                .stdin
+                .take()
+                .expect("piped stdin")
+                .write_all(input.as_bytes())?;
+            let output = child.wait_with_output()?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            assert_eq!(
+                stderr.contains("Semantic query embedding failed"),
+                !prefer_daemon,
+                "{stderr}"
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("archive needle"), "{stdout}");
+            if let Some(stub) = stub {
+                assert!(matches!(stub.join().expect("daemon stub panicked")?,
+                    Request::Embed { model: requested, dims: Some(768), texts }
+                    if requested == model && texts == ["vectoronlyquery"]
+                ));
             }
         }
         Ok(())
