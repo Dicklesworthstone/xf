@@ -7,7 +7,6 @@ mod index_input;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
-use clap::Parser;
 use colored::control;
 use index_input::Collection;
 use rayon::ThreadPoolBuilder;
@@ -341,7 +340,7 @@ const fn cli_format_to_output(format: OutputFormat) -> OutFmt {
 }
 
 fn main() -> Result<()> {
-    let mut cli = match Cli::try_parse() {
+    let mut cli = match Cli::try_from_args(std::env::args_os()) {
         Ok(cli) => cli,
         Err(err) => {
             let code = err.exit_code();

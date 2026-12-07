@@ -2,7 +2,8 @@
 //!
 //! Uses clap for argument parsing with derive macros.
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 /// xf - Ultra-fast X data archive search
@@ -66,6 +67,30 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Option<Commands>,
+}
+
+impl Cli {
+    /// Parse global options and validate conflicts across subcommand boundaries.
+    pub fn try_from_args<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let mut command = Self::command();
+        let mut matches = command.try_get_matches_from_mut(args)?;
+        // Clap validates a subcommand before it propagates the parent's global options.
+        if matches.value_source("format") == Some(clap::parser::ValueSource::CommandLine)
+            && matches
+                .subcommand_matches("export")
+                .is_some_and(|export| export.get_one::<ReportFormat>("report").is_some())
+        {
+            return Err(command.error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--report cannot be used with an explicit --format",
+            ));
+        }
+        Self::from_arg_matches_mut(&mut matches)
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -892,7 +917,6 @@ impl ExportFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
 
     #[test]
     fn cli_definition_passes_clap_debug_asserts() {
@@ -997,10 +1021,19 @@ mod tests {
 
     #[test]
     fn reports_are_an_export_format_choice() {
-        let cli = Cli::try_parse_from(["xf", "export", "all", "--report", "html"]).unwrap();
-        let Some(Commands::Export(args)) = cli.command else { panic!("expected export") };
+        let cli = Cli::try_from_args(["xf", "export", "all", "--report", "html"]).unwrap();
+        let Some(Commands::Export(args)) = cli.command else {
+            panic!("expected export");
+        };
         assert_eq!(args.report, Some(ReportFormat::Html));
-        assert!(Cli::try_parse_from(["xf", "export", "all", "--report", "html", "--format", "csv"]).is_err());
+        for args in [
+            ["xf", "export", "all", "--report", "html", "--format", "csv"],
+            ["xf", "--format", "csv", "export", "all", "--report", "html"],
+            ["xf", "-f", "text", "export", "all", "--report", "markdown"],
+        ] {
+            let error = Cli::try_from_args(args).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
     }
 
     #[test]
