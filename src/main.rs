@@ -1734,6 +1734,16 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
 
     pb.finish_and_clear();
 
+    if data_types.iter().any(|t| matches!(t, DataType::Tweet | DataType::Like)) {
+        let changed = storage.changed_bookmark_texts()?;
+        if !changed.is_empty() {
+            storage.store_bookmarks(&changed)?;
+            if !rebuild_lexical_index {
+                search_engine.index_bookmarks(&mut writer, &changed)?;
+            }
+        }
+    }
+
     if rebuild_lexical_index {
         let restored = rebuild_lexical_index_from_storage(storage, &search_engine, &mut writer)?;
         output.print(&format!(

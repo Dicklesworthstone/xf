@@ -2431,6 +2431,61 @@ fn indexing_bookmarks_before_text_sources_resolves_both_tweets_and_likes() {
     assert_eq!(ids, ["bm_1234567890123456789", "bm_9876543210987654322"]);
 }
 
+#[test]
+fn partial_like_import_updates_retained_bookmark_search_and_vectors() {
+    let (archive, path) = create_minimal_archive();
+    let id = "9876543210987654321";
+    let bookmark_id = format!("bm_{id}");
+    fs::write(
+        archive.path().join("data/bookmark.js"),
+        format!(r#"window.YTD.bookmark.part0 = [{{"bookmark":{{"tweetId":"{id}"}}}}]"#),
+    )
+    .unwrap();
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let command = || xf_cmd_with_isolated_models(&db, &index);
+    command()
+        .args(["index", "--no-embeddings", "--only", "like,bookmark"])
+        .arg(path)
+        .assert()
+        .success();
+
+    let storage = Storage::open(&db).unwrap();
+    storage
+        .store_embedding(&bookmark_id, "bookmark", &[1.0, 0.0], None)
+        .unwrap();
+    drop(storage);
+
+    let likes = SAMPLE_LIKES.replace("database optimization", "bookmarkrevision");
+    let (_delta, delta_path) = create_test_archive(None, Some(&likes), None, None, None);
+    command()
+        .args(["index", "--no-embeddings", "--only", "like"])
+        .arg(delta_path)
+        .assert()
+        .success();
+    let storage = Storage::open(&db).unwrap();
+    assert!(
+        storage
+            .get_embedding(&bookmark_id, "bookmark")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        storage.search_bookmarks("bookmarkrevision", 10).unwrap()[0].tweet_id,
+        id
+    );
+    for (term, expected) in [("bookmarkrevision", 1), ("optimization", 0)] {
+        let found = command()
+            .args([
+                "search", term, "--mode", "lexical", "--types", "bookmark", "--format", "json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(parse_search_results(&found).len(), expected);
+    }
+}
+
 // XDG_CONFIG_HOME isolates the persisted score threshold for this CLI run.
 #[cfg(target_os = "linux")]
 #[test]

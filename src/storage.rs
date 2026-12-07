@@ -3236,6 +3236,28 @@ impl Storage {
         Ok(bookmarks)
     }
 
+    /// Find retained bookmarks whose preferred tweet or like text has changed.
+    /// A partial archive may update those sources without including bookmark IDs.
+    pub fn changed_bookmark_texts(&self) -> Result<Vec<Bookmark>> {
+        let mut stmt = self.conn.prepare(
+            "WITH resolved AS (
+                SELECT b.tweet_id, b.full_text AS previous,
+                       coalesce(nullif(t.full_text, ''), nullif(l.full_text, ''), b.full_text) AS current
+                FROM bookmarks b
+                LEFT JOIN tweets t ON t.id = b.tweet_id
+                LEFT JOIN likes l ON l.tweet_id = b.tweet_id
+             )
+             SELECT tweet_id, current FROM resolved WHERE previous IS NOT current",
+        )?;
+        let bookmarks = stmt.query_map([], |row| {
+            Ok(Bookmark {
+                tweet_id: row.get(0)?,
+                full_text: row.get(1)?,
+            })
+        })?;
+        Ok(bookmarks.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Resolve ID-only bookmarks from the selected account's stored tweets and likes.
     /// Reuse one indexed lookup per ID without loading unrelated archive text.
     pub fn hydrate_bookmarks(&self, bookmarks: &mut [Bookmark]) -> Result<()> {
