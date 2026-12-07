@@ -384,6 +384,7 @@ fn find_xf_binary() -> anyhow::Result<PathBuf> {
 #[cfg(unix)]
 mod search_inference {
     use super::*;
+    use anyhow::Context as _;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
     use std::thread::{self, JoinHandle};
@@ -636,6 +637,132 @@ mod search_inference {
     }
 
     #[test]
+    fn terminal_displays_fast_page_while_quality_response_is_withheld() -> anyhow::Result<()> {
+        use nix::pty::{Winsize, openpty};
+        use std::sync::mpsc::{self, RecvTimeoutError};
+
+        struct SearchChild(Child);
+        impl Drop for SearchChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let dir = two_tier_fixture()?;
+        let (release, wait) = mpsc::channel();
+        let (requested, received) = mpsc::channel();
+        let stub = respond_once_with(&dir, move |_| {
+            requested.send(())?;
+            wait.recv_timeout(Duration::from_secs(10))?;
+            Ok(Some(quality_response()))
+        })?;
+        let terminal = openpty(
+            Some(&Winsize {
+                ws_row: 40,
+                ws_col: 120,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            }),
+            None,
+        )?;
+        let mut child = SearchChild(
+            archive_command(&dir)
+                .env("NO_COLOR", "1")
+                .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "10000")
+                .args(["search", "needle", "--mode", "two-tier", "--format", "text"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(terminal.slave))
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+        let (chunks, output) = mpsc::channel();
+        let reader = thread::spawn(move || -> std::io::Result<()> {
+            let mut master = std::fs::File::from(terminal.master);
+            let mut bytes = [0; 4096];
+            loop {
+                match master.read(&mut bytes) {
+                    Ok(0) => return Ok(()),
+                    Ok(len) => {
+                        if chunks.send(bytes[..len].to_vec()).is_err() {
+                            return Ok(());
+                        }
+                    }
+                    // Linux reports PTY closure as EIO rather than EOF.
+                    Err(error) if error.raw_os_error() == Some(nix::errno::Errno::EIO as i32) => {
+                        return Ok(());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        });
+
+        let mut captured = String::new();
+        let initial = (|| -> anyhow::Result<()> {
+            received.recv_timeout(Duration::from_secs(3))?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !captured.contains("second archived document") {
+                let chunk =
+                    output.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+                captured.push_str(&String::from_utf8_lossy(&chunk));
+            }
+            anyhow::ensure!(
+                captured.contains("Fast results"),
+                "Missing initial phase: {captured}"
+            );
+            anyhow::ensure!(
+                !captured.contains("Refined results"),
+                "Quality published before its response"
+            );
+            anyhow::ensure!(
+                child.0.try_wait()?.is_none(),
+                "Search exited before quality was released"
+            );
+            let first = captured.find("first archived document").unwrap();
+            let second = captured.find("second archived document").unwrap();
+            anyhow::ensure!(first < second, "Initial page did not use the fast ranking");
+            Ok(())
+        })();
+        // Release and reap the mock even when the initial-output assertion fails.
+        let _ = release.send(());
+        let response = stub.join().expect("daemon stub panicked");
+        initial?;
+        response?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match output.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(chunk) => captured.push_str(&String::from_utf8_lossy(&chunk)),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    anyhow::bail!("Search did not finish after quality was released: {captured}")
+                }
+            }
+        }
+        reader.join().expect("PTY reader panicked")?;
+        let status = child.0.wait()?;
+        let mut stderr = String::new();
+        child.0.stderr.take().unwrap().read_to_string(&mut stderr)?;
+        anyhow::ensure!(status.success(), "{stderr}");
+        let refined = captured
+            .split_once("Refined results")
+            .context("Missing refined phase")?
+            .1;
+        let first = refined
+            .find("first archived document")
+            .context("Missing first document")?;
+        let second = refined
+            .find("second archived document")
+            .context("Missing second document")?;
+        assert!(
+            second < first,
+            "Quality did not change the terminal ranking: {refined}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn filtered_fast_hits_cannot_skip_the_only_matching_quality_result() -> anyhow::Result<()> {
         for (options, expected) in [
             (vec!["--since", "2025-01-01"], Some("reply")),
@@ -723,6 +850,23 @@ mod search_inference {
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock,
             "A zero budget must not start quality inference"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zero_result_limit_skips_quality_inference() -> anyhow::Result<()> {
+        let dir = two_tier_fixture()?;
+        let listener = UnixListener::bind(dir.path().join("daemon.sock"))?;
+        listener.set_nonblocking(true)?;
+        let output = command(&dir)
+            .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "5000")
+            .args(["--mode", "two-tier", "--limit", "0"])
+            .output()?;
+        assert!(result_ids(&output)?.is_empty());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
         Ok(())
     }

@@ -1,79 +1,419 @@
 //! Deadline handling for optional quality refinement.
 
 use anyhow::{Context, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-/// Bound the wait for optional refinement, including synchronous model work.
+/// Whether quality results are necessary or may yield to usable fast results.
+#[derive(Debug, Clone, Copy)]
+pub enum QualityPolicy {
+    /// Wait for quality without an optional deadline or initial callback.
+    Required,
+    /// Keep usable fast results when the budget or permitted inference fails.
+    Optional {
+        timeout: Duration,
+        fallback_on_error: bool,
+    },
+}
+
+/// Result of attempting quality refinement. Only the caller publishes results.
+#[derive(Debug, PartialEq, Eq)]
+pub enum QualityOutcome<T> {
+    /// Quality completed within its allowed wait.
+    Ready(T),
+    /// A zero optional budget skipped work.
+    Disabled,
+    /// The optional budget expired; unfinished work cannot publish later.
+    TimedOut,
+    /// A previous worker still owns this caller's quality permit.
+    Busy,
+    /// Inference failed and the caller permitted fast-result fallback.
+    Unavailable(String),
+}
+
+/// One controller per caller or session bounds unfinished quality inference.
 ///
-/// The owned worker is deliberately not joined on timeout. In particular, an
-/// async runtime or scoped thread must not wait for unfinished blocking inference
-/// when the caller has already chosen its fast results.
-pub(crate) fn optional_quality<T: Send + 'static>(
-    timeout: Duration,
-    compute: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<Option<T>> {
-    if timeout.is_zero() {
-        return Ok(None);
+/// A timed-out or abandoned worker retains its permit until computation ends.
+/// Later requests cannot accumulate more workers behind a blocked model.
+#[derive(Debug, Default)]
+pub struct QualityRefiner {
+    active: Arc<AtomicBool>,
+}
+
+struct QualityPermit(Arc<AtomicBool>);
+
+impl Drop for QualityPermit {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
-    let start = Instant::now();
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    let worker = std::thread::Builder::new()
-        .name("xf-quality-query".to_string())
-        .spawn(move || {
-            let _ = sender.send(compute());
-        })
-        .context("Start quality refinement worker")?;
-    drop(worker);
-    match receiver.recv_timeout(timeout.saturating_sub(start.elapsed())) {
-        Ok(result) => result.map(Some),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            anyhow::bail!("Quality refinement worker stopped before returning a result")
+}
+
+impl QualityRefiner {
+    /// Compute quality results, publishing an initial snapshot before waiting
+    /// only when optional work actually starts.
+    ///
+    /// The initial callback runs on the calling thread. Its duration consumes
+    /// the optional budget. It is never called for required, disabled, or busy
+    /// requests. Timeout and callback failure never join a blocking worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if required work is already running, worker creation
+    /// fails, the initial callback fails, or inference fails without permission
+    /// to fall back.
+    pub fn refine<T: Send + 'static>(
+        &self,
+        policy: QualityPolicy,
+        compute: impl FnOnce() -> Result<T> + Send + 'static,
+        on_initial: impl FnOnce() -> Result<()>,
+    ) -> Result<QualityOutcome<T>> {
+        if matches!(policy, QualityPolicy::Optional { timeout, .. } if timeout.is_zero()) {
+            return Ok(QualityOutcome::Disabled);
+        }
+
+        if self
+            .active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return match policy {
+                QualityPolicy::Optional { .. } => Ok(QualityOutcome::Busy),
+                QualityPolicy::Required => anyhow::bail!(
+                    "Previous quality refinement is still running; retry when it finishes or restart the session"
+                ),
+            };
+        }
+        let permit = QualityPermit(Arc::clone(&self.active));
+        let QualityPolicy::Optional {
+            timeout,
+            fallback_on_error,
+        } = policy
+        else {
+            let _permit = permit;
+            return compute().map(QualityOutcome::Ready);
+        };
+
+        let start = Instant::now();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("xf-quality-query".to_string())
+            .spawn(move || {
+                // Keep the permit local so unwinding releases it before the
+                // response channel closes. A failed spawn drops the captured
+                // permit without ever setting this worker in motion.
+                let guard = permit;
+                let result = compute();
+                drop(guard);
+                let _ = sender.send(result);
+            })
+            .context("Start quality refinement worker")?;
+        drop(worker);
+
+        on_initial()?;
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(QualityOutcome::TimedOut);
+        }
+        let result = match receiver.recv_timeout(remaining) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => return Ok(QualityOutcome::TimedOut),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow::anyhow!(
+                "Quality refinement worker stopped before returning a result"
+            )),
+        };
+        match result {
+            Ok(value) => Ok(QualityOutcome::Ready(value)),
+            Err(error) if fallback_on_error => {
+                Ok(QualityOutcome::Unavailable(format!("{error:#}")))
+            }
+            Err(error) => Err(error),
         }
     }
 }
 
 #[cfg(test)]
 mod quality_deadline_tests {
-    use super::optional_quality;
-    use std::sync::mpsc;
+    use super::{QualityOutcome, QualityPolicy, QualityRefiner};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
+    const TEST_WAIT: Duration = Duration::from_secs(5);
+
+    fn optional(timeout: Duration) -> QualityPolicy {
+        QualityPolicy::Optional {
+            timeout,
+            fallback_on_error: true,
+        }
+    }
+
+    #[derive(Debug)]
+    struct DroppedResult(mpsc::Sender<()>);
+
+    impl Drop for DroppedResult {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
     #[test]
-    fn zero_quality_budget_does_not_start_work() -> anyhow::Result<()> {
+    fn zero_budget_starts_neither_work_nor_initial_output() -> anyhow::Result<()> {
+        let refiner = QualityRefiner::default();
         assert_eq!(
-            optional_quality::<()>(Duration::ZERO, || panic!("quality work must be skipped"))?,
-            None
+            refiner.refine::<()>(
+                optional(Duration::ZERO),
+                || panic!("disabled quality must not run"),
+                || panic!("disabled quality must not publish a preview"),
+            )?,
+            QualityOutcome::Disabled,
+        );
+        assert_eq!(
+            refiner.refine(
+                QualityPolicy::Required,
+                || Ok(7),
+                || panic!("required preview")
+            )?,
+            QualityOutcome::Ready(7),
         );
         Ok(())
     }
 
     #[test]
-    fn quality_deadline_does_not_join_blocking_inference() -> anyhow::Result<()> {
-        let (release, wait) = mpsc::channel();
-        let (finished, completion) = mpsc::channel();
-        let result = optional_quality(Duration::from_millis(20), move || {
-            // Simulates blocking model loading or inference. It cannot finish
-            // until after the caller has returned from its deadline.
-            let _ = wait.recv_timeout(Duration::from_secs(2));
-            let _ = finished.send(());
-            Ok(7)
-        });
-        // Release even if the result is an error, so this test leaves no worker.
-        let _ = release.send(());
-        assert_eq!(result?, None);
-        completion.recv_timeout(Duration::from_secs(5))?;
+    fn initial_output_runs_on_caller_before_waiting_for_quality() -> anyhow::Result<()> {
+        let refiner = QualityRefiner::default();
+        let caller = std::thread::current().id();
+        let (started, start) = mpsc::channel();
+        let (initial, shown) = mpsc::channel();
+        let result = refiner.refine(
+            optional(TEST_WAIT),
+            move || {
+                started.send(())?;
+                shown.recv_timeout(TEST_WAIT)?;
+                Ok(7)
+            },
+            || {
+                assert_eq!(std::thread::current().id(), caller);
+                start.recv_timeout(TEST_WAIT)?;
+                initial.send(())?;
+                Ok(())
+            },
+        )?;
+        assert_eq!(result, QualityOutcome::Ready(7));
+        // A completed response makes the controller immediately reusable.
+        assert_eq!(
+            refiner.refine(
+                QualityPolicy::Required,
+                || Ok(8),
+                || panic!("required preview")
+            )?,
+            QualityOutcome::Ready(8),
+        );
         Ok(())
     }
 
     #[test]
-    fn quality_deadline_returns_completed_results_and_errors() -> anyhow::Result<()> {
-        assert_eq!(optional_quality(Duration::from_secs(5), || Ok(7))?, Some(7));
-        let error = optional_quality::<()>(Duration::from_secs(5), || {
-            anyhow::bail!("model inference failed")
-        })
-        .unwrap_err();
-        assert!(error.to_string().contains("model inference failed"));
+    fn timeout_does_not_join_or_allow_another_unfinished_worker() -> anyhow::Result<()> {
+        let refiner = QualityRefiner::default();
+        let (started, start) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (dropped, discarded) = mpsc::channel();
+        let previews = Arc::new(AtomicUsize::new(0));
+        let result = refiner.refine(
+            optional(Duration::from_millis(20)),
+            move || {
+                started.send(())?;
+                wait.recv_timeout(TEST_WAIT)?;
+                Ok(DroppedResult(dropped))
+            },
+            || {
+                start.recv_timeout(TEST_WAIT)?;
+                previews.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )?;
+        assert!(matches!(result, QualityOutcome::TimedOut));
+        assert!(matches!(
+            refiner.refine::<()>(
+                optional(TEST_WAIT),
+                || panic!("busy quality must not run"),
+                || panic!("busy quality must not publish a preview"),
+            )?,
+            QualityOutcome::Busy,
+        ));
+        let error = refiner
+            .refine::<()>(
+                QualityPolicy::Required,
+                || panic!("busy required quality must not run"),
+                || panic!("busy required quality must not publish a preview"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("still running"));
+        assert_eq!(
+            refiner.refine::<()>(
+                optional(Duration::ZERO),
+                || panic!("disabled quality must not run"),
+                || panic!("disabled quality must not publish a preview"),
+            )?,
+            QualityOutcome::Disabled,
+        );
+        release.send(())?;
+        // The late result is dropped after releasing the worker's permit,
+        // never delivered to an output callback or a subsequent request.
+        discarded.recv_timeout(TEST_WAIT)?;
+        assert_eq!(previews.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            refiner.refine(
+                QualityPolicy::Required,
+                || Ok(9),
+                || panic!("required preview")
+            )?,
+            QualityOutcome::Ready(9),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn callback_failure_keeps_the_running_worker_permit() -> anyhow::Result<()> {
+        let refiner = QualityRefiner::default();
+        let (started, start) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (dropped, discarded) = mpsc::channel();
+        let error = refiner
+            .refine(
+                optional(TEST_WAIT),
+                move || {
+                    started.send(())?;
+                    wait.recv_timeout(TEST_WAIT)?;
+                    Ok(DroppedResult(dropped))
+                },
+                || {
+                    start.recv_timeout(TEST_WAIT)?;
+                    anyhow::bail!("initial output failed")
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("initial output failed"));
+        assert!(matches!(
+            refiner.refine::<()>(
+                optional(TEST_WAIT),
+                || panic!("abandoned worker still owns its permit"),
+                || panic!("busy preview"),
+            )?,
+            QualityOutcome::Busy,
+        ));
+        release.send(())?;
+        discarded.recv_timeout(TEST_WAIT)?;
+        assert_eq!(
+            refiner.refine(
+                QualityPolicy::Required,
+                || Ok(7),
+                || panic!("required preview")
+            )?,
+            QualityOutcome::Ready(7),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn initial_callback_time_consumes_the_optional_deadline() -> anyhow::Result<()> {
+        let refiner = QualityRefiner::default();
+        let (_hold, delay) = mpsc::channel::<()>();
+        let (release, wait) = mpsc::channel();
+        let result = refiner.refine(
+            optional(Duration::from_millis(5)),
+            move || {
+                wait.recv_timeout(TEST_WAIT)?;
+                Ok(7)
+            },
+            || {
+                // Hold the callback beyond the budget, then make quality ready.
+                // Restarting the deadline after this callback would accept it.
+                assert_eq!(
+                    delay.recv_timeout(Duration::from_millis(20)),
+                    Err(mpsc::RecvTimeoutError::Timeout),
+                );
+                release.send(())?;
+                Ok(())
+            },
+        )?;
+        assert_eq!(result, QualityOutcome::TimedOut);
+        Ok(())
+    }
+
+    #[test]
+    fn error_policy_and_required_calls_preserve_their_contracts() -> anyhow::Result<()> {
+        let refiner = QualityRefiner::default();
+        for fallback_on_error in [true, false] {
+            let outcome = refiner.refine::<()>(
+                QualityPolicy::Optional {
+                    timeout: TEST_WAIT,
+                    fallback_on_error,
+                },
+                || anyhow::bail!("model inference failed"),
+                || Ok(()),
+            );
+            if fallback_on_error {
+                assert!(matches!(
+                    outcome?,
+                    QualityOutcome::Unavailable(reason) if reason.contains("model inference failed")
+                ));
+            } else {
+                assert!(
+                    outcome
+                        .unwrap_err()
+                        .to_string()
+                        .contains("model inference failed")
+                );
+            }
+        }
+        let error = refiner
+            .refine::<()>(
+                QualityPolicy::Required,
+                || anyhow::bail!("required model unavailable"),
+                || panic!("required calls must not publish initial output"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("required model unavailable"));
+        assert_eq!(
+            refiner.refine(
+                QualityPolicy::Required,
+                || Ok(7),
+                || panic!("required preview")
+            )?,
+            QualityOutcome::Ready(7),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn panics_release_the_permit_in_required_and_optional_workers() -> anyhow::Result<()> {
+        let refiner = QualityRefiner::default();
+        let panic = std::panic::catch_unwind(|| {
+            let _ = refiner.refine::<()>(
+                QualityPolicy::Required,
+                || panic!("required fixture panic"),
+                || panic!("required preview"),
+            );
+        });
+        assert!(panic.is_err());
+        let outcome = refiner.refine::<()>(
+            optional(TEST_WAIT),
+            || panic!("optional fixture panic"),
+            || Ok(()),
+        )?;
+        assert!(matches!(
+            outcome,
+            QualityOutcome::Unavailable(reason) if reason.contains("worker stopped")
+        ));
+        assert_eq!(
+            refiner.refine(
+                QualityPolicy::Required,
+                || Ok(7),
+                || panic!("required preview")
+            )?,
+            QualityOutcome::Ready(7),
+        );
         Ok(())
     }
 }

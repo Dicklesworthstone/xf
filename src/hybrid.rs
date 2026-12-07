@@ -26,6 +26,7 @@ use crate::vector::VectorSearchResult;
 use clap::ValueEnum;
 use frankensearch_core::{ScoreSource, ScoredResult, VectorHit};
 use frankensearch_fusion::{RrfConfig, rrf_fuse as fs_rrf_fuse};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// RRF constant K. Empirically, K=60 works well for most use cases.
@@ -242,6 +243,75 @@ pub fn rrf_fuse<'a>(
     let end = start.saturating_add(limit).min(fused.len());
 
     fused.into_iter().skip(start).take(end - start).collect()
+}
+
+/// Fuse a phase's lexical and vector rankings, then hydrate missing documents
+/// with their type-qualified identities.
+///
+/// Borrow lexical rows for a preview or
+/// transfer ownership for a completed snapshot without cloning every body.
+///
+/// # Errors
+///
+/// Returns hydration failures, including an incomplete lookup response.
+pub fn fuse_and_hydrate(
+    lexical: Cow<'_, [SearchResult]>,
+    semantic: &[VectorSearchResult],
+    limit: usize,
+    mut hydrate: impl FnMut(
+        &[crate::search::DocLookup<'_>],
+    ) -> anyhow::Result<Vec<Option<SearchResult>>>,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let (ranked, fetched) = {
+        let fused = rrf_fuse(lexical.as_ref(), semantic, limit, 0);
+        let lookups: Vec<_> = fused
+            .iter()
+            .filter(|hit| hit.lexical_rank.is_none())
+            .map(|hit| {
+                if hit.doc_type.is_empty() {
+                    crate::search::DocLookup::new(hit.doc_id)
+                } else {
+                    crate::search::DocLookup::with_type(hit.doc_id, hit.doc_type)
+                }
+            })
+            .collect();
+        let mut fetched = Vec::with_capacity(lookups.len());
+        for batch in lookups.chunks(256) {
+            let rows = hydrate(batch)?;
+            anyhow::ensure!(
+                rows.len() == batch.len(),
+                "Incomplete document hydration during search"
+            );
+            fetched.extend(rows);
+        }
+        let ranked: Vec<_> = fused
+            .into_iter()
+            .map(|hit| (hit.lexical_rank, hit.score))
+            .collect();
+        (ranked, fetched)
+    };
+    let (borrowed, mut owned) = match lexical {
+        Cow::Borrowed(rows) => (Some(rows), None),
+        Cow::Owned(rows) => (None, Some(rows.into_iter().map(Some).collect::<Vec<_>>())),
+    };
+    let mut fetched = fetched.into_iter();
+    let mut results = Vec::with_capacity(ranked.len());
+    for (lexical_rank, score) in ranked {
+        let row = lexical_rank.map_or_else(
+            || fetched.next().flatten(),
+            |rank| {
+                owned.as_mut().map_or_else(
+                    || borrowed.and_then(|rows| rows.get(rank)).cloned(),
+                    |rows| rows.get_mut(rank).and_then(Option::take),
+                )
+            },
+        );
+        if let Some(mut row) = row {
+            row.score = score;
+            results.push(row);
+        }
+    }
+    Ok(results)
 }
 
 /// Calculate the number of candidates to fetch for hybrid search.
@@ -599,6 +669,126 @@ mod tests {
             doc_type: intern_doc_type(doc_type),
             score,
         }
+    }
+
+    #[test]
+    fn fused_previews_and_owned_snapshots_preserve_typed_identity() -> anyhow::Result<()> {
+        let mut lexical = vec![
+            make_lexical_hit("shared", 9.0, SearchResultType::Tweet),
+            make_lexical_hit("lexical-only", 8.0, SearchResultType::Tweet),
+        ];
+        lexical[0].text = "lexical tweet body".to_string();
+        let original = serde_json::to_value(&lexical)?;
+        let semantic = vec![
+            make_semantic_hit("shared", 0.9, "like"),
+            make_semantic_hit("shared", 0.8, "tweet"),
+            make_semantic_hit("semantic-only", 0.7, "dm"),
+        ];
+        let mut liked = make_lexical_hit("shared", 99.0, SearchResultType::Like);
+        liked.text = "hydrated like body".to_string();
+        let message = make_lexical_hit("semantic-only", 99.0, SearchResultType::DirectMessage);
+        let mut hydration_calls = 0;
+        let mut hydrate = |lookups: &[crate::search::DocLookup<'_>]| {
+            hydration_calls += 1;
+            assert_eq!(
+                lookups
+                    .iter()
+                    .map(|lookup| (lookup.id, lookup.doc_type))
+                    .collect::<Vec<_>>(),
+                [("shared", Some("like")), ("semantic-only", Some("dm"))],
+                "rows already present in the lexical stream must not be hydrated"
+            );
+            Ok(vec![Some(liked.clone()), Some(message.clone())])
+        };
+        let preview = fuse_and_hydrate(Cow::Borrowed(&lexical), &semantic, 10, &mut hydrate)?;
+        let completed = fuse_and_hydrate(Cow::Owned(lexical.clone()), &semantic, 10, &mut hydrate)?;
+        assert_eq!(hydration_calls, 2);
+        assert_eq!(
+            serde_json::to_value(&preview)?,
+            serde_json::to_value(&completed)?
+        );
+        assert_eq!(serde_json::to_value(&lexical)?, original);
+        assert_eq!(
+            preview
+                .iter()
+                .map(|row| (row.id.as_str(), row.result_type))
+                .collect::<Vec<_>>(),
+            [
+                ("shared", SearchResultType::Tweet),
+                ("shared", SearchResultType::Like),
+                ("lexical-only", SearchResultType::Tweet),
+                ("semantic-only", SearchResultType::DirectMessage),
+            ]
+        );
+        assert_eq!(preview[0].text, "lexical tweet body");
+        assert_eq!(preview[1].text, "hydrated like body");
+        assert!((preview[0].score - (1.0 / 61.0 + 1.0 / 62.0)).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_hydrated_documents_do_not_shift_later_scores() -> anyhow::Result<()> {
+        let semantic = vec![
+            make_semantic_hit("missing-first", 0.9, "tweet"),
+            make_semantic_hit("kept-first", 0.8, "tweet"),
+            make_semantic_hit("missing-middle", 0.7, "tweet"),
+            make_semantic_hit("kept-last", 0.6, "tweet"),
+        ];
+        let results = fuse_and_hydrate(Cow::Borrowed(&[]), &semantic, 10, |lookups| {
+            assert_eq!(lookups.len(), 4);
+            Ok(vec![
+                None,
+                Some(make_lexical_hit(
+                    "kept-first",
+                    90.0,
+                    SearchResultType::Tweet,
+                )),
+                None,
+                Some(make_lexical_hit("kept-last", 80.0, SearchResultType::Tweet)),
+            ])
+        })?;
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].id, "kept-first");
+        assert_eq!(results[1].id, "kept-last");
+        assert!((results[0].score - 1.0 / 62.0).abs() < 1e-6);
+        assert!((results[1].score - 1.0 / 64.0).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn hydration_batches_are_bounded_and_incomplete_batches_fail() {
+        let semantic: Vec<_> = (0..300)
+            .map(|index| make_semantic_hit(&format!("post-{index}"), 1.0, "tweet"))
+            .collect();
+        let mut batches = Vec::new();
+        let error = fuse_and_hydrate(Cow::Borrowed(&[]), &semantic, 300, |lookups| {
+            batches.push(lookups.len());
+            let count = if batches.len() == 1 {
+                lookups.len()
+            } else {
+                lookups.len() - 1
+            };
+            Ok(vec![None; count])
+        })
+        .unwrap_err();
+        assert_eq!(batches, [256, 44]);
+        assert!(error.to_string().contains("Incomplete document hydration"));
+    }
+
+    #[test]
+    fn document_hydration_sql_errors_propagate() -> anyhow::Result<()> {
+        let connection = rusqlite::Connection::open_in_memory()?;
+        let semantic = [make_semantic_hit("post", 1.0, "tweet")];
+        let error = fuse_and_hydrate(Cow::Borrowed(&[]), &semantic, 1, |_| {
+            let _: String =
+                connection
+                    .query_row("SELECT id FROM missing_archive_table", [], |row| row.get(0))?;
+            Ok(Vec::new())
+        })
+        .unwrap_err();
+        assert!(error.downcast_ref::<rusqlite::Error>().is_some());
+        assert!(error.to_string().contains("missing_archive_table"));
+        Ok(())
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]

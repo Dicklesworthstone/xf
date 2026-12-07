@@ -134,6 +134,81 @@ fn validate_query_embedding(embedding: &[f32], dimension: usize) -> anyhow::Resu
     Ok(())
 }
 
+/// An owned quality query that can run without borrowing a caller's SQLite
+/// connection. Index loading and model inference both happen inside the worker,
+/// so the refinement deadline covers the complete quality stage.
+pub struct QualityQuery {
+    pub db_path: std::path::PathBuf,
+    pub index_path: Option<std::path::PathBuf>,
+    pub query: String,
+    pub model: Option<String>,
+    pub shared_model: Option<String>,
+    pub dimensions: Option<usize>,
+    pub doc_types: Option<Vec<&'static str>>,
+    pub candidates: usize,
+    pub prefer_daemon: bool,
+    pub require_daemon: bool,
+    pub generation: Option<String>,
+}
+
+impl QualityQuery {
+    /// Retrieve quality hits from the exact generation selected by the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot changes, its index or model is unavailable,
+    /// or inference cannot produce a valid query vector.
+    pub fn run(self) -> anyhow::Result<Vec<crate::vector::VectorSearchResult>> {
+        let storage = Storage::open_existing(&self.db_path)?;
+        self.ensure_current(&storage)?;
+        anyhow::ensure!(
+            storage.embedding_count_for_model("quality")? > 0,
+            "Quality vector index unavailable during refinement"
+        );
+        let index = if let Some(path) = &self.index_path {
+            crate::vector::VectorIndex::load_from_file_or_storage_for_model(
+                path, &storage, "quality",
+            )?
+        } else {
+            crate::vector::VectorIndex::load_from_storage_for_model(&storage, "quality")?
+        };
+        self.ensure_current(&storage)?;
+        if index.is_empty() || self.query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dimension = index.dimension();
+        anyhow::ensure!(
+            self.dimensions
+                .is_none_or(|requested| requested == dimension),
+            "Requested dimensions do not match the quality index dimension ({dimension})"
+        );
+        let config = tier_query_config(
+            &storage,
+            "quality",
+            self.model.as_deref(),
+            self.shared_model.as_deref(),
+            dimension,
+        )?;
+        let query = QueryInference::new(config).embed(
+            &self.query,
+            self.prefer_daemon,
+            self.require_daemon,
+        )?;
+        self.ensure_current(&storage)?;
+        let hits = index.search_top_k(&query, self.candidates, self.doc_types.as_deref());
+        self.ensure_current(&storage)?;
+        Ok(hits)
+    }
+
+    fn ensure_current(&self, storage: &Storage) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            storage.get_embedding_generation("quality")? == self.generation,
+            "Quality embeddings changed during refinement; retry the search"
+        );
+        Ok(())
+    }
+}
+
 /// Model id used for single-pass (non two-tier) embeddings.
 pub const DEFAULT_MODEL_ID: &str = "default";
 
@@ -599,6 +674,83 @@ mod tests {
         let dir = tempfile::tempdir().expect("create tempdir");
         let storage = Storage::open(dir.path().join("test.db")).expect("open storage");
         (dir, storage)
+    }
+
+    fn quality_query_fixture() -> anyhow::Result<(tempfile::TempDir, Storage, QualityQuery)> {
+        let (dir, storage) = temp_storage();
+        let embedding = HashEmbedder::new(16).embed("needle")?;
+        let opposite: Vec<_> = embedding.iter().map(|value| -*value).collect();
+        for (id, kind, vector) in [
+            ("shared", "tweet", &embedding),
+            ("shared", "dm", &opposite),
+            ("dm-match", "dm", &embedding),
+        ] {
+            storage.store_embedding_with_model(id, kind, vector, None, "quality")?;
+        }
+        storage.set_embedding_model("quality", "hash")?;
+        // Neither the primary slot nor the shared fallback identifies this
+        // quality index, despite all of them being available to the caller.
+        storage.set_embedding_model("default", "unknown-default-model")?;
+        storage.set_primary_embedding_model_id("default")?;
+        let request = QualityQuery {
+            db_path: dir.path().join("test.db"),
+            index_path: Some(dir.path().join("missing-vector-cache")),
+            query: "needle".to_string(),
+            model: None,
+            shared_model: Some(EMBEDDER_MINILM_L6_V2.to_string()),
+            dimensions: Some(16),
+            doc_types: Some(vec!["dm"]),
+            candidates: 1,
+            prefer_daemon: false,
+            require_daemon: false,
+            generation: storage.get_embedding_generation("quality")?,
+        };
+        Ok((dir, storage, request))
+    }
+
+    #[test]
+    fn quality_query_uses_its_stored_model_and_typed_filter() -> anyhow::Result<()> {
+        let (_dir, _storage, request) = quality_query_fixture()?;
+        let results = request.run()?;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].doc_id, "dm-match");
+        assert_eq!(results[0].doc_type, "dm");
+        assert!(results[0].score > 0.99);
+        Ok(())
+    }
+
+    #[test]
+    fn quality_query_rejects_changed_generation_before_inference() -> anyhow::Result<()> {
+        let (_dir, storage, mut request) = quality_query_fixture()?;
+        request.model = Some("unknown-query-model".to_string());
+        storage.store_embedding_with_model(
+            "later-post",
+            "tweet",
+            &HashEmbedder::new(16).embed("needle")?,
+            None,
+            "quality",
+        )?;
+        let error = request.run().unwrap_err();
+        assert!(error.to_string().contains("Quality embeddings changed"));
+        Ok(())
+    }
+
+    #[test]
+    fn quality_query_rejects_wrong_models_and_dimensions() -> anyhow::Result<()> {
+        for wrong_model in [true, false] {
+            let (_dir, _storage, mut request) = quality_query_fixture()?;
+            request.index_path = None;
+            let expected = if wrong_model {
+                request.model = Some(EMBEDDER_MINILM_L6_V2.to_string());
+                "differs from the quality index model"
+            } else {
+                request.dimensions = Some(8);
+                "do not match the quality index dimension"
+            };
+            let error = request.run().unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        Ok(())
     }
 
     #[test]

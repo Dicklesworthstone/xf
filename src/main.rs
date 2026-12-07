@@ -4,16 +4,15 @@
 
 mod export;
 mod index_input;
-mod quality_deadline;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use clap::Parser;
 use colored::control;
 use index_input::Collection;
-use quality_deadline::optional_quality;
 use rayon::ThreadPoolBuilder;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, IsTerminal};
@@ -31,10 +30,11 @@ use xf::cli;
 use xf::config::Config;
 use xf::date_parser;
 use xf::embedder::Embedder;
-use xf::embedder_resolution::QueryInference;
+use xf::embedder_resolution::{QualityQuery, QueryInference};
 use xf::hybrid::{self, SearchMode};
 use xf::model_registry::{EmbedderConfig, ModelRegistry};
 use xf::output::{Output, OutputFormat as OutFmt, Verbosity};
+use xf::quality_deadline::{QualityOutcome, QualityPolicy, QualityRefiner};
 use xf::repl;
 use xf::search;
 use xf::search_results::apply_search_filters;
@@ -281,66 +281,6 @@ fn resolve_primary_query_config(
     meta.ensure_generation(storage)?;
     info!("{context}: using {} from {model_id}", query_config.model);
     Ok(query_config)
-}
-
-/// Everything the optional quality phase needs, owned by its worker.
-/// Opening storage inside the worker keeps SQLite connections on one thread
-/// and includes cache loading, model loading, and inference in the deadline.
-struct QualityQuery {
-    db_path: PathBuf,
-    index_path: PathBuf,
-    query: String,
-    model: Option<String>,
-    shared_model: Option<String>,
-    dimensions: Option<usize>,
-    doc_types: Option<Vec<&'static str>>,
-    candidates: usize,
-    prefer_daemon: bool,
-    require_daemon: bool,
-    generation: Option<String>,
-}
-
-impl QualityQuery {
-    fn run(self) -> Result<Vec<xf::vector::VectorSearchResult>> {
-        let storage = Storage::open_existing(&self.db_path)?;
-        anyhow::ensure!(
-            storage.get_embedding_generation("quality")? == self.generation,
-            "Quality embeddings changed before refinement; retry the search"
-        );
-        let index = VECTOR_INDEX_CACHE
-            .load_quality(&storage, &self.index_path)?
-            .context("Quality vector index unavailable during refinement")?;
-        let meta = VECTOR_INDEX_CACHE.current_meta(&storage, index)?;
-        anyhow::ensure!(
-            meta.generation == self.generation,
-            "Quality embeddings changed while loading; retry the search"
-        );
-        if index.is_empty() || self.query.is_empty() {
-            return Ok(Vec::new());
-        }
-        let dimension = index.dimension();
-        anyhow::ensure!(
-            self.dimensions
-                .is_none_or(|requested| requested == dimension),
-            "Requested dimensions do not match the quality index dimension ({dimension})"
-        );
-        let config = xf::embedder_resolution::tier_query_config(
-            &storage,
-            "quality",
-            self.model.as_deref(),
-            self.shared_model.as_deref(),
-            dimension,
-        )?;
-        let query = QueryInference::new(config).embed(
-            &self.query,
-            self.prefer_daemon,
-            self.require_daemon,
-        )?;
-        meta.ensure_generation(&storage)?;
-        let hits = index.search_top_k(&query, self.candidates, self.doc_types.as_deref());
-        meta.ensure_generation(&storage)?;
-        Ok(hits)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -2103,6 +2043,8 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
     // Recheck the slots used by this ranking after all blocking work, including reranking.
     let mut primary_used = vector_index.is_some();
     let mut used_tiers = Vec::new();
+    let mut used_quality_generation = None;
+    let mut refinement_note = None;
 
     // Perform search based on mode
     let mut results = match effective_mode {
@@ -2336,6 +2278,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             results
         }
 
+        SearchMode::TwoTier if effective_limit == 0 => Vec::new(),
         SearchMode::TwoTier => {
             // Two-tier progressive search: fast results refined by quality model
             let two_tier_cfg = &config.semantic.two_tier;
@@ -2385,24 +2328,14 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 Ok(index.search_top_k(&query, candidate_count, type_strs.as_deref()))
             };
 
-            let has_fast_fallback = |hits: &[xf::vector::VectorSearchResult]| -> Result<bool> {
-                if hits.is_empty() {
-                    return Ok(false);
-                }
-                if !needs_post_filter && args.offset == 0 && config.search.min_score == 0.0 {
-                    return Ok(true);
-                }
-                // Use the same fusion and filters as the displayed fast page.
-                // Lexical-only matches can fill a page beyond the fast vector count.
-                let fused = hybrid::rrf_fuse(&lexical_results, hits, fuse_limit, 0);
-                let mut eligible = 0;
-                for batch in fused.chunks(64) {
-                    let lookups: Vec<_> = batch
-                        .iter()
-                        .filter(|hit| hit.score >= config.search.min_score)
-                        .map(|hit| search::DocLookup::with_type(hit.doc_id, hit.doc_type))
-                        .collect();
-                    let mut rows = hydrate_lookups(&lookups)?.into_iter().flatten().collect();
+            let prepare_phase =
+                |hits: &[xf::vector::VectorSearchResult]| -> Result<Vec<SearchResult>> {
+                    let mut rows = hybrid::fuse_and_hydrate(
+                        Cow::Borrowed(&lexical_results),
+                        hits,
+                        fuse_limit,
+                        &hydrate_lookups,
+                    )?;
                     apply_search_filters(
                         &mut rows,
                         since,
@@ -2410,13 +2343,11 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                         args.replies_only,
                         args.no_replies,
                     );
-                    eligible += rows.len();
-                    if eligible > args.offset {
-                        return Ok(true);
+                    if config.search.min_score > 0.0 {
+                        rows.retain(|row| row.score >= config.search.min_score);
                     }
-                }
-                Ok(false)
-            };
+                    Ok(rows)
+                };
             let blend = two_tier_cfg.blend_factor;
             let fast_index = if blend < 1.0 && storage.embedding_count_for_model("fast")? > 0 {
                 VECTOR_INDEX_CACHE
@@ -2426,14 +2357,25 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 None
             };
             let has_quality = blend > 0.0 && storage.embedding_count_for_model("quality")? > 0;
-            let final_semantic_results = match (fast_index, has_quality) {
+            match (fast_index, has_quality) {
                 (Some(fast), true) => {
                     let mut fast_hits =
                         search_tier(fast, "fast", two_tier_cfg.fast_model.as_deref())?;
+                    // Keep the complete fused candidate order for final reranking.
+                    // Sorting the preview must not reorder its fallback snapshot.
+                    let fast_results = prepare_phase(&fast_hits)?;
+                    let initial_page = search_preview_page(
+                        &fast_results,
+                        &args.sort,
+                        args.offset,
+                        effective_limit,
+                    );
+                    let fast_meta = VECTOR_INDEX_CACHE.current_meta(&storage, fast)?;
+                    used_tiers.push(fast_meta);
                     let generation = storage.get_embedding_generation("quality")?;
                     let quality_query = QualityQuery {
                         db_path: db_path.clone(),
-                        index_path: index_path.clone(),
+                        index_path: Some(index_path.clone()),
                         query: canonical_query.clone(),
                         model: two_tier_cfg.quality_model.clone(),
                         shared_model: config
@@ -2447,55 +2389,93 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                         require_daemon: args.daemon,
                         generation: generation.clone(),
                     };
-                    let fast_fallback = has_fast_fallback(&fast_hits)?;
-                    let quality_result = if !fast_fallback {
-                        // There is nothing to retain on timeout. Quality must
-                        // succeed rather than silently discarding the query.
-                        quality_query.run().map(Some)
+                    let policy = if initial_page.is_empty() {
+                        // No displayed page can survive a timeout. Quality must
+                        // succeed even when optional refinement is disabled.
+                        QualityPolicy::Required
                     } else {
-                        optional_quality(
-                            Duration::from_millis(two_tier_cfg.quality_timeout_ms),
-                            move || quality_query.run(),
-                        )
+                        QualityPolicy::Optional {
+                            timeout: Duration::from_millis(two_tier_cfg.quality_timeout_ms),
+                            fallback_on_error: !args.daemon,
+                        }
                     };
-                    used_tiers.push(VECTOR_INDEX_CACHE.current_meta(&storage, fast)?);
+                    let mut initial_shown = false;
+                    let quality_result = QualityRefiner::default().refine(
+                        policy,
+                        move || quality_query.run(),
+                        || {
+                            // Validate before publishing either phase. A worker
+                            // never owns stdout or a mutable result snapshot.
+                            fast_meta.ensure_generation(&storage)?;
+                            anyhow::ensure!(
+                                storage.lexical_generation()? == source_generation,
+                                "Archive changed during search; retry the query"
+                            );
+                            if cli.format == OutputFormat::Text
+                                && output.stdout_is_tty()
+                                && !cli.quiet
+                                && !args.context
+                            {
+                                let query_terms = if config.search.highlight {
+                                    xf::search_results::extract_terms(&args.query)
+                                } else {
+                                    Vec::new()
+                                };
+                                output
+                                    .print("[bold]Fast results[/] [dim](refinement pending)[/]\n");
+                                for (i, mut row) in initial_page.into_iter().enumerate() {
+                                    if !config.search.highlight {
+                                        row.highlights.clear();
+                                    }
+                                    print_result(i + 1, &row, &query_terms, output);
+                                }
+                                output.flush();
+                                initial_shown = true;
+                            }
+                            Ok(())
+                        },
+                    )?;
                     match quality_result {
-                        Ok(Some(mut quality_hits)) => {
+                        QualityOutcome::Ready(mut quality_hits) => {
                             anyhow::ensure!(
                                 storage.get_embedding_generation("quality")? == generation,
                                 "Quality embeddings changed during refinement; retry the search"
                             );
-                            used_tiers.push(
-                                VECTOR_INDEX_CACHE
-                                    .quality_meta
-                                    .get()
-                                    .context("Missing quality index metadata")?,
-                            );
+                            used_quality_generation = Some(generation);
+                            refinement_note = initial_shown.then_some("[bold]Refined results[/]");
                             hybrid::min_max_normalize(&mut fast_hits);
                             hybrid::min_max_normalize(&mut quality_hits);
-                            hybrid::blend_two_tier(&fast_hits, &quality_hits, blend)
+                            let blended = hybrid::blend_two_tier(&fast_hits, &quality_hits, blend);
+                            drop(fast_results);
+                            prepare_phase(&blended)?
                         }
-                        Ok(None) => {
-                            if two_tier_cfg.quality_timeout_ms == 0 {
-                                info!("Quality refinement disabled by its zero time budget");
-                            } else {
-                                warn!(
-                                    timeout_ms = two_tier_cfg.quality_timeout_ms,
-                                    "Quality refinement timed out; using fast results"
-                                );
-                            }
-                            fast_hits
+                        QualityOutcome::Disabled => {
+                            info!("Quality refinement disabled by its zero time budget");
+                            fast_results
                         }
-                        Err(err) if args.daemon || !fast_fallback => return Err(err),
-                        Err(err) => {
+                        QualityOutcome::TimedOut | QualityOutcome::Busy => {
+                            warn!(
+                                timeout_ms = two_tier_cfg.quality_timeout_ms,
+                                "Quality refinement did not finish in time; using fast results"
+                            );
+                            refinement_note = initial_shown.then_some(
+                                "[dim]Quality refinement timed out; retained fast results.[/]",
+                            );
+                            fast_results
+                        }
+                        QualityOutcome::Unavailable(err) => {
                             warn!("Quality refinement unavailable ({err}); using fast results");
-                            fast_hits
+                            refinement_note = initial_shown.then_some(
+                                "[dim]Quality refinement unavailable; retained fast results.[/]",
+                            );
+                            fast_results
                         }
                     }
                 }
                 (Some(fast), false) => {
                     used_tiers.push(VECTOR_INDEX_CACHE.current_meta(&storage, fast)?);
-                    search_tier(fast, "fast", two_tier_cfg.fast_model.as_deref())?
+                    let hits = search_tier(fast, "fast", two_tier_cfg.fast_model.as_deref())?;
+                    prepare_phase(&hits)?
                 }
                 (None, true) => {
                     // Quality-only searches have no usable fast fallback and
@@ -2504,7 +2484,9 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                         .load_quality(&storage, &index_path)?
                         .context("Quality vector index unavailable")?;
                     used_tiers.push(VECTOR_INDEX_CACHE.current_meta(&storage, quality)?);
-                    search_tier(quality, "quality", two_tier_cfg.quality_model.as_deref())?
+                    let hits =
+                        search_tier(quality, "quality", two_tier_cfg.quality_model.as_deref())?;
+                    prepare_phase(&hits)?
                 }
                 (None, false) if blend <= 0.0 || blend >= 1.0 => {
                     let tier = if blend <= 0.0 { "fast" } else { "quality" };
@@ -2516,58 +2498,10 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     primary_used = true;
                     let primary = load_vector_index_cached(&storage, &db_path, &index_path)?;
                     let model_id = primary_query_model_id(&storage)?;
-                    search_tier(primary, &model_id, None)?
-                }
-            };
-
-            // Re-fuse with lexical using the refined semantic results
-            let final_fused =
-                hybrid::rrf_fuse(&lexical_results, &final_semantic_results, fuse_limit, 0);
-
-            // Convert fused hits back to SearchResults (same pattern as Hybrid)
-            let mut lookups = Vec::new();
-            let mut lookup_indices = Vec::new();
-            for (idx, hit) in final_fused.iter().enumerate() {
-                if hit.lexical_rank.is_none() {
-                    let lookup = if hit.doc_type.is_empty() {
-                        search::DocLookup::new(hit.doc_id)
-                    } else {
-                        search::DocLookup::with_type(hit.doc_id, hit.doc_type)
-                    };
-                    lookups.push(lookup);
-                    lookup_indices.push(idx);
+                    let hits = search_tier(primary, &model_id, None)?;
+                    prepare_phase(&hits)?
                 }
             }
-
-            let fetched = hydrate_lookups(&lookups)?;
-
-            let mut fetched_by_index = vec![None; final_fused.len()];
-            for (idx, result) in lookup_indices.into_iter().zip(fetched) {
-                fetched_by_index[idx] = result;
-            }
-
-            let mut results = Vec::new();
-            for (idx, hit) in final_fused.iter().enumerate() {
-                if let Some(rank) = hit.lexical_rank {
-                    let mut result = lexical_results[rank].clone();
-                    result.score = hit.score;
-                    results.push(result);
-                } else if let Some(mut result) = fetched_by_index[idx].take() {
-                    result.score = hit.score;
-                    results.push(result);
-                }
-            }
-
-            if needs_post_filter {
-                apply_search_filters(
-                    &mut results,
-                    since,
-                    until,
-                    args.replies_only,
-                    args.no_replies,
-                );
-            }
-            results
         }
     };
 
@@ -2672,6 +2606,12 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
     }
     for meta in used_tiers {
         meta.ensure_generation(&storage)?;
+    }
+    if let Some(generation) = used_quality_generation {
+        anyhow::ensure!(
+            storage.get_embedding_generation("quality")? == generation,
+            "Quality embeddings changed during search; retry the query"
+        );
     }
     anyhow::ensure!(
         storage.lexical_generation()? == source_generation,
@@ -2801,6 +2741,9 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 Vec::new()
             };
 
+            if let Some(note) = refinement_note {
+                output.print(note);
+            }
             output.print(&format!(
                 "Found [bold]{}[/] results for \"[bold]{}[/]\" in [dim]{timing_str}[/]\n",
                 format_number_usize(results.len()),
@@ -3190,41 +3133,54 @@ fn engagement_score(result: &SearchResult) -> i64 {
 }
 
 fn apply_search_sort(results: &mut [SearchResult], sort: &SortOrder) {
-    use std::cmp::Ordering;
-
-    match sort {
-        SortOrder::Relevance => {}
-        SortOrder::Date => {
-            results.sort_by(|a, b| {
-                let cmp = a.created_at.cmp(&b.created_at);
-                if cmp == Ordering::Equal {
-                    b.score.total_cmp(&a.score)
-                } else {
-                    cmp
-                }
-            });
-        }
-        SortOrder::DateDesc => {
-            results.sort_by(|a, b| {
-                let cmp = b.created_at.cmp(&a.created_at);
-                if cmp == Ordering::Equal {
-                    b.score.total_cmp(&a.score)
-                } else {
-                    cmp
-                }
-            });
-        }
-        SortOrder::Engagement => {
-            results.sort_by(|a, b| {
-                let cmp = engagement_score(b).cmp(&engagement_score(a));
-                if cmp == Ordering::Equal {
-                    b.created_at.cmp(&a.created_at)
-                } else {
-                    cmp
-                }
-            });
-        }
+    if !matches!(sort, SortOrder::Relevance) {
+        results.sort_by(|a, b| compare_search_results(a, b, sort));
     }
+}
+
+fn compare_search_results(
+    a: &SearchResult,
+    b: &SearchResult,
+    sort: &SortOrder,
+) -> std::cmp::Ordering {
+    match sort {
+        SortOrder::Relevance => std::cmp::Ordering::Equal,
+        SortOrder::Date => a
+            .created_at
+            .cmp(&b.created_at)
+            .then_with(|| b.score.total_cmp(&a.score)),
+        SortOrder::DateDesc => b
+            .created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.score.total_cmp(&a.score)),
+        SortOrder::Engagement => engagement_score(b)
+            .cmp(&engagement_score(a))
+            .then_with(|| b.created_at.cmp(&a.created_at)),
+    }
+}
+
+/// Sort references and clone only the displayed page. The original candidate
+/// order and document bodies remain available for final reranking or fallback.
+fn search_preview_page(
+    results: &[SearchResult],
+    sort: &SortOrder,
+    offset: usize,
+    limit: usize,
+) -> Vec<SearchResult> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    if matches!(sort, SortOrder::Relevance) {
+        return results.iter().skip(offset).take(limit).cloned().collect();
+    }
+    let mut ordered: Vec<_> = results.iter().collect();
+    ordered.sort_by(|a, b| compare_search_results(a, b, sort));
+    ordered
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -3297,6 +3253,53 @@ mod search_filter_tests {
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].result_type, SearchResultType::Tweet);
+    }
+
+    #[test]
+    fn preview_uses_final_sort_and_page_without_reordering_rerank_candidates() {
+        let rows: Vec<_> = [
+            ("best", 30, 9.0, 2),
+            ("old", 10, 8.0, 7),
+            ("new", 40, 7.0, 3),
+            ("mid", 20, 6.0, 7),
+        ]
+        .into_iter()
+        .map(|(id, timestamp, score, favorites)| {
+            let mut row = make_result(
+                SearchResultType::Tweet,
+                Utc.timestamp_opt(timestamp, 0).unwrap(),
+            );
+            row.id = id.into();
+            row.score = score;
+            row.metadata = serde_json::json!({"favorite_count": favorites});
+            row
+        })
+        .collect();
+        for sort in [
+            xf::SortOrder::Relevance,
+            xf::SortOrder::Date,
+            xf::SortOrder::DateDesc,
+            xf::SortOrder::Engagement,
+        ] {
+            let mut final_rows = rows.clone();
+            super::apply_search_sort(&mut final_rows, &sort);
+            let preview = super::search_preview_page(&rows, &sort, 1, 2);
+            assert_eq!(
+                preview.iter().map(|row| &row.id).collect::<Vec<_>>(),
+                final_rows
+                    .iter()
+                    .skip(1)
+                    .take(2)
+                    .map(|row| &row.id)
+                    .collect::<Vec<_>>()
+            );
+            assert!(super::search_preview_page(&rows, &sort, 4, 2).is_empty());
+            assert!(super::search_preview_page(&rows, &sort, 0, 0).is_empty());
+        }
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["best", "old", "new", "mid"]
+        );
     }
 }
 

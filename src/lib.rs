@@ -38,6 +38,7 @@ pub mod output;
 pub mod parser;
 pub mod perf;
 pub mod progress;
+pub mod quality_deadline;
 pub mod repl;
 pub mod rerank_step;
 pub mod reranker;
