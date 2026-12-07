@@ -76,16 +76,6 @@ struct FileRequirement {
 /// Expected files in an X archive.
 const ARCHIVE_FILES: &[FileRequirement] = &[
     FileRequirement {
-        pattern: "data/direct-messages.js",
-        required: false,
-        description: "Direct messages",
-    },
-    FileRequirement {
-        pattern: "data/direct-messages-group*.js",
-        required: false,
-        description: "Group DM parts",
-    },
-    FileRequirement {
         pattern: "data/like.js",
         required: false,
         description: "Likes/favorites",
@@ -127,13 +117,18 @@ const ARCHIVE_FILES: &[FileRequirement] = &[
 /// # Errors
 /// Returns error if glob pattern matching fails.
 pub fn check_required_files(archive_path: &Path) -> crate::Result<Vec<HealthCheck>> {
-    let tweet_files = ArchiveParser::new(archive_path).tweet_files()?;
-    check_required_files_with_tweets(archive_path, &tweet_files)
+    let parser = ArchiveParser::new(archive_path);
+    check_required_files_with_parts(
+        archive_path,
+        &parser.tweet_files()?,
+        &parser.direct_message_files()?,
+    )
 }
 
-fn check_required_files_with_tweets(
+fn check_required_files_with_parts(
     archive_path: &Path,
     tweet_files: &[PathBuf],
+    dm_files: &[PathBuf],
 ) -> crate::Result<Vec<HealthCheck>> {
     let mut checks = Vec::new();
 
@@ -191,6 +186,16 @@ fn check_required_files_with_tweets(
         });
     }
 
+    if !dm_files.is_empty() {
+        checks.push(HealthCheck {
+            category: CheckCategory::Archive,
+            name: "Direct messages".into(),
+            status: CheckStatus::Pass,
+            message: format!("Found {} DM data file(s)", dm_files.len()),
+            suggestion: None,
+        });
+    }
+
     if tweet_files.is_empty() {
         checks.push(HealthCheck {
             category: CheckCategory::Archive,
@@ -222,24 +227,25 @@ pub fn check_json_structure(archive_path: &Path) -> crate::Result<Vec<HealthChec
     let parser = ArchiveParser::new(archive_path);
     let tweet_files = parser.tweet_files()?;
     let note_files = parser.note_tweet_files()?;
-    Ok(check_json_structure_with_tweets(
+    Ok(check_json_structure_with_parts(
         archive_path,
         &tweet_files,
         &note_files,
+        &parser.direct_message_files()?,
     ))
 }
 
-fn check_json_structure_with_tweets(
+fn check_json_structure_with_parts(
     archive_path: &Path,
     tweet_files: &[PathBuf],
     note_files: &[PathBuf],
+    dm_files: &[PathBuf],
 ) -> Vec<HealthCheck> {
     let mut checks = Vec::new();
 
     let files_to_check = [
         ("data/like.js", "Likes"),
         ("data/likes.js", "Likes"),
-        ("data/direct-messages.js", "DMs"),
         ("data/follower.js", "Followers"),
         ("data/following.js", "Following"),
     ];
@@ -252,6 +258,7 @@ fn check_json_structure_with_tweets(
         .cloned()
         .map(|path| (path, "Tweets"))
         .chain(note_files.iter().cloned().map(|path| (path, "Note Tweets")))
+        .chain(dm_files.iter().cloned().map(|path| (path, "DMs")))
         .chain(other_files)
     {
         if !path.exists() {
@@ -463,14 +470,17 @@ pub fn validate_archive(archive_path: &Path) -> crate::Result<Vec<HealthCheck>> 
     let parser = ArchiveParser::new(archive_path);
     let tweet_files = parser.tweet_files()?;
     let note_files = parser.note_tweet_files()?;
-    all_checks.extend(check_required_files_with_tweets(
+    let dm_files = parser.direct_message_files()?;
+    all_checks.extend(check_required_files_with_parts(
         archive_path,
         &tweet_files,
+        &dm_files,
     )?);
-    all_checks.extend(check_json_structure_with_tweets(
+    all_checks.extend(check_json_structure_with_parts(
         archive_path,
         &tweet_files,
         &note_files,
+        &dm_files,
     ));
 
     // Keep the per-file diagnostic when a part is corrupt. Attempting to
@@ -1145,6 +1155,21 @@ mod tests {
             .iter()
             .find(|c| c.name == "Tweets data" && c.status == CheckStatus::Error);
         assert!(tweet_error.is_none(), "Should accept tweet parts");
+    }
+
+    #[test]
+    fn doctor_checks_the_same_direct_message_parts_as_the_importer() {
+        let dir = create_test_archive("[]");
+        let data = dir.path().join("data");
+        fs::write(data.join("direct-message.js"), "window.YTD.dm.part0 = []").unwrap();
+        fs::write(data.join("direct-message-group-part2.js"), "bad data").unwrap();
+        fs::write(data.join("direct-messages-group-headers.js"), "unrelated").unwrap();
+        let checks = validate_archive(dir.path()).unwrap();
+        let parsed: Vec<_> = checks.iter().filter(|c| c.name == "Parse: DMs").collect();
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed.iter().any(|c| c.status == CheckStatus::Pass));
+        assert!(parsed.iter().any(|c| c.status == CheckStatus::Error
+            && c.message.contains("direct-message-group-part2.js")));
     }
 
     #[test]

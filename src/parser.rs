@@ -29,6 +29,12 @@ const TWEET_STEMS: &[&str] = &[
 ];
 
 const NOTE_TWEET_STEMS: &[&str] = &["note-tweet", "deleted-note-tweet"];
+const DM_STEMS: &[&str] = &[
+    "direct-messages",
+    "direct-messages-group",
+    "direct-message",
+    "direct-message-group",
+];
 
 /// Long-form bodies have their own identity, distinct from the status ID.
 /// Archive shape: https://github.com/syumai/x-archive-parser/blob/main/archive/notetweet.go
@@ -490,7 +496,7 @@ impl ArchiveParser {
         Ok(likes)
     }
 
-    /// Parse direct messages from direct-messages.js.
+    /// Parse direct and group conversations from all archived DM parts.
     ///
     /// # Errors
     ///
@@ -509,7 +515,7 @@ impl ArchiveParser {
         let mut invalid_messages = Vec::new();
 
         self.visit_parts(
-            &["direct-messages", "direct-messages-group"],
+            DM_STEMS,
             |path, items| {
                 for (record_index, item) in items.iter().enumerate() {
                     let conv = &item["dmConversation"];
@@ -898,6 +904,10 @@ impl ArchiveParser {
 
     pub(crate) fn tweet_files(&self) -> Result<Vec<PathBuf>> {
         self.data_parts(TWEET_STEMS)
+    }
+
+    pub(crate) fn direct_message_files(&self) -> Result<Vec<PathBuf>> {
+        self.data_parts(DM_STEMS)
     }
 
     pub(crate) fn note_tweet_files(&self) -> Result<Vec<PathBuf>> {
@@ -1939,6 +1949,58 @@ mod tests {
         assert_eq!(likes[1].tweet_id, "two");
         assert_eq!(likes[2].tweet_id, "three");
         assert_eq!(likes[2].full_text, None);
+    }
+
+    #[test]
+    fn singular_dm_archives_restore_conversations_across_parts_and_aliases() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        for (filename, conversation, id, text, time) in [
+            ("direct-message.js", "direct", "a", "First", "12:00:00"),
+            ("direct-message-part10.js", "direct", "b", "Last", "13:00:00"),
+            ("direct-messages.js", "direct", "c", "Preferred copy", "14:00:00"),
+            ("direct-message-part2.js", "direct", "c", "Duplicate", "14:00:00"),
+            ("direct-message-group.js", "group", "d", "Group", "12:00:00"),
+        ] {
+            write_part(
+                &data,
+                filename,
+                &serde_json::json!([{"dmConversation":{
+                    "conversationId":conversation,"messages":[{"messageCreate":{
+                        "id":id,"senderId":"sender","text":text,
+                        "createdAt":format!("2018-12-31T{time}Z")
+                    }}]
+                }}]),
+            );
+        }
+        write_part(
+            &data,
+            "direct-message-group-part12.js",
+            &serde_json::json!([{"dmConversation":{
+                "conversationId":"group","messages":[{"conversationNameUpdate":{
+                    "name":"Weekend plans","createdAt":"2019-01-01T13:00:00Z",
+                    "initiatingUserId":"owner"
+                }}]
+            }}]),
+        );
+        std::fs::write(data.join("direct-message-group-headers.js"), "invalid header").unwrap();
+        let archive = ArchiveParser::new(dir.path()).parse_dm_archive().unwrap();
+        assert_eq!(archive.conversations.len(), 2);
+        let direct = &archive.conversations[0].messages;
+        assert_eq!(direct.len(), 3);
+        assert_eq!(direct[0].text, "First");
+        assert_eq!(direct[1].text, "Last");
+        assert_eq!(direct[2].text, "Preferred copy");
+        let group = &archive.conversations[1].messages;
+        assert_eq!(group.len(), 1);
+        assert_eq!(group[0].text, "Group");
+        let details = &archive.groups["group"];
+        assert_eq!(
+            details.latest_name.as_ref().map(|(_, name)| name.as_str()),
+            Some("Weekend plans")
+        );
+        assert!(details.participant_ids.contains("owner"));
     }
 
     #[test]
