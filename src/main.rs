@@ -1974,7 +1974,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
     };
     let needs_full_sort =
         !matches!(args.sort, SortOrder::Relevance) && fast_field_date_order.is_none();
-    let max_docs = if needs_post_filter || needs_full_sort {
+    let max_docs = if needs_post_filter || needs_full_sort || fast_field_date_order.is_some() {
         total_indexed_docs.max(retrieval_target)
     } else {
         retrieval_target
@@ -1987,7 +1987,12 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 // Hybrid fusion must rank the unfiltered lexical stream alongside
                 // its semantic candidates before applying the common filters.
                 let (since, until) = if matches!(effective_mode, SearchMode::Lexical) {
-                    (since, until)
+                    // The index predicate works in whole seconds. Include the
+                    // lower boundary second and check exact archive times below.
+                    (
+                        since.and_then(|dt| DateTime::from_timestamp(dt.timestamp(), 0)),
+                        until,
+                    )
                 } else {
                     (None, None)
                 };
@@ -2020,6 +2025,14 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             }
         };
 
+    let restore_dates = |rows: &mut [SearchResult], sort_by_date: bool| -> Result<()> {
+        if search_engine.is_some() {
+            restore_archive_timestamps(&storage, rows, since, until, sort_by_date)?;
+        }
+        Ok(())
+    };
+    let sort_uses_date = !matches!(args.sort, SortOrder::Relevance);
+
     // Time the search operation against performance budgets
     let search_budget = if search_engine.is_none() {
         xf::perf::STORAGE_FTS
@@ -2050,10 +2063,16 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
     let mut results = match effective_mode {
         SearchMode::Lexical => {
             // Original lexical-only search (with SQLite FTS5 fallback when Tantivy is absent)
-            let mut fetch_limit = retrieval_target.min(max_docs);
+            // One lookahead distinguishes a complete boundary second from
+            // a tie continuing onto the next date-ordered page.
+            let mut fetch_limit = retrieval_target
+                .saturating_add(usize::from(fast_field_date_order.is_some()))
+                .min(max_docs);
             loop {
                 let mut batch = run_lexical(fetch_limit)?;
                 let exhausted = search_engine.is_some() && batch.len() < fetch_limit;
+                let frontier = batch.last().map(|row| row.created_at.timestamp());
+                restore_dates(&mut batch, sort_uses_date)?;
                 if needs_post_filter {
                     apply_search_filters(
                         &mut batch,
@@ -2064,8 +2083,13 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     );
                 }
 
+                let incomplete_second = fast_field_date_order.is_some()
+                    && retrieval_target
+                        .checked_sub(1)
+                        .and_then(|i| batch.get(i))
+                        .is_some_and(|row| Some(row.created_at.timestamp()) == frontier);
                 if exhausted
-                    || (batch.len() >= retrieval_target && !needs_full_sort)
+                    || (batch.len() >= retrieval_target && !needs_full_sort && !incomplete_second)
                     || fetch_limit >= max_docs
                 {
                     break batch;
@@ -2139,6 +2163,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                         }
                     }
 
+                    restore_dates(&mut results, sort_uses_date)?;
                     if needs_post_filter {
                         apply_search_filters(
                             &mut results,
@@ -2266,6 +2291,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 }
             }
 
+            restore_dates(&mut results, sort_uses_date)?;
             if needs_post_filter {
                 apply_search_filters(
                     &mut results,
@@ -2336,6 +2362,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                         fuse_limit,
                         &hydrate_lookups,
                     )?;
+                    restore_dates(&mut rows, sort_uses_date)?;
                     apply_search_filters(
                         &mut rows,
                         since,
@@ -3130,6 +3157,70 @@ fn engagement_score(result: &SearchResult) -> i64 {
         .and_then(serde_json::Value::as_i64)
         .unwrap_or(0);
     favs.saturating_add(rts)
+}
+
+/// Tantivy stores whole seconds. Only rows at a filter boundary or tied for
+/// chronological sorting need their archive timestamp to decide this page.
+fn restore_archive_timestamps(
+    storage: &Storage,
+    results: &mut [SearchResult],
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    sort_by_date: bool,
+) -> Result<()> {
+    let mut seconds = HashSet::new();
+    if let Some(start) = since.filter(|time| time.timestamp_subsec_nanos() > 0) {
+        seconds.insert(start.timestamp());
+    }
+    if let Some(end) = until {
+        seconds.insert(end.timestamp());
+    }
+    let dated = |row: &SearchResult| {
+        !matches!(
+            row.result_type,
+            SearchResultType::Like | SearchResultType::Bookmark
+        )
+    };
+    if sort_by_date {
+        let mut seen = HashSet::new();
+        for row in results.iter().filter(|row| dated(row)) {
+            let second = row.created_at.timestamp();
+            if !seen.insert(second) {
+                seconds.insert(second);
+            }
+        }
+    }
+    if seconds.is_empty() {
+        return Ok(());
+    }
+    let positions: Vec<_> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| dated(row) && seconds.contains(&row.created_at.timestamp()))
+        .map(|(position, _)| position)
+        .collect();
+    for batch in positions.chunks(128) {
+        let lookups = batch
+            .iter()
+            .map(|&i| {
+                let row = &results[i];
+                let kind = match row.result_type {
+                    SearchResultType::Tweet => "tweet",
+                    SearchResultType::DirectMessage => "dm",
+                    SearchResultType::GrokMessage => "grok",
+                    SearchResultType::Like | SearchResultType::Bookmark => unreachable!(),
+                };
+                search::DocLookup::with_type(&row.id, kind)
+            })
+            .collect::<Vec<_>>();
+        let archived = storage.get_search_results_by_ids(&lookups)?;
+        for (&i, row) in batch.iter().zip(archived) {
+            results[i].created_at = row
+                .context("Indexed document missing from archive")?
+                .created_at;
+        }
+    }
+    Ok(())
 }
 
 fn apply_search_sort(results: &mut [SearchResult], sort: &SortOrder) {

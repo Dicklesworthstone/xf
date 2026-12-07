@@ -817,6 +817,98 @@ mod search_inference {
     }
 
     #[test]
+    fn refined_pages_preserve_fractional_archive_timestamps() -> anyhow::Result<()> {
+        use xf::embedder::Embedder as _;
+
+        let dir = two_tier_fixture()?;
+        let mut storage = Storage::open(dir.path().join("archive.db"))?;
+        let mut messages = Vec::new();
+        for (id, time, text) in [
+            ("early", "2025-01-01T12:00:00.100Z", "common needle"),
+            ("middle", "2025-01-01T12:00:00.200Z", "common"),
+            (
+                "late",
+                "2025-01-01T12:00:00.750Z",
+                "common and many other words about another topic",
+            ),
+        ] {
+            messages.push(xf::model::DirectMessage {
+                id: id.into(),
+                conversation_id: "chat".into(),
+                sender_id: "1".into(),
+                recipient_id: "2".into(),
+                text: text.into(),
+                created_at: time.parse()?,
+                urls: vec![],
+                media_urls: vec![],
+            });
+        }
+        let conversations = [xf::model::DmConversation {
+            conversation_id: "chat".into(),
+            messages,
+        }];
+        storage.store_dm_conversations(&conversations)?;
+        let fast = xf::hash_embedder::HashEmbedder::default().embed("needle")?;
+        for id in ["early", "late"] {
+            let mut quality = vec![0.0; 768];
+            quality[usize::from(id == "early")] = 1.0;
+            storage.store_embedding_with_model(id, "dm", &fast, None, "fast")?;
+            storage.store_embedding_with_model(id, "dm", &quality, None, "quality")?;
+        }
+        let index = xf::SearchEngine::open(dir.path().join("index"))?;
+        let mut writer = index.writer(50_000_000)?;
+        index.index_likes(&mut writer, &storage.get_all_likes(None)?)?;
+        index.index_dms(&mut writer, &conversations)?;
+        index.commit_for_storage(&mut writer, &storage)?;
+        drop(writer);
+        drop(storage);
+        // The lexical hit scores first. The later DM is a vector-only hit.
+        for (args, expected) in [
+            (vec!["--since", "2025-01-01T12:00:00.500Z"], "late"),
+            (vec!["--until", "2025-01-01T12:00:00.500Z"], "early"),
+            (vec!["--sort", "date-desc", "--limit", "1"], "late"),
+            (vec!["--sort", "date-desc", "--offset", "1"], "early"),
+            (vec!["--sort", "engagement", "--limit", "1"], "late"),
+        ] {
+            let socket = TempDir::new()?;
+            let stub = respond_once(&socket, quality_response())?;
+            let output = command(&dir)
+                .env("XF_DAEMON_SOCK", socket.path().join("daemon.sock"))
+                .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "5000")
+                .args(["--mode", "two-tier", "--types", "dm"])
+                .args(args)
+                .output()?;
+            let _ = stub.join().expect("daemon stub panicked")?;
+            assert_eq!(result_ids(&output)?, [expected]);
+        }
+        // All three records match "common". A one-row date page must look
+        // past two higher lexical scores in the same indexed second.
+        for mode in ["lexical", "semantic", "hybrid"] {
+            for args in [
+                vec!["--sort", "date-desc", "--limit", "1"],
+                vec!["--since", "2025-01-01T12:00:00.500Z"],
+            ] {
+                let output = archive_command(&dir)
+                    .args([
+                        "search",
+                        "common",
+                        "--format",
+                        "json",
+                        "--mode",
+                        mode,
+                        "--types",
+                        "dm",
+                        "--no-daemon",
+                    ])
+                    .args(args)
+                    .output()?;
+                assert_eq!(result_ids(&output)?, ["late"], "{mode}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lexical_matches_can_fill_the_fast_fallback_page() -> anyhow::Result<()> {
         let dir = two_tier_fixture()?;
         let mut storage = Storage::open(dir.path().join("archive.db"))?;
