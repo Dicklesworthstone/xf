@@ -12,7 +12,7 @@ use crate::storage::Storage;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -863,7 +863,6 @@ impl SearchEngine {
     /// # Errors
     ///
     /// Returns an error if the query cannot be parsed or the search fails.
-    #[allow(clippy::too_many_lines)]
     pub fn search_date_range(
         &self,
         query_str: &str,
@@ -872,6 +871,27 @@ impl SearchEngine {
         date_order: Option<tantivy::Order>,
         since: Option<DateTime<Utc>>,
         until: Option<DateTime<Utc>>,
+    ) -> Result<Vec<SearchResult>> {
+        self.search_date_range_in_ids(query_str, doc_types, limit, date_order, since, until, None)
+    }
+
+    /// Search within an optional set of exact document IDs. Specify the document
+    /// type as well when IDs can overlap across types. The ID restriction is
+    /// applied before ranking and pagination and does not contribute to scores.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query cannot be parsed or the search fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn search_date_range_in_ids(
+        &self,
+        query_str: &str,
+        doc_types: Option<&[DocType]>,
+        limit: usize,
+        date_order: Option<tantivy::Order>,
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+        ids: Option<&HashSet<String>>,
     ) -> Result<Vec<SearchResult>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -931,6 +951,19 @@ impl SearchEngine {
         };
 
         let query = with_date_filter(query, created_at_field, type_field, since, until);
+        let query: Box<dyn Query> = if let Some(ids) = ids {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let terms = ids.iter().map(|id| Term::from_field_text(id_field, id));
+            let filter = ConstScoreQuery::new(Box::new(TermSetQuery::new(terms)), 0.0);
+            Box::new(BooleanQuery::new(vec![
+                (Occur::Must, query),
+                (Occur::Must, Box::new(filter)),
+            ]))
+        } else {
+            query
+        };
 
         // Execute search
         let top_docs: Vec<(f32, tantivy::DocAddress)> = if let Some(order) = date_order {
@@ -2413,6 +2446,68 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn conversation_ids_filter_before_top_hits_and_preserve_scores() -> Result<()> {
+        let engine = SearchEngine::open_memory()?;
+        let mut writer = engine.writer(15_000_000)?;
+        let message = |id: &str, room: &str, text: &str, second: i64| DirectMessage {
+            id: id.to_owned(),
+            conversation_id: room.to_owned(),
+            sender_id: "sender".into(),
+            recipient_id: "recipient".into(),
+            text: text.to_owned(),
+            created_at: DateTime::from_timestamp(second, 0).unwrap(),
+            urls: vec![],
+            media_urls: vec![],
+        };
+        engine.index_stored_dms(
+            &mut writer,
+            &[
+                message(
+                    "shared",
+                    "selected",
+                    "rust appears once in a much longer sentence",
+                    3,
+                ),
+                message("shared-other", "elsewhere", "rust rust rust rust", 4),
+            ],
+        )?;
+        // A different type can carry exactly the same ID as the selected DM.
+        engine.index_tweets(&mut writer, &[create_test_tweet("shared", "rust rust")])?;
+        writer.commit()?;
+        engine.reload()?;
+
+        let types = [DocType::DirectMessage];
+        let dms = Some(types.as_slice());
+        let baseline = engine.search("rust", dms, 2)?;
+        assert_eq!(baseline.len(), 2);
+        assert_eq!(baseline[0].id, "shared-other");
+        assert_eq!(baseline[1].id, "shared");
+        let ids = HashSet::from(["shared".to_owned()]);
+        for order in [None, Some(tantivy::Order::Desc)] {
+            let hits =
+                engine.search_date_range_in_ids("rust", dms, 1, order, None, None, Some(&ids))?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, "shared");
+            assert_eq!(hits[0].result_type, SearchResultType::DirectMessage);
+            assert_eq!(hits[0].score.to_bits(), baseline[1].score.to_bits());
+            assert_eq!(hits[0].highlights, baseline[1].highlights);
+        }
+        let after = DateTime::from_timestamp(4, 0);
+        assert!(
+            engine
+                .search_date_range_in_ids("rust", dms, 10, None, after, None, Some(&ids))?
+                .is_empty()
+        );
+        let empty = HashSet::new();
+        assert!(
+            engine
+                .search_date_range_in_ids("rust", dms, 10, None, None, None, Some(&empty))?
+                .is_empty()
+        );
+        Ok(())
     }
 
     #[test]

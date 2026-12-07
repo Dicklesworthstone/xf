@@ -368,8 +368,15 @@ fn commands() -> Vec<CommandDoc> {
                     required: false,
                 },
                 FlagDoc {
+                    name: "--conversation".into(),
+                    short: None,
+                    description: "Restrict search to DMs in one archived conversation ID".into(),
+                    default: None,
+                    required: false,
+                },
+                FlagDoc {
                     name: "--context".into(),
-                    short: Some("-C".into()),
+                    short: Some("-c".into()),
                     description: "Return full DM conversation context for matching messages".into(),
                     default: None,
                     required: false,

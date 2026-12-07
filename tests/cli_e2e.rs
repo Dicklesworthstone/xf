@@ -737,6 +737,68 @@ fn two_tier_search_runs_only_the_requested_vector_pass() {
 }
 
 #[test]
+fn conversation_search_restricts_each_ranking_before_pagination() {
+    let room = "room'42";
+    let message = |id: &str| serde_json::json!({"messageCreate": {
+        "id": id, "senderId": "alice", "recipientId": "bob", "text": "needle",
+        "createdAt": "2025-01-01T00:00:00Z"
+    }});
+    // More outside messages than the hybrid candidate window. Filtering only
+    // the final page would keep the higher-scoring outsiders and lose our DMs.
+    let outsiders: Vec<_> = (0..130).map(|i| format!("a{i:03}")).collect();
+    let archive = serde_json::json!([
+        {"dmConversation": {"conversationId": "outside", "messages":
+            outsiders.iter().map(|id| message(id)).collect::<Vec<_>>()}},
+        {"dmConversation": {"conversationId": room, "messages": [message("z1"), message("z2")]}}
+    ]);
+    let data = format!("window.YTD.direct_messages.part0 = {archive};");
+    let (_archive, path) = create_test_archive(None, None, None, None, Some(&data));
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    let command = || xf_cmd_with_isolated_models(&db, &index);
+    command().args(["index", "--no-embeddings"]).arg(path).assert().success();
+
+    let store = Storage::open(&db).unwrap();
+    let query = HashEmbedder::default().embed("needle").unwrap();
+    let mut vectors: Vec<_> = outsiders.iter()
+        .map(|id| (id.clone(), "dm".to_owned(), query.clone(), None))
+        .collect();
+    let distant: Vec<_> = query.iter().map(|v| -v).collect();
+    for id in ["z1", "z2"] {
+        vectors.push((id.into(), "dm".into(), distant.clone(), None));
+    }
+    for slot in ["default", "fast", "quality"] {
+        store.store_embeddings_batch_with_model(&vectors, slot).unwrap();
+        store.set_embedding_model(slot, "hash-fnv1a-384").unwrap();
+    }
+    drop(store);
+
+    for sqlite_only in [false, true] {
+        if sqlite_only {
+            fs::rename(&index, dir.path().join("saved-index")).unwrap();
+        }
+        for mode in ["lexical", "semantic", "hybrid", "two-tier"] {
+            let mut ids = Vec::new();
+            for offset in ["0", "1"] {
+                let result = command().args([
+                    "search", "needle", "--conversation", room, "--mode", mode,
+                    "--limit", "1", "--offset", offset, "--no-daemon", "--format", "json",
+                ]).output().unwrap();
+                let rows = parse_search_results(&result);
+                assert_eq!(rows.len(), 1, "{mode} sqlite_only={sqlite_only} offset={offset}");
+                assert_eq!(rows[0].metadata["conversation_id"], room);
+                ids.push(rows[0].id.clone());
+            }
+            ids.sort();
+            assert_eq!(ids, ["z1", "z2"]);
+        }
+    }
+    command().args(["search", "needle", "--conversation", room, "--types", "tweet"])
+        .assert().failure().stderr(predicate::str::contains("--conversation only supports --types dm"));
+}
+
+#[test]
 fn test_search_basic_query() {
     test_log!("Starting test_search_basic_query");
     let start = Instant::now();

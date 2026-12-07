@@ -9,7 +9,7 @@ use crate::storage::Storage;
 use anyhow::{Result, ensure};
 use fmmap::{MmapFile, MmapFileExt};
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str;
 
 const VECTOR_INDEX_MAGIC: [u8; 4] = *b"XFVI";
@@ -695,7 +695,21 @@ impl MmapVectorIndex {
         k: usize,
         doc_types: Option<&[&str]>,
     ) -> Vec<VectorSearchResult> {
-        if k == 0 || self.record_count == 0 || query.len() != self.dimension {
+        self.search_filtered::<false>(query, k, doc_types, None)
+    }
+
+    fn search_filtered<const PARALLEL: bool>(
+        &self,
+        query: &[f32],
+        k: usize,
+        doc_types: Option<&[&str]>,
+        ids: Option<&HashSet<String>>,
+    ) -> Vec<VectorSearchResult> {
+        if k == 0
+            || self.record_count == 0
+            || query.len() != self.dimension
+            || ids.is_some_and(HashSet::is_empty)
+        {
             return Vec::new();
         }
 
@@ -708,7 +722,19 @@ impl MmapVectorIndex {
             return Vec::new();
         };
 
-        self.scan_offset_block(bytes, offsets_bytes, query, filter.as_ref(), k)
+        #[cfg(feature = "parallel-search")]
+        if PARALLEL && self.record_count >= 10_000 {
+            use rayon::prelude::*;
+            // Each record offset is eight bytes. Preserve all local top-k
+            // winners so later chunks of a document can improve its rank.
+            return offsets_bytes
+                .par_chunks(1024 * 8)
+                .map(|block| self.scan_offset_block(bytes, block, query, filter.as_ref(), ids, k))
+                .reduce(|| TopDocuments::new(k), TopDocuments::merge)
+                .into_results();
+        }
+
+        self.scan_offset_block(bytes, offsets_bytes, query, filter.as_ref(), ids, k)
             .into_results()
     }
 
@@ -719,6 +745,7 @@ impl MmapVectorIndex {
         offset_block: &[u8],
         query: &[f32],
         filter: Option<&DocTypeFilter>,
+        ids: Option<&HashSet<String>>,
         k: usize,
     ) -> TopDocuments<'a> {
         let mut local_best = TopDocuments::new(k);
@@ -755,6 +782,9 @@ impl MmapVectorIndex {
             let Ok(id) = str::from_utf8(doc_id_bytes) else {
                 continue;
             };
+            if ids.is_some_and(|allowed| !allowed.contains(id)) {
+                continue;
+            }
 
             let embedding_bytes = &record[doc_id_end..embedding_end];
             let Some(score) = dot_product_f16_simd(query, embedding_bytes) else {
@@ -783,37 +813,7 @@ impl MmapVectorIndex {
         k: usize,
         doc_types: Option<&[&str]>,
     ) -> Vec<VectorSearchResult> {
-        use rayon::prelude::*;
-
-        const PARALLEL_THRESHOLD: usize = 10_000;
-        const CHUNK_RECORDS: usize = 1024;
-        const CHUNK_BYTES: usize = CHUNK_RECORDS * 8;
-
-        if k == 0 || self.record_count == 0 || query.len() != self.dimension {
-            return Vec::new();
-        }
-
-        if self.record_count < PARALLEL_THRESHOLD {
-            return self.search_top_k(query, k, doc_types);
-        }
-
-        let filter = DocTypeFilter::new(doc_types);
-        if filter.is_some_and(DocTypeFilter::is_empty) {
-            return Vec::new();
-        }
-
-        let bytes = self.mmap.as_slice();
-        let Some(offsets_bytes) = bytes.get(self.offsets_range.clone()) else {
-            return Vec::new();
-        };
-
-        // A local loser already has k distinct documents ahead of it in that
-        // block alone. Only local winners can contribute to the global top k.
-        offsets_bytes
-            .par_chunks(CHUNK_BYTES)
-            .map(|block| self.scan_offset_block(bytes, block, query, filter.as_ref(), k))
-            .reduce(|| TopDocuments::new(k), TopDocuments::merge)
-            .into_results()
+        self.search_filtered::<true>(query, k, doc_types, None)
     }
 
     /// Get counts of embeddings by document type.
@@ -1019,9 +1019,8 @@ impl VectorIndex {
 
     /// Search for top-k results.
     ///
-    /// When the `parallel-search` feature is enabled, automatically dispatches
-    /// to [`Self::search_top_k_parallel`] (which falls back to sequential search
-    /// for indices under 10,000 vectors).
+    /// When the `parallel-search` feature is enabled, indices with at least
+    /// 10,000 vectors are scanned in parallel.
     #[must_use]
     pub fn search_top_k(
         &self,
@@ -1029,14 +1028,22 @@ impl VectorIndex {
         k: usize,
         doc_types: Option<&[&str]>,
     ) -> Vec<VectorSearchResult> {
-        #[cfg(feature = "parallel-search")]
-        {
-            self.search_top_k_parallel(query, k, doc_types)
-        }
-        #[cfg(not(feature = "parallel-search"))]
+        self.search_top_k_in_ids(query, k, doc_types, None)
+    }
+
+    /// Rank only documents in the supplied ID set. Type and ID restrictions
+    /// are applied together before scoring any chunk or selecting top-k.
+    #[must_use]
+    pub fn search_top_k_in_ids(
+        &self,
+        query: &[f32],
+        k: usize,
+        doc_types: Option<&[&str]>,
+        ids: Option<&HashSet<String>>,
+    ) -> Vec<VectorSearchResult> {
         match self {
-            Self::Mmap(idx) => idx.search_top_k(query, k, doc_types),
-            Self::InMemory(idx) => idx.search_top_k(query, k, doc_types),
+            Self::Mmap(idx) => idx.search_filtered::<true>(query, k, doc_types, ids),
+            Self::InMemory(idx) => idx.search_filtered::<true>(query, k, doc_types, ids),
         }
     }
 
@@ -1049,10 +1056,7 @@ impl VectorIndex {
         k: usize,
         doc_types: Option<&[&str]>,
     ) -> Vec<VectorSearchResult> {
-        match self {
-            Self::Mmap(idx) => idx.search_top_k_parallel(query, k, doc_types),
-            Self::InMemory(idx) => idx.search_top_k_parallel(query, k, doc_types),
-        }
+        self.search_top_k_in_ids(query, k, doc_types, None)
     }
 }
 
@@ -1267,7 +1271,21 @@ impl InMemoryVectorIndex {
         k: usize,
         doc_types: Option<&[&str]>,
     ) -> Vec<VectorSearchResult> {
-        if k == 0 || self.is_empty() || query.len() != self.dimension {
+        self.search_filtered::<false>(query, k, doc_types, None)
+    }
+
+    fn search_filtered<const PARALLEL: bool>(
+        &self,
+        query: &[f32],
+        k: usize,
+        doc_types: Option<&[&str]>,
+        ids: Option<&HashSet<String>>,
+    ) -> Vec<VectorSearchResult> {
+        if k == 0
+            || self.is_empty()
+            || query.len() != self.dimension
+            || ids.is_some_and(HashSet::is_empty)
+        {
             return Vec::new();
         }
 
@@ -1278,18 +1296,32 @@ impl InMemoryVectorIndex {
             }
         }
 
-        Self::score_block(&self.vectors, query, filter.as_ref(), k).into_results()
+        #[cfg(feature = "parallel-search")]
+        if PARALLEL && self.len() >= 10_000 {
+            use rayon::prelude::*;
+            return self
+                .vectors
+                .par_chunks(1024)
+                .map(|block| Self::score_block(block, query, filter.as_ref(), ids, k))
+                .reduce(|| TopDocuments::new(k), TopDocuments::merge)
+                .into_results();
+        }
+
+        Self::score_block(&self.vectors, query, filter.as_ref(), ids, k).into_results()
     }
 
     fn score_block<'a>(
         vectors: &'a [(String, &'static str, Vec<f32>)],
         query: &[f32],
         filter: Option<&DocTypeFilter>,
+        ids: Option<&HashSet<String>>,
         k: usize,
     ) -> TopDocuments<'a> {
         let mut best = TopDocuments::new(k);
         for (id, doc_type, embedding) in vectors {
-            if filter.is_some_and(|f| !f.allows_str(doc_type)) {
+            if filter.is_some_and(|f| !f.allows_str(doc_type))
+                || ids.is_some_and(|allowed| !allowed.contains(id))
+            {
                 continue;
             }
             best.consider(RankedDocument {
@@ -1314,29 +1346,7 @@ impl InMemoryVectorIndex {
         k: usize,
         doc_types: Option<&[&str]>,
     ) -> Vec<VectorSearchResult> {
-        use rayon::prelude::*;
-
-        const PARALLEL_THRESHOLD: usize = 10_000;
-        if k == 0
-            || self.is_empty()
-            || query.len() != self.dimension
-            || self.vectors.len() < PARALLEL_THRESHOLD
-        {
-            return self.search_top_k(query, k, doc_types);
-        }
-
-        let filter = doc_types.map(DocTypeFilter::from_types);
-        if let Some(f) = &filter {
-            if f.is_empty() {
-                return Vec::new();
-            }
-        }
-
-        self.vectors
-            .par_chunks(1024)
-            .map(|block| Self::score_block(block, query, filter.as_ref(), k))
-            .reduce(|| TopDocuments::new(k), TopDocuments::merge)
-            .into_results()
+        self.search_filtered::<true>(query, k, doc_types, None)
     }
 }
 
@@ -1457,6 +1467,27 @@ mod tests {
             assert_eq!(results[1].doc_id, "other");
         }
         assert_eq!(mmap.search_top_k(&[1.0, 0.0], 10, None).len(), 3);
+
+        for index in [VectorIndex::InMemory(memory), VectorIndex::Mmap(mmap)] {
+            // "long" wins the unscoped search. With k=1 an ID filter applied
+            // after ranking would lose "other" completely.
+            let allowed = HashSet::from(["other".to_owned()]);
+            let hits = index.search_top_k_in_ids(&[1.0, 0.0], 1, Some(&["tweet"]), Some(&allowed));
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].doc_id, "other");
+
+            let allowed = HashSet::from(["long".to_owned()]);
+            let hits = index.search_top_k_in_ids(&[1.0, 0.0], 2, Some(&["tweet"]), Some(&allowed));
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].doc_id, "long");
+            assert_eq!(hits[0].doc_type, "tweet");
+            assert_eq!(hits[0].score, 1.0);
+            assert!(
+                index
+                    .search_top_k_in_ids(&[1.0, 0.0], 2, None, Some(&HashSet::new()))
+                    .is_empty()
+            );
+        }
         Ok(())
     }
 
@@ -1474,6 +1505,11 @@ mod tests {
         assert_eq!(hits[1].doc_id, "other");
         assert_eq!(index.search_top_k_parallel(&[1.0], 2, None).len(), 0);
         assert_eq!(index.search_top_k_parallel(&[1.0, 0.0], 0, None).len(), 0);
+        let allowed = HashSet::from(["other".to_owned()]);
+        let hits = VectorIndex::InMemory(index)
+            .search_top_k_in_ids(&[1.0, 0.0], 1, Some(&["tweet"]), Some(&allowed));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_id, "other");
     }
 
     #[allow(clippy::cast_precision_loss)]

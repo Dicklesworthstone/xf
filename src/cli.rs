@@ -252,6 +252,10 @@ pub struct SearchArgs {
     #[arg(long)]
     pub no_replies: bool,
 
+    /// Search only DMs belonging to this exact archived conversation ID.
+    #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub conversation: Option<String>,
+
     /// Show full conversation context for DM searches.
     ///
     /// Requires --types dm. Displays all messages in matching conversations

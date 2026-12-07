@@ -1785,6 +1785,7 @@ impl ReplSession {
                 shared_model: self.query_model.clone(),
                 dimensions: self.query_dimensions,
                 doc_types: type_strs,
+                doc_ids: None,
                 candidates,
                 prefer_daemon: self.prefer_daemon,
                 require_daemon: false,

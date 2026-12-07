@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, IsTerminal};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tracing::{info, warn};
 use xf::logging::{LogConfig, init_logging};
@@ -1840,11 +1840,12 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 "--context only supports text, json, json-pretty, jsonl, or toon output."
             );
         }
-        if let Some(types) = &args.types {
-            if types.len() != 1 || !types.contains(&SearchType::Dm) {
-                anyhow::bail!("--context only supports --types dm.");
-            }
-        }
+    }
+    if (args.context || args.conversation.is_some())
+        && args.types.as_ref().is_some_and(|types| types.as_slice() != [SearchType::Dm])
+    {
+        let flag = if args.context { "--context" } else { "--conversation" };
+        anyhow::bail!("{flag} only supports --types dm.");
     }
 
     if let Some(fields) = &args.fields {
@@ -1886,8 +1887,17 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         warn!("Typo tolerance requires a Tantivy index; using exact SQLite FTS5 search");
     }
 
+    // Use the same archive membership for both ranking phases. The final
+    // source-generation check also covers this SQLite read.
+    let conversation_ids = args.conversation.as_deref()
+        .map(|id| storage.conversation_message_ids(id).map(Arc::new))
+        .transpose()?;
+    if let Some(ids) = &conversation_ids {
+        total_indexed_docs = ids.len();
+    }
+
     // Convert data types to search doc types
-    let doc_types: Option<Vec<search::DocType>> = if args.context {
+    let doc_types: Option<Vec<search::DocType>> = if args.context || conversation_ids.is_some() {
         Some(vec![search::DocType::DirectMessage])
     } else {
         args.types.as_ref().and_then(|types| {
@@ -1998,7 +2008,10 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
 
     let run_lexical = |fetch_limit: usize| -> Result<Vec<xf::SearchResult>> {
         search_engine.as_ref().map_or_else(
-            || storage.search_fts(&args.query, doc_types.as_deref(), fetch_limit),
+            || match args.conversation.as_deref() {
+                Some(id) => storage.search_conversation_fts(&args.query, id, fetch_limit),
+                None => storage.search_fts(&args.query, doc_types.as_deref(), fetch_limit),
+            },
             |engine| {
                 // Hybrid fusion must rank the unfiltered lexical stream alongside
                 // its semantic candidates before applying the common filters.
@@ -2012,13 +2025,14 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 } else {
                     (None, None)
                 };
-                engine.search_date_range(
+                engine.search_date_range_in_ids(
                     &args.query,
                     doc_types.as_deref(),
                     fetch_limit,
                     fast_field_date_order,
                     since,
                     until,
+                    conversation_ids.as_deref(),
                 )
             },
         )
@@ -2148,7 +2162,9 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     .as_ref()
                     .map(|types| types.iter().map(|t| t.as_str()).collect());
 
-                let max_vec_docs = vector_index.len().max(retrieval_target);
+                let max_vec_docs = conversation_ids.as_ref()
+                    .map_or(vector_index.len(), |ids| ids.len().min(vector_index.len()))
+                    .max(retrieval_target);
                 let mut fetch_limit = if needs_full_sort {
                     max_vec_docs
                 } else {
@@ -2158,10 +2174,11 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 };
 
                 loop {
-                    let semantic_hits = vector_index.search_top_k(
+                    let semantic_hits = vector_index.search_top_k_in_ids(
                         &query_embedding,
                         fetch_limit,
                         type_strs.as_deref(),
+                        conversation_ids.as_deref(),
                     );
 
                     let lookups: Vec<_> = semantic_hits
@@ -2249,10 +2266,11 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                             let type_strs: Option<Vec<&str>> = doc_types
                                 .as_ref()
                                 .map(|types| types.iter().map(|t| t.as_str()).collect());
-                            primary_index.search_top_k(
+                            primary_index.search_top_k_in_ids(
                                 &query_embedding,
                                 candidate_count,
                                 type_strs.as_deref(),
+                                conversation_ids.as_deref(),
                             )
                         }
                         Err(err) if args.daemon => return Err(err),
@@ -2367,7 +2385,12 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 let query = embed_query(query_config, &canonical_query)?;
                 meta.ensure_generation(&storage)?;
                 anyhow::ensure!(query.len() == dimension, "{tier} query dimension mismatch");
-                Ok(index.search_top_k(&query, candidate_count, type_strs.as_deref()))
+                Ok(index.search_top_k_in_ids(
+                    &query,
+                    candidate_count,
+                    type_strs.as_deref(),
+                    conversation_ids.as_deref(),
+                ))
             };
 
             let prepare_phase =
@@ -2427,6 +2450,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                             .map(str::to_owned),
                         dimensions: effective_dims,
                         doc_types: type_strs.clone(),
+                        doc_ids: conversation_ids.clone(),
                         candidates: candidate_count,
                         prefer_daemon: !args.no_daemon && config.semantic.daemon,
                         require_daemon: args.daemon,

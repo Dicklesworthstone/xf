@@ -2612,35 +2612,40 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn search_dms(&self, query: &str, limit: usize) -> Result<Vec<DirectMessage>> {
-        let limit = limit_to_i64(limit);
-        let mut stmt = self.conn.prepare(
-            r"
-            SELECT dm.id, dm.conversation_id, dm.sender_id, dm.recipient_id, dm.text,
-                   dm.created_at, dm.urls_json, dm.media_urls_json
-            FROM direct_messages dm
-            JOIN fts_dms fts ON dm.id = fts.dm_id
-            WHERE fts.text MATCH ?
-            ORDER BY rank
-            LIMIT ?
-            ",
+        self.search_ranked_dms(query, None, limit)
+    }
+
+    fn search_ranked_dms(
+        &self,
+        query: &str,
+        conversation_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DirectMessage>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT dm.id, dm.conversation_id, dm.sender_id, dm.recipient_id, dm.text,
+                    dm.created_at, dm.urls_json, dm.media_urls_json
+             FROM fts_dms fts JOIN direct_messages dm ON dm.id = fts.dm_id
+             WHERE fts.text MATCH ?1 AND (?2 IS NULL OR dm.conversation_id = ?2)
+             ORDER BY rank LIMIT ?3",
         )?;
+        let rows = stmt.query_map(
+            params![query, conversation_id, limit_to_i64(limit)],
+            DirectMessage::read,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 
-        let dms = stmt
-            .query_map(params![query, limit], |row| {
-                Ok(DirectMessage {
-                    id: row.get(0)?,
-                    conversation_id: row.get(1)?,
-                    sender_id: row.get(2)?,
-                    recipient_id: row.get(3)?,
-                    text: row.get(4)?,
-                    created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(5)?),
-                    urls: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or_default(),
-                    media_urls: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        Ok(dms)
+    /// Read only the IDs needed to restrict vector retrieval to a conversation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the message IDs cannot be read.
+    pub fn conversation_message_ids(&self, conversation_id: &str) -> Result<HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id FROM direct_messages WHERE conversation_id = ?")?;
+        let rows = stmt.query_map([conversation_id], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Get all messages for a conversation, ordered by timestamp.
@@ -2729,11 +2734,40 @@ impl Storage {
     /// # Errors
     ///
     /// Returns an error if the database queries fail.
-    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     pub fn search_fts(
         &self,
         query: &str,
         doc_types: Option<&[crate::search::DocType]>,
+        limit: usize,
+    ) -> Result<Vec<crate::model::SearchResult>> {
+        self.search_fts_scoped(query, doc_types, None, limit)
+    }
+
+    /// Run a fallback query against the messages in one archived conversation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query is unsupported or the database cannot be read.
+    pub fn search_conversation_fts(
+        &self,
+        query: &str,
+        conversation_id: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::model::SearchResult>> {
+        self.search_fts_scoped(
+            query,
+            Some(&[crate::search::DocType::DirectMessage]),
+            Some(conversation_id),
+            limit,
+        )
+    }
+
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    fn search_fts_scoped(
+        &self,
+        query: &str,
+        doc_types: Option<&[crate::search::DocType]>,
+        conversation_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<crate::model::SearchResult>> {
         use crate::model::{SearchResult, SearchResultType};
@@ -2837,10 +2871,22 @@ impl Storage {
         }
 
         if allows(DocType::DirectMessage) {
-            let dms = match dm_query {
-                FtsQuery::All => self.get_all_dms(Some(limit))?,
-                FtsQuery::Empty => Vec::new(),
-                FtsQuery::Text { expression, .. } => self.search_dms(&expression, limit)?,
+            let dms = match (dm_query, conversation_id) {
+                (FtsQuery::All, Some(room)) => {
+                    let mut stmt = self.conn.prepare_cached(
+                        "SELECT id, conversation_id, sender_id, recipient_id, text,
+                                created_at, urls_json, media_urls_json FROM direct_messages
+                         WHERE conversation_id = ? ORDER BY created_at DESC, id ASC LIMIT ?",
+                    )?;
+                    let rows =
+                        stmt.query_map(params![room, limit_to_i64(limit)], DirectMessage::read)?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                }
+                (FtsQuery::All, None) => self.get_all_dms(Some(limit))?,
+                (FtsQuery::Empty, _) => Vec::new(),
+                (FtsQuery::Text { expression, .. }, room) => {
+                    self.search_ranked_dms(&expression, room, limit)?
+                }
             };
             for (rank, dm) in dms.into_iter().enumerate() {
                 results.push(SearchResult {
@@ -8114,6 +8160,62 @@ mod tests {
         }
         assert_eq!(storage.get_all_likes(None).unwrap().len(), 3);
         assert_eq!(storage.get_all_bookmarks(None).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn conversation_search_scopes_rank_and_limit_before_returning_messages() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let room = "room's (one)";
+        let mut newest = create_test_dm("latest", "unrelated");
+        newest.created_at = DateTime::from_timestamp(300, 0).unwrap();
+        let mut relevant = create_test_dm("match", "needle plus several extra words for length");
+        relevant.created_at = DateTime::from_timestamp(100, 0).unwrap();
+        let mut strong = create_test_dm("other-match", "needle needle needle needle");
+        strong.created_at = DateTime::from_timestamp(500, 0).unwrap();
+        storage.store_dm_conversations(&[
+            DmConversation {
+                conversation_id: room.to_owned(),
+                messages: vec![newest, relevant],
+            },
+            DmConversation {
+                conversation_id: "other".into(),
+                messages: vec![strong],
+            },
+        ])?;
+        assert_eq!(
+            storage.conversation_message_ids(room)?,
+            HashSet::from(["match".to_owned(), "latest".to_owned()])
+        );
+        assert!(storage.conversation_message_ids("missing")?.is_empty());
+        assert_eq!(storage.search_dms("needle", 1)?[0].id, "other-match");
+        let hits = storage.search_conversation_fts("type:dm AND text:needle", room, 1)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "match");
+        assert_eq!(hits[0].metadata["conversation_id"], room);
+        assert_eq!(hits[0].metadata["sender_id"], "user1");
+        assert_eq!(hits[0].score.to_bits(), 1.0_f32.to_bits());
+        for query in ["", "type:dm"] {
+            assert_eq!(
+                storage.search_conversation_fts(query, room, 1)?[0].id,
+                "latest"
+            );
+        }
+        assert!(
+            storage
+                .search_conversation_fts("type:tweet", room, 10)?
+                .is_empty()
+        );
+        assert!(
+            storage
+                .search_conversation_fts("needle", "missing", 10)?
+                .is_empty()
+        );
+        assert!(
+            storage
+                .search_conversation_fts("needle", room, 0)?
+                .is_empty()
+        );
+        Ok(())
     }
 
     #[test]

@@ -563,6 +563,8 @@ xf search "meeting" --types dm --context
 xf search "meeting" --types dm --context --format json
 ```
 
+To search one conversation, copy its `conversation_id` from `xf list conversations --format json`, then run `xf search "meeting" --conversation "$conversation_id"`. The restriction applies before keyword and vector ranking, reranking, and pagination in every search mode. Add `--context` to read the whole conversation with matches marked.
+
 **Search Modes:**
 
 | Mode | Best For | How It Works |

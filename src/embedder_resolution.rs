@@ -36,6 +36,8 @@ use crate::model_registry::{
 };
 use crate::storage::{EMBEDDING_PIPELINE_REVISION, Storage};
 use anyhow::Context as _;
+use std::collections::HashSet;
+use std::sync::Arc;
 
 /// Inference for a resolved query model. Local weights are loaded on demand and
 /// reused until the caller replaces this handle when the index generation changes.
@@ -147,6 +149,7 @@ pub struct QualityQuery {
     pub shared_model: Option<String>,
     pub dimensions: Option<usize>,
     pub doc_types: Option<Vec<&'static str>>,
+    pub doc_ids: Option<Arc<HashSet<String>>>,
     pub candidates: usize,
     pub prefer_daemon: bool,
     pub require_daemon: bool,
@@ -278,9 +281,12 @@ impl QualityQuery {
                 .inference
                 .embed(&self.query, self.prefer_daemon, self.require_daemon)?;
         self.ensure_current(storage)?;
-        Ok(resources
-            .index
-            .search_top_k(&query, self.candidates, self.doc_types.as_deref()))
+        Ok(resources.index.search_top_k_in_ids(
+            &query,
+            self.candidates,
+            self.doc_types.as_deref(),
+            self.doc_ids.as_deref(),
+        ))
     }
 
     fn ensure_current(&self, storage: &Storage) -> anyhow::Result<()> {
@@ -783,6 +789,7 @@ mod tests {
             shared_model: Some(EMBEDDER_MINILM_L6_V2.to_string()),
             dimensions: Some(16),
             doc_types: Some(vec!["dm"]),
+            doc_ids: None,
             candidates: 1,
             prefer_daemon: false,
             require_daemon: false,
@@ -793,12 +800,22 @@ mod tests {
 
     #[test]
     fn quality_query_uses_its_stored_model_and_typed_filter() -> anyhow::Result<()> {
-        let (_dir, _storage, request) = quality_query_fixture()?;
-        let results = request.run()?;
+        let (_dir, _storage, mut request) = quality_query_fixture()?;
+        let mut cache = QualityQueryCache::default();
+        let results = request.run_with_cache(&mut cache)?;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].doc_id, "dm-match");
         assert_eq!(results[0].doc_type, "dm");
         assert!(results[0].score > 0.99);
+
+        // Changing conversations reuses the warm index but ranks only this
+        // request's message IDs, excluding the matching tweet with the same ID.
+        request.doc_ids = Some(Arc::new(HashSet::from(["shared".to_owned()])));
+        let results = request.run_with_cache(&mut cache)?;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].doc_id, "shared");
+        assert_eq!(results[0].doc_type, "dm");
+        assert!(results[0].score < -0.99);
         Ok(())
     }
 
