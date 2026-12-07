@@ -488,6 +488,7 @@ pub struct ReplSession {
     vector_index: Option<crate::vector::VectorIndex>,
     embedder: Option<crate::embedder_resolution::QueryInference>,
     prefer_daemon: bool,
+    fuzzy: bool,
     semantic_identity: Option<(String, Option<String>)>,
     search_mode: SearchMode,
     type_filter: Option<crate::search::DocType>,
@@ -999,13 +1000,15 @@ pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConf
         "REPL configuration"
     );
 
+    let config = crate::config::Config::load();
     let mut session = ReplSession {
         storage,
         search,
         index_path: repl_config.index_path,
         vector_index: None,
         embedder: None,
-        prefer_daemon: crate::config::Config::load().semantic.daemon,
+        prefer_daemon: config.semantic.daemon,
+        fuzzy: config.search.fuzzy,
         semantic_identity: None,
         search_mode: SearchMode::Hybrid,
         type_filter: None,
@@ -1392,16 +1395,37 @@ impl ReplSession {
         Ok(())
     }
 
-    fn refresh_lexical_index(&self) -> Result<bool> {
-        if let Some(engine) = &self.search {
-            // An interactive session may outlive several archive imports.
-            // Keep the engine so a later successful reindex can restore it,
-            // but use SQLite for both retrieval and hydration while stale.
-            engine.reload()?;
-            engine.check_database_account(&self.storage)?;
-            return engine.is_current_for_storage(&self.storage);
-        }
-        Ok(false)
+    fn refresh_lexical_index(&mut self) -> Result<bool> {
+        let engine = if let Some(engine) = &self.search {
+            if let Err(err) = engine.reload() {
+                warn!("Cannot reload keyword index ({err}); using SQLite FTS5");
+                self.search = None;
+                return Ok(false);
+            }
+            engine
+        } else {
+            // A session can start before its first index is built or survive
+            // a repair. Read-only discovery must never create a placeholder.
+            let Some(path) = self
+                .index_path
+                .as_ref()
+                .filter(|path| path.join("meta.json").is_file())
+            else {
+                return Ok(false);
+            };
+            match SearchEngine::open_existing(path) {
+                Ok(mut engine) => {
+                    engine.set_fuzzy(self.fuzzy);
+                    self.search.insert(engine)
+                }
+                Err(err) => {
+                    warn!("Cannot open keyword index ({err}); using SQLite FTS5");
+                    return Ok(false);
+                }
+            }
+        };
+        engine.check_database_account(&self.storage)?;
+        engine.is_current_for_storage(&self.storage)
     }
 
     fn current_semantic_identity(&self) -> Result<(String, Option<String>)> {
@@ -1965,6 +1989,8 @@ impl ReplSession {
                 .unwrap_or(&result.id)
                 .to_string();
             self.prompt_context = PromptContext::InConversation(conv_id);
+        } else {
+            self.prompt_context = PromptContext::WithResults(self.last_results.len());
         }
 
         println!("{}", "─".repeat(CONTENT_DIVIDER_WIDTH));
@@ -3828,6 +3854,7 @@ mod tests {
             vector_index: None,
             embedder: None,
             prefer_daemon: false,
+            fuzzy: false,
             semantic_identity: None,
             search_mode: SearchMode::Hybrid,
             type_filter: None,
@@ -3919,6 +3946,10 @@ mod tests {
         assert!(!transcript.contains("previous post"));
         assert_eq!(session.last_selected, Some(dm_pos));
         session.run_show(tweet_pos + 1)?;
+        assert!(matches!(
+            session.prompt_context,
+            PromptContext::WithResults(2)
+        ));
         let mut output = Vec::new();
         session.run_context(None, &mut output)?;
         let thread = String::from_utf8(output)?;
@@ -4009,6 +4040,7 @@ mod tests {
             vector_index: None,
             embedder: None,
             prefer_daemon: false,
+            fuzzy: false,
             semantic_identity: None,
             search_mode: SearchMode::Semantic,
             type_filter: None,
@@ -4595,6 +4627,73 @@ mod tests {
     }
 
     #[test]
+    fn shell_discovers_and_recovers_a_disk_index_while_preserving_account_checks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("index");
+        let tweet = sample_stats_tweet(
+            "one",
+            "2025-01-01T00:00:00Z",
+            "Rust indexing",
+            0,
+            0,
+            &[],
+            &[],
+        );
+        let mut session = make_stats_test_session(Storage::open_memory()?);
+        session.storage.store_tweets(std::slice::from_ref(&tweet))?;
+        session.search_mode = SearchMode::Lexical;
+        session.fuzzy = true;
+        session.index_path = Some(path.clone());
+        session.run_search("Rust")?;
+        assert_eq!(session.last_results[0].id, "one");
+        session.run_search("Ruts")?;
+        assert!(session.last_results.is_empty());
+        assert!(SearchEngine::open_existing(&path).is_err());
+        assert!(!path.exists());
+
+        {
+            let engine = SearchEngine::open(&path)?;
+            let mut writer = engine.writer(15_000_000)?;
+            engine.index_tweets(&mut writer, std::slice::from_ref(&tweet))?;
+            engine.commit_for_storage(&mut writer, &session.storage)?;
+        }
+        session.run_search("Ruts")?;
+        assert_eq!(session.last_results[0].id, "one");
+
+        let meta = path.join("meta.json");
+        let backup = dir.path().join("saved-meta.json");
+        std::fs::rename(&meta, &backup)?;
+        std::fs::write(&meta, "interrupted publication")?;
+        session.run_search("Rust")?;
+        assert_eq!(session.last_results[0].id, "one");
+        assert!(session.search.is_none());
+        session.run_search("Ruts")?;
+        assert!(session.last_results.is_empty());
+        std::fs::rename(&meta, dir.path().join("invalid-meta.json"))?;
+        std::fs::rename(&backup, &meta)?;
+        session.run_search("Ruts")?;
+        assert_eq!(session.last_results[0].id, "one");
+
+        let mut other = Storage::open_memory()?;
+        other.store_archive_info(&crate::model::ArchiveInfo {
+            account_id: "other".into(),
+            username: "other".into(),
+            display_name: None,
+            archive_size_bytes: 0,
+            generation_date: Utc::now(),
+            is_partial: false,
+        })?;
+        other.store_tweets(&[tweet])?;
+        let engine = SearchEngine::open_existing(&path)?;
+        let mut writer = engine.writer(15_000_000)?;
+        engine.commit_for_storage(&mut writer, &other)?;
+        let error = session.run_search("Rust").unwrap_err();
+        assert!(error.to_string().contains("different accounts"));
+        assert_eq!(session.last_query.as_deref(), Some("Ruts"));
+        Ok(())
+    }
+
+    #[test]
     fn repl_falls_back_from_stale_index_and_recovers_after_reindex() -> Result<()> {
         use crate::embedder::Embedder;
 
@@ -4948,6 +5047,7 @@ mod tests {
             vector_index: None,
             embedder: None,
             prefer_daemon: false,
+            fuzzy: false,
             semantic_identity: None,
             search_mode: SearchMode::Hybrid,
             type_filter: None,

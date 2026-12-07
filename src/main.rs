@@ -2777,7 +2777,7 @@ fn open_lexical_index(
     let opened = path
         .join("meta.json")
         .exists()
-        .then(|| SearchEngine::open(path));
+        .then(|| SearchEngine::open_existing(path));
     if let Some(Ok(ref engine)) = opened {
         let count = engine.doc_count();
         if count > 0 {

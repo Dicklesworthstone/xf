@@ -668,7 +668,7 @@ show 1
 search async | refine "rust | async" --types tweet | export jsonl
 ```
 
-Quoted text can contain spaces and literal pipes. A failed refinement leaves the cached results and selection intact. New searches refresh committed keyword-index changes before retrieving or hydrating results.
+Quoted text can contain spaces and literal pipes. A failed refinement leaves the cached results and selection intact. New searches refresh the keyword index before retrieving or hydrating results. If the index is missing or unreadable, the shell searches SQLite and picks up the repaired index on a later query, including configured typo tolerance.
 
 Use `context 3` to read the full archived DM conversation or tweet thread for result 3 in chronological order. The `>` marker identifies the selected result. After `show 3`, `context` opens the same conversation or thread. Use `more` to continue paging through the search results.
 

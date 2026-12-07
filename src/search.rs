@@ -342,31 +342,24 @@ impl SearchEngine {
         let index_path = index_path.as_ref();
         std::fs::create_dir_all(index_path)?;
 
+        if index_path.join("meta.json").exists() {
+            return Self::open_existing(index_path);
+        }
         let schema = build_schema();
+        let index = Index::create_in_dir(index_path, schema.clone())
+            .with_context(|| format!("Failed to create index at {}", index_path.display()))?;
+        Self::from_index(index, schema, Some(index_path.to_path_buf()))
+    }
 
-        let index = if index_path.join("meta.json").exists() {
-            Index::open_in_dir(index_path)
-                .with_context(|| format!("Failed to open index at {}", index_path.display()))?
-        } else {
-            Index::create_in_dir(index_path, schema.clone())
-                .with_context(|| format!("Failed to create index at {}", index_path.display()))?
-        };
-
-        let reader = index
-            .reader_builder()
-            .reload_policy(ReloadPolicy::Manual)
-            .try_into()?;
-
-        let engine = Self {
-            index,
-            schema,
-            reader,
-            commit_payload: RwLock::new(None),
-            index_path: Some(index_path.to_path_buf()),
-            fuzzy: false,
-        };
-        engine.reload()?;
-        Ok(engine)
+    /// Open a committed index for reading without creating an empty index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the index is absent or unreadable.
+    pub fn open_existing(index_path: &Path) -> Result<Self> {
+        let index = Index::open_in_dir(index_path)
+            .with_context(|| format!("Failed to open index at {}", index_path.display()))?;
+        Self::from_index(index, build_schema(), Some(index_path.to_path_buf()))
     }
 
     /// Create an in-memory index (for testing).
@@ -376,8 +369,10 @@ impl SearchEngine {
     /// Returns an error if the in-memory index cannot be created.
     pub fn open_memory() -> Result<Self> {
         let schema = build_schema();
-        let index = Index::create_in_ram(schema.clone());
+        Self::from_index(Index::create_in_ram(schema.clone()), schema, None)
+    }
 
+    fn from_index(index: Index, schema: Schema, index_path: Option<PathBuf>) -> Result<Self> {
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -388,7 +383,7 @@ impl SearchEngine {
             schema,
             reader,
             commit_payload: RwLock::new(None),
-            index_path: None,
+            index_path,
             fuzzy: false,
         };
         engine.reload()?;
