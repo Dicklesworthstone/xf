@@ -173,16 +173,24 @@ pub struct IndexArgs {
 
     /// Generate two-tier embeddings (fast + quality) for progressive search.
     ///
-    /// Builds both a fast index (hash-based) and a quality index (MiniLM)
+    /// Defaults to a fast index (hash-based) and a quality index (MiniLM)
     /// to enable `--mode two-tier` search with score blending.
     #[arg(long)]
     pub two_tier: bool,
+
+    /// Fast-tier embedding model (implies --two-tier; overrides config/env).
+    #[arg(long, conflicts_with = "model")]
+    pub fast_model: Option<String>,
+
+    /// Quality-tier embedding model (implies --two-tier; overrides config/env).
+    #[arg(long, conflicts_with = "model")]
+    pub quality_model: Option<String>,
 
     /// Skip embedding generation entirely.
     ///
     /// Useful for quick indexing when only lexical search is needed.
     /// You can generate embeddings later with `xf daemon` background jobs.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["semantic", "two_tier", "fast_model", "quality_model", "model", "dimensions", "sync_embeddings"])]
     pub no_embeddings: bool,
 
     /// Force synchronous embedding (block until complete).
@@ -193,7 +201,7 @@ pub struct IndexArgs {
     pub sync_embeddings: bool,
 
     /// Embedder model override (e.g., all-MiniLM-L6-v2, bge-small-en-v1.5, potion-multilingual-128M, hash-fnv1a-384)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "two_tier")]
     pub model: Option<String>,
 
     /// MRL dimension override (128, 256, 512, 768, or 1024)
@@ -598,6 +606,14 @@ pub enum DaemonCommand {
         #[arg(long, conflicts_with = "two_tier")]
         model: Option<String>,
 
+        /// Fast-tier model (implies --two-tier; overrides config/env)
+        #[arg(long, conflicts_with = "model")]
+        fast_model: Option<String>,
+
+        /// Quality-tier model (implies --two-tier; overrides config/env)
+        #[arg(long, conflicts_with = "model")]
+        quality_model: Option<String>,
+
         /// Output dimensions for each embedding pass
         #[arg(long, value_parser = validate_mrl_dims)]
         dimensions: Option<usize>,
@@ -874,6 +890,78 @@ mod tests {
     #[test]
     fn cli_definition_passes_clap_debug_asserts() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn index_and_daemon_accept_explicit_tier_models() {
+        let cli = Cli::try_parse_from([
+            "xf",
+            "index",
+            "archive",
+            "--fast-model",
+            "hash",
+            "--quality-model",
+            "nomic-embed-text-v1.5",
+        ])
+        .unwrap();
+        let Some(Commands::Index(args)) = cli.command else {
+            panic!("expected index command");
+        };
+        assert_eq!(args.fast_model.as_deref(), Some("hash"));
+        assert_eq!(args.quality_model.as_deref(), Some("nomic-embed-text-v1.5"));
+
+        let cli = Cli::try_parse_from([
+            "xf",
+            "daemon",
+            "submit",
+            "--fast-model",
+            "hash",
+            "--quality-model",
+            "nomic-embed-text-v1.5",
+        ])
+        .unwrap();
+        let Some(Commands::Daemon(DaemonArgs {
+            command:
+                DaemonCommand::Submit {
+                    fast_model,
+                    quality_model,
+                    ..
+                },
+        })) = cli.command
+        else {
+            panic!("expected daemon submit command");
+        };
+        assert_eq!(fast_model.as_deref(), Some("hash"));
+        assert_eq!(quality_model.as_deref(), Some("nomic-embed-text-v1.5"));
+    }
+
+    #[test]
+    fn indexing_rejects_conflicting_or_ignored_embedding_flags() {
+        for command in [vec!["xf", "index"], vec!["xf", "daemon", "submit"]] {
+            for tier_options in [
+                vec!["--two-tier"],
+                vec!["--fast-model", "hash"],
+                vec!["--quality-model", "hash"],
+            ] {
+                let mut args = command.clone();
+                args.extend(["--model", "hash"]);
+                args.extend(tier_options);
+                assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+            }
+        }
+        for options in [
+            vec!["--two-tier"],
+            vec!["--fast-model", "hash"],
+            vec!["--quality-model", "hash"],
+            vec!["--model", "hash"],
+            vec!["--dimensions", "128"],
+            vec!["--sync-embeddings"],
+            vec!["--semantic"],
+        ] {
+            let mut args = vec!["xf", "index", "--no-embeddings"];
+            args.extend(options);
+            assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

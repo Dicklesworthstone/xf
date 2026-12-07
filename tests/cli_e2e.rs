@@ -2461,6 +2461,194 @@ fn daemon_submit_refuses_stale_socket() {
         .stderr(predicate::str::contains("auto-spawn disabled"));
 }
 
+#[test]
+fn index_tier_models_publish_the_requested_hash_widths() {
+    let (_archive, archive_path) = create_minimal_archive();
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    xf_cmd_with_isolated_models(&db, &index)
+        .env("XF_TWO_TIER_FAST_MODEL", "unknown-config-fast")
+        .env("XF_TWO_TIER_QUALITY_MODEL", "unknown-config-quality")
+        .env("XF_DIMS", "256")
+        .arg("index")
+        .arg(&archive_path)
+        .args([
+            "--fast-model",
+            "hash",
+            "--quality-model",
+            "fnv1a",
+            "--dimensions",
+            "128",
+            "--sync-embeddings",
+        ])
+        .assert()
+        .success();
+
+    let storage = Storage::open(&db).unwrap();
+    assert_eq!(storage.primary_embedding_model_id().unwrap(), "quality");
+    for (slot, filename) in [
+        ("fast", xf::vector::VECTOR_INDEX_FAST_FILENAME),
+        ("quality", xf::vector::VECTOR_INDEX_QUALITY_FILENAME),
+    ] {
+        assert_eq!(
+            storage.get_embedding_model(slot).unwrap().as_deref(),
+            Some("hash-fnv1a-384")
+        );
+        let vectors = VectorIndex::load_named(&index, filename).unwrap().unwrap();
+        assert_eq!(vectors.dimension(), 128);
+        assert!(!vectors.is_empty());
+        assert_eq!(storage.sample_embedding(slot).unwrap().unwrap().len(), 128);
+    }
+    assert_eq!(storage.embedding_count_for_model("default").unwrap(), 0);
+}
+
+#[test]
+fn invalid_index_models_preserve_the_archive_before_force_or_download() {
+    let (_archive, archive_path) = create_minimal_archive();
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    xf_cmd_with_isolated_models(&db, &index)
+        .arg("index")
+        .arg(&archive_path)
+        .args(["--model", "hash", "--sync-embeddings"])
+        .assert()
+        .success();
+    let previous_database = fs::read(&db).unwrap();
+    let previous_index = fs::read(index.join("meta.json")).unwrap();
+    let vector_path = index.join(xf::vector::VECTOR_INDEX_FILENAME);
+    let previous_vectors = fs::read(&vector_path).unwrap();
+    fs::write(
+        archive_path.join("data/tweets.js"),
+        "window.YTD.tweets.part0 = [];",
+    )
+    .unwrap();
+
+    for (options, message) in [
+        (vec!["--two-tier", "--model", "hash"], "--model"),
+        (vec!["--fast-model", "unknown-fast"], "unknown-fast"),
+        (
+            vec!["--quality-model", "unknown-quality"],
+            "unknown-quality",
+        ),
+        (vec!["--two-tier", "--dimensions", "256"], "quality model"),
+        (
+            vec!["--quality-model", "potion-retrieval-32M"],
+            "unsupported",
+        ),
+        (vec!["--model", "unknown-single"], "unknown-single"),
+    ] {
+        xf_cmd_with_isolated_models(&db, &index)
+            .arg("index")
+            .arg(&archive_path)
+            .arg("--force")
+            .args(&options)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(message));
+        assert_eq!(fs::read(&db).unwrap(), previous_database, "{options:?}");
+        assert_eq!(fs::read(index.join("meta.json")).unwrap(), previous_index);
+        assert_eq!(fs::read(&vector_path).unwrap(), previous_vectors);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn index_and_daemon_submit_send_the_same_explicit_tier_models() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+    use xf::daemon::{Envelope, Request, Response};
+
+    for index_archive in [true, false] {
+        let (_archive, archive_path) = create_minimal_archive();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let db = dir.path().join("archive.db");
+        let index = dir.path().join("index");
+        if !index_archive {
+            drop(Storage::open(&db).unwrap());
+        }
+        let socket = dir.path().join("jobs.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            started.elapsed() < Duration::from_secs(15),
+                            "no submission arrived"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut size = [0; 4];
+            stream.read_exact(&mut size).unwrap();
+            let mut frame = vec![0; u32::from_be_bytes(size) as usize];
+            stream.read_exact(&mut frame).unwrap();
+            let envelope: Envelope = rmp_serde::from_slice(&frame).unwrap();
+            let Request::SubmitEmbeddingJobWithDimensions { job, dimensions } =
+                envelope.to_request().unwrap()
+            else {
+                panic!("expected submission with explicit dimensions");
+            };
+            assert!(job.two_tier);
+            assert_eq!(
+                job.fast_model.as_deref(),
+                Some("static-retrieval-mrl-en-v1")
+            );
+            assert_eq!(job.quality_model.as_deref(), Some("nomic-embed-text-v1.5"));
+            assert_eq!(dimensions, 256);
+            let response = Envelope::from_response(
+                envelope.id,
+                &Response::JobSubmitted {
+                    job_id: 42,
+                    estimated_docs: 3,
+                },
+            )
+            .unwrap();
+            let frame = rmp_serde::to_vec_named(&response).unwrap();
+            stream
+                .write_all(&u32::try_from(frame.len()).unwrap().to_be_bytes())
+                .unwrap();
+            stream.write_all(&frame).unwrap();
+        });
+
+        let mut command = xf_cmd_with_isolated_models(&db, &index);
+        command
+            .env("XF_DAEMON_SOCK", &socket)
+            .env_remove("XF_DAEMON_SOCKET")
+            .env("XF_TWO_TIER_FAST_MODEL", "unknown-config-fast")
+            .env("XF_TWO_TIER_QUALITY_MODEL", "unknown-config-quality");
+        if index_archive {
+            command.arg("index").arg(&archive_path);
+        } else {
+            command.args(["daemon", "submit"]);
+        }
+        command
+            .args([
+                "--fast-model",
+                "static-retrieval-mrl-en-v1",
+                "--quality-model",
+                "nomic-embed-text-v1.5",
+                "--dimensions",
+                "256",
+            ])
+            .assert()
+            .success();
+        server.join().unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn index_preserves_unknown_daemon_submission() {

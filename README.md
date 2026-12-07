@@ -506,14 +506,17 @@ xf index ~/Downloads/x-archive
 # Force re-index (clear existing data)
 xf index ~/Downloads/x-archive --force
 
-# Build fast static embeddings (~55MB Model2Vec potion-128M)
-xf index ~/Downloads/x-archive --fast
+# Build static semantic embeddings with Potion128M
+xf index ~/Downloads/x-archive --model potion-multilingual-128M
 
 # Build quality transformer embeddings (MiniLM; downloads ~80MB on first use)
 xf index ~/Downloads/x-archive --semantic
 
 # Build two-tier progressive embeddings (fast + quality)
 xf index ~/Downloads/x-archive --two-tier
+
+# Choose both tiers explicitly (tier model flags also enable two-tier mode)
+xf index ~/Downloads/x-archive --fast-model potion-multilingual-128M --quality-model nomic-embed-text-v1.5
 
 # Index with EmbeddingGemma at 256 dimensions (downloads model files on first use)
 xf index ~/Downloads/x-archive --model embeddinggemma-300m --dimensions 256 --sync-embeddings
@@ -527,6 +530,19 @@ xf index ~/Downloads/x-archive --only tweet,like,bookmark
 # Skip certain data types
 xf index ~/Downloads/x-archive --skip dm,grok
 ```
+
+`--fast-model` and `--quality-model` override their corresponding
+`semantic.two_tier` configuration and `XF_TWO_TIER_*_MODEL` environment values.
+An unspecified tier uses its configured model, then defaults to hash for the
+fast tier or MiniLM for the quality tier. `--model` selects one embedding pass
+and cannot be combined with two-tier options. Configuring tier names alone
+does not change single-tier indexing.
+
+Without `--dimensions`, each model keeps its native width; the two tiers can
+have different widths. An explicit width applies to both tiers and must be
+supported by both models. Model names and dimension compatibility are checked
+before archive changes, model downloads, or background submission. These rules
+are the same with `--sync-embeddings` and with daemon background jobs.
 
 ### `xf search <query>`
 
@@ -717,6 +733,7 @@ xf daemon status
 xf daemon start
 xf --db archive.db --index archive-index daemon submit --model embeddinggemma-300m --dimensions 256
 xf --db archive.db --index archive-index daemon submit --two-tier
+xf --db archive.db --index archive-index daemon submit --fast-model hash --quality-model nomic-embed-text-v1.5 --dimensions 256
 xf --db archive.db daemon cancel --slot quality  # Keep the fast pass running
 xf --db archive.db daemon cancel                 # Cancel all active passes for this archive
 xf daemon stop

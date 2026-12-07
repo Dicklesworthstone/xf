@@ -752,6 +752,8 @@ fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> 
             jobs: 0,
             semantic: false, // Don't use semantic embeddings by default for import
             two_tier: false,
+            fast_model: None,
+            quality_model: None,
             no_embeddings: false,
             sync_embeddings: false, // Allow background embedding for import
             model: None,
@@ -934,16 +936,11 @@ fn print_import_welcome(_archive_path: &PathBuf, cli: &Cli, output: &Output) -> 
 async fn try_background_embedding(
     db_path: &Path,
     index_path: &Path,
-    two_tier: bool,
-    fast_model: Option<String>,
-    quality_model: Option<String>,
-    dimensions: Option<usize>,
+    embedding: &xf::EmbeddingConfig,
 ) -> Result<xf::daemon::EmbeddingJobSubmitResult> {
     use xf::daemon::{ClientConfig, DaemonClient};
 
-    if let Some(dims) = dimensions {
-        xf::validate_index_dimensions(dims)?;
-    }
+    embedding.validate()?;
     let mut client = DaemonClient::with_config(ClientConfig::load()?.without_auto_spawn());
     if !client.is_daemon_running() {
         anyhow::bail!("Daemon is not running. Start it with `xf daemon start`");
@@ -957,10 +954,14 @@ async fn try_background_embedding(
             index_path
                 .to_str()
                 .context("Index path is not valid UTF-8")?,
-            two_tier,
-            fast_model,
-            quality_model,
-            dimensions,
+            embedding.two_tier,
+            embedding.fast_model.clone(),
+            if embedding.two_tier {
+                embedding.quality_model.clone()
+            } else {
+                embedding.model.clone()
+            },
+            embedding.dimensions,
         )
         .await
 }
@@ -968,40 +969,14 @@ async fn try_background_embedding(
 /// Generate embeddings synchronously (blocking).
 fn generate_embeddings_sync(
     quiet: bool,
-    args: &cli::IndexArgs,
-    config: &Config,
+    embed_config: &xf::EmbeddingConfig,
     storage: &Storage,
     index_path: &Path,
     output: &Output,
 ) -> Result<()> {
-    let two_tier_config = &config.semantic.two_tier;
-    let effective_model = config
-        .semantic
-        .effective_model(args.model.as_deref())
-        .map(str::to_string);
-    let effective_dims = config.semantic.effective_dimensions(args.dimensions);
-    if let Some(dims) = effective_dims {
-        xf::validate_index_dimensions(dims)?;
-    }
-    let use_semantic = args.semantic
-        || effective_model.as_deref().is_some_and(|m| {
-            !matches!(
-                m.to_ascii_lowercase().as_str(),
-                "hash" | "fnv1a" | "fnv1a-384" | "hash-fnv1a-384"
-            )
-        });
-    let embed_config = xf::EmbeddingConfig {
-        show_progress: !quiet,
-        use_semantic,
-        model: effective_model,
-        dimensions: effective_dims,
-        two_tier: args.two_tier,
-        fast_model: two_tier_config.fast_model.clone(),
-        quality_model: two_tier_config.quality_model.clone(),
-    };
-    xf::generate_embeddings_with_config(storage, &embed_config)?;
+    xf::generate_embeddings_with_config(storage, embed_config)?;
 
-    if args.two_tier {
+    if embed_config.two_tier {
         let fast_stats = write_vector_index_named(
             index_path,
             storage,
@@ -1308,6 +1283,23 @@ fn index_archive(
 ) -> Result<()> {
     // Use provided path or fall back to config/default
     let config = Config::load();
+    // Resolve both passes before archive extraction, database writes, or downloads.
+    let embedding_config = if args.no_embeddings {
+        None
+    } else {
+        Some(
+            xf::EmbeddingConfig {
+                show_progress: !cli.quiet,
+                use_semantic: args.semantic,
+                model: args.model.clone(),
+                dimensions: args.dimensions,
+                two_tier: args.two_tier,
+                fast_model: args.fast_model.clone(),
+                quality_model: args.quality_model.clone(),
+            }
+            .resolve(&config.semantic)?,
+        )
+    };
     let default_path = config
         .paths
         .archive
@@ -1717,76 +1709,56 @@ fn index_archive(
     }
 
     // Handle embeddings based on flags
-    let effective_dims = config.semantic.effective_dimensions(args.dimensions);
-    if args.no_embeddings {
-        // Skip embedding generation entirely
-        if !cli.quiet {
-            output.print("  [yellow]⚠[/] Skipping embeddings (--no-embeddings)");
-            output.print("    Lexical search will work immediately.");
-            output
-                .print("    Run `xf index` again without --no-embeddings to add semantic search.");
-        }
-    } else if args.sync_embeddings {
-        generate_embeddings_sync(cli.quiet, args, &config, &storage, &index_path, output)?;
-    } else {
-        // Try background embedding via daemon, fall back to sync
-        let quality_model_for_job = if args.two_tier {
-            config.semantic.two_tier.quality_model.clone()
+    if let Some(embedding) = embedding_config.as_ref() {
+        if args.sync_embeddings {
+            generate_embeddings_sync(cli.quiet, embedding, &storage, &index_path, output)?;
         } else {
-            config
-                .semantic
-                .effective_model(args.model.as_deref())
-                .map(str::to_string)
-                .or_else(|| args.semantic.then(|| "all-MiniLM-L6-v2".to_string()))
-        };
-        let runtime = tokio::runtime::Runtime::new()?;
-        let background_succeeded = runtime.block_on(async {
-            try_background_embedding(
-                &db_path,
-                &index_path,
-                args.two_tier,
-                config.semantic.two_tier.fast_model.clone(),
-                quality_model_for_job,
-                effective_dims,
-            )
-            .await
-        });
+            // Try background embedding via daemon, fall back to sync
+            let runtime = tokio::runtime::Runtime::new()?;
+            let background_succeeded = runtime.block_on(async {
+                try_background_embedding(&db_path, &index_path, embedding).await
+            });
 
-        match background_succeeded {
-            Ok(result) => {
-                if !cli.quiet {
-                    output.print(&format!(
-                        "  [cyan]⟳[/] Embeddings generating in background (job #{})",
-                        result.job_id
-                    ));
-                    #[allow(clippy::cast_sign_loss)]
-                    let est_docs = result.estimated_docs as u64;
-                    output.print(&format!(
-                        "    {} documents queued",
-                        format_number_u64(est_docs)
-                    ));
-                    output.print("    Run `xf daemon status` to check progress");
-                    output.print("");
-                    output.print("    [dim]Lexical search works immediately.[/]");
-                    output.print(
-                        "    [dim]Hybrid/semantic search improves as embeddings complete.[/]",
-                    );
+            match background_succeeded {
+                Ok(result) => {
+                    if !cli.quiet {
+                        output.print(&format!(
+                            "  [cyan]⟳[/] Embeddings generating in background (job #{})",
+                            result.job_id
+                        ));
+                        #[allow(clippy::cast_sign_loss)]
+                        let est_docs = result.estimated_docs as u64;
+                        output.print(&format!(
+                            "    {} documents queued",
+                            format_number_u64(est_docs)
+                        ));
+                        output.print("    Run `xf daemon status` to check progress");
+                        output.print("");
+                        output.print("    [dim]Lexical search works immediately.[/]");
+                        output.print(
+                            "    [dim]Hybrid/semantic search improves as embeddings complete.[/]",
+                        );
+                    }
                 }
-            }
-            Err(e)
-                if e.is::<xf::daemon::UnconfirmedDaemonRequest>()
-                    || e.is::<xf::daemon::InvalidEmbeddingJob>() =>
-            {
-                return Err(e);
-            }
-            Err(e) => {
-                // Daemon not available, fall back to sync
-                if !cli.quiet {
-                    info!("Background embedding unavailable ({}), using sync", e);
+                Err(e)
+                    if e.is::<xf::daemon::UnconfirmedDaemonRequest>()
+                        || e.is::<xf::daemon::InvalidEmbeddingJob>() =>
+                {
+                    return Err(e);
                 }
-                generate_embeddings_sync(cli.quiet, args, &config, &storage, &index_path, output)?;
+                Err(e) => {
+                    // Daemon not available, fall back to sync
+                    if !cli.quiet {
+                        info!("Background embedding unavailable ({}), using sync", e);
+                    }
+                    generate_embeddings_sync(cli.quiet, embedding, &storage, &index_path, output)?;
+                }
             }
         }
+    } else if !cli.quiet {
+        output.print("  [yellow]⚠[/] Skipping embeddings (--no-embeddings)");
+        output.print("    Lexical search will work immediately.");
+        output.print("    Run `xf index` again without --no-embeddings to add semantic search.");
     }
 
     let total_elapsed = format_duration(index_timer.stop());
@@ -5972,9 +5944,22 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
 
         DaemonCommand::Submit {
             model,
+            fast_model,
+            quality_model,
             two_tier,
             dimensions,
         } => {
+            let config = Config::load();
+            let embedding = xf::EmbeddingConfig {
+                show_progress: false,
+                model: model.clone(),
+                fast_model: fast_model.clone(),
+                quality_model: quality_model.clone(),
+                two_tier: *two_tier,
+                dimensions: *dimensions,
+                ..xf::EmbeddingConfig::default()
+            }
+            .resolve(&config.semantic)?;
             let db_path = get_db_path(cli);
             let index_path = get_index_path(cli);
             let storage = Storage::open_existing(&db_path)?;
@@ -5982,35 +5967,10 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
                 SearchEngine::open(&index_path)?.check_database_account(&storage)?;
             }
             drop(storage);
-            let config = Config::load();
-            let effective_dims = config.semantic.effective_dimensions(*dimensions);
-            let (fast, quality) = if *two_tier {
-                (
-                    config.semantic.two_tier.fast_model,
-                    config.semantic.two_tier.quality_model,
-                )
-            } else {
-                (
-                    None,
-                    config
-                        .semantic
-                        .effective_model(model.as_deref())
-                        .map(str::to_string),
-                )
-            };
-            for name in fast.iter().chain(&quality) {
-                anyhow::ensure!(
-                    xf::model_registry::ModelRegistry::canonical_name(name).is_some(),
-                    "Unknown embedding model: {name}"
-                );
-            }
             let job = tokio::runtime::Runtime::new()?.block_on(try_background_embedding(
                 &db_path,
                 &index_path,
-                *two_tier,
-                fast,
-                quality,
-                effective_dims,
+                &embedding,
             ))?;
             let result = serde_json::json!({
                 "job_id": job.job_id,

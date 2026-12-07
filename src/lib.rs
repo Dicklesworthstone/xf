@@ -277,6 +277,123 @@ impl Default for EmbeddingConfig {
     }
 }
 
+impl EmbeddingConfig {
+    /// Resolve indexing options with CLI values taking precedence over config/env.
+    ///
+    /// A tier-specific model requests two-tier indexing. The other tier uses its
+    /// configured model or the usual hash/MiniLM default. A single-model override
+    /// cannot select two different embedding slots.
+    ///
+    /// # Errors
+    /// Rejects ambiguous model choices, unknown or unsupported models, and
+    /// incompatible dimensions before any model is loaded or archive is modified.
+    pub fn resolve(mut self, semantic: &crate::config::SemanticConfig) -> Result<Self> {
+        use crate::model_registry::{EMBEDDER_HASH_FNV1A_384, EMBEDDER_MINILM_L6_V2};
+
+        self.two_tier |= self.fast_model.is_some() || self.quality_model.is_some();
+        anyhow::ensure!(
+            !self.two_tier || self.model.is_none(),
+            "--model selects a single embedding pass; use --fast-model and --quality-model with --two-tier"
+        );
+        self.dimensions = semantic.effective_dimensions(self.dimensions);
+        if self.two_tier {
+            let fast = self
+                .fast_model
+                .as_deref()
+                .or(semantic.two_tier.fast_model.as_deref())
+                .unwrap_or(EMBEDDER_HASH_FNV1A_384);
+            let quality = self
+                .quality_model
+                .as_deref()
+                .or(semantic.two_tier.quality_model.as_deref())
+                .unwrap_or(EMBEDDER_MINILM_L6_V2);
+            let fast = validate_embedding_model("fast", fast, self.dimensions)?;
+            let quality = validate_embedding_model("quality", quality, self.dimensions)?;
+            self.fast_model = Some(fast.to_string());
+            self.quality_model = Some(quality.to_string());
+        } else {
+            self.model = semantic
+                .effective_model(self.model.as_deref())
+                .map(str::to_string);
+            let name = target_embedding_model_name(&self);
+            let name = validate_embedding_model("default", &name, self.dimensions)?;
+            self.model = Some(name.to_string());
+            self.use_semantic = name != EMBEDDER_HASH_FNV1A_384;
+        }
+        Ok(self)
+    }
+
+    /// Validate every embedding pass without loading or downloading models.
+    ///
+    /// # Errors
+    /// Rejects ignored options, unsupported models, or incompatible dimensions.
+    pub fn validate(&self) -> Result<()> {
+        use crate::model_registry::{EMBEDDER_HASH_FNV1A_384, EMBEDDER_MINILM_L6_V2};
+
+        if self.two_tier {
+            anyhow::ensure!(
+                self.model.is_none(),
+                "--model selects a single embedding pass; use --fast-model and --quality-model with --two-tier"
+            );
+            validate_embedding_model(
+                "fast",
+                self.fast_model
+                    .as_deref()
+                    .unwrap_or(EMBEDDER_HASH_FNV1A_384),
+                self.dimensions,
+            )?;
+            validate_embedding_model(
+                "quality",
+                self.quality_model
+                    .as_deref()
+                    .unwrap_or(EMBEDDER_MINILM_L6_V2),
+                self.dimensions,
+            )?;
+        } else {
+            anyhow::ensure!(
+                self.fast_model.is_none() && self.quality_model.is_none(),
+                "Fast and quality model options require two-tier embedding generation"
+            );
+            validate_embedding_model(
+                "default",
+                &target_embedding_model_name(self),
+                self.dimensions,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_embedding_model(
+    slot: &str,
+    name: &str,
+    dimensions: Option<usize>,
+) -> Result<&'static str> {
+    use crate::model_registry::{EMBEDDER_HASH_FNV1A_384, ModelRegistry};
+
+    let canonical = ModelRegistry::canonical_name(name)
+        .ok_or_else(|| anyhow::anyhow!("Unknown embedding model '{name}' for {slot}"))?;
+    if let Some(reason) =
+        crate::model2vec_embedder::Model2VecEmbedder::unsupported_model_reason(name)
+    {
+        anyhow::bail!("{slot} model '{name}' is unsupported: {reason}");
+    }
+    if let Some(width) = dimensions {
+        validate_index_dimensions(width)?;
+        let info = ModelRegistry::new()
+            .model_info(canonical)
+            .ok_or_else(|| anyhow::anyhow!("Missing metadata for '{canonical}'"))?;
+        anyhow::ensure!(
+            canonical == EMBEDDER_HASH_FNV1A_384
+                || width == info.native_dims
+                || (info.supports_mrl && width < info.native_dims),
+            "{slot} model '{name}' does not support {width} dimensions (native {}); omit --dimensions to use each model's native width",
+            info.native_dims
+        );
+    }
+    Ok(canonical)
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn generate_embeddings(storage: &Storage, show_progress: bool) -> Result<()> {
     generate_embeddings_with_config(
@@ -321,6 +438,9 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
 
     // Type alias for embedding records: (doc_id, doc_type, embedding, content_hash)
     type EmbedRecord = (String, String, Vec<f32>, Option<[u8; 32]>);
+
+    // Validate both tiers before the first pass can publish vectors or download weights.
+    config.validate()?;
 
     // Two-tier mode: run two separate embedding passes
     if config.two_tier {
@@ -1151,6 +1271,179 @@ mod tests {
     use std::time::Duration as StdDuration;
 
     type EmbedBatch = Vec<(String, String, Vec<f32>, Option<[u8; 32]>)>;
+
+    #[test]
+    fn indexing_models_resolve_tier_overrides_config_and_defaults() -> Result<()> {
+        use crate::EmbeddingConfig;
+        use crate::config::{SemanticConfig, TwoTierConfig};
+        use crate::model_registry::{
+            EMBEDDER_HASH_FNV1A_384, EMBEDDER_MINILM_L6_V2, EMBEDDER_NOMIC_V15,
+        };
+
+        let semantic = SemanticConfig {
+            model: Some("unused-single-tier-model".into()),
+            dimensions: Some(256),
+            two_tier: TwoTierConfig {
+                fast_model: Some("potion-multilingual-128M".into()),
+                quality_model: Some("nomic-embed-text-v1.5".into()),
+                ..TwoTierConfig::default()
+            },
+            ..SemanticConfig::default()
+        };
+        let resolved = EmbeddingConfig {
+            fast_model: Some("fnv1a".into()),
+            dimensions: Some(128),
+            ..EmbeddingConfig::default()
+        }
+        .resolve(&semantic)?;
+        assert!(resolved.two_tier);
+        assert_eq!(
+            resolved.fast_model.as_deref(),
+            Some(EMBEDDER_HASH_FNV1A_384)
+        );
+        assert_eq!(resolved.quality_model.as_deref(), Some(EMBEDDER_NOMIC_V15));
+        assert_eq!(resolved.dimensions, Some(128));
+        assert!(resolved.model.is_none());
+
+        let configured = EmbeddingConfig {
+            two_tier: true,
+            ..EmbeddingConfig::default()
+        }
+        .resolve(&semantic)?;
+        assert_eq!(
+            configured.fast_model.as_deref(),
+            Some("potion-multilingual-128M")
+        );
+        assert_eq!(configured.dimensions, Some(256));
+
+        let defaults = EmbeddingConfig {
+            two_tier: true,
+            ..EmbeddingConfig::default()
+        }
+        .resolve(&SemanticConfig::default())?;
+        assert_eq!(
+            defaults.fast_model.as_deref(),
+            Some(EMBEDDER_HASH_FNV1A_384)
+        );
+        assert_eq!(
+            defaults.quality_model.as_deref(),
+            Some(EMBEDDER_MINILM_L6_V2)
+        );
+        assert_eq!(defaults.dimensions, None);
+
+        let single = EmbeddingConfig {
+            model: Some("hash".into()),
+            ..EmbeddingConfig::default()
+        }
+        .resolve(&semantic)?;
+        assert!(
+            !single.two_tier,
+            "configured tier names do not enable two-tier mode"
+        );
+        assert_eq!(single.model.as_deref(), Some(EMBEDDER_HASH_FNV1A_384));
+        assert!(single.fast_model.is_none() && single.quality_model.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn indexing_models_reject_ambiguous_unsupported_and_incompatible_choices() {
+        use crate::EmbeddingConfig;
+        use crate::config::SemanticConfig;
+
+        for (config, expected) in [
+            (
+                EmbeddingConfig {
+                    two_tier: true,
+                    model: Some("hash".into()),
+                    ..EmbeddingConfig::default()
+                },
+                "--fast-model",
+            ),
+            (
+                EmbeddingConfig {
+                    fast_model: Some("unknown-fast".into()),
+                    ..EmbeddingConfig::default()
+                },
+                "unknown-fast",
+            ),
+            (
+                EmbeddingConfig {
+                    quality_model: Some("unknown-quality".into()),
+                    ..EmbeddingConfig::default()
+                },
+                "unknown-quality",
+            ),
+            (
+                EmbeddingConfig {
+                    quality_model: Some("minishlab/potion-retrieval-32M".into()),
+                    ..EmbeddingConfig::default()
+                },
+                "unsupported",
+            ),
+            (
+                EmbeddingConfig {
+                    two_tier: true,
+                    dimensions: Some(256),
+                    ..EmbeddingConfig::default()
+                },
+                "quality model",
+            ),
+            (
+                EmbeddingConfig {
+                    model: Some("nomic-embed-text-v1.5".into()),
+                    dimensions: Some(1024),
+                    ..EmbeddingConfig::default()
+                },
+                "1024 dimensions",
+            ),
+        ] {
+            let error = config.resolve(&SemanticConfig::default()).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn indexing_models_validate_both_tiers_before_replacing_vectors() -> Result<()> {
+        use crate::{EmbeddingConfig, generate_embeddings_with_config};
+
+        let mut storage = Storage::open_memory()?;
+        storage.store_likes(&[Like {
+            tweet_id: "9007199254740993".into(),
+            full_text: Some("retrieval model selection".into()),
+            expanded_url: None,
+        }])?;
+        let mut config = EmbeddingConfig {
+            show_progress: false,
+            two_tier: true,
+            fast_model: Some("hash".into()),
+            quality_model: Some("fnv1a".into()),
+            dimensions: Some(128),
+            ..EmbeddingConfig::default()
+        };
+        generate_embeddings_with_config(&storage, &config)?;
+        for slot in ["fast", "quality"] {
+            assert_eq!(storage.embedding_count_for_model(slot)?, 1);
+            assert_eq!(storage.sample_embedding(slot)?.unwrap().len(), 128);
+            assert_eq!(
+                storage.get_embedding_model(slot)?.as_deref(),
+                Some("hash-fnv1a-384")
+            );
+        }
+        let fast_generation = storage.get_embedding_generation("fast")?;
+        let quality_generation = storage.get_embedding_generation("quality")?;
+        config.dimensions = Some(256);
+        for quality in ["unknown-quality", "all-MiniLM-L6-v2"] {
+            config.quality_model = Some(quality.into());
+            assert!(generate_embeddings_with_config(&storage, &config).is_err());
+            assert_eq!(storage.sample_embedding("fast")?.unwrap().len(), 128);
+            assert_eq!(storage.get_embedding_generation("fast")?, fast_generation);
+            assert_eq!(
+                storage.get_embedding_generation("quality")?,
+                quality_generation
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn gemma_ingestion_prompts_documents_and_keeps_source_chunk_offsets() -> Result<()> {
