@@ -757,7 +757,17 @@ fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> 
             model: None,
             dimensions: None,
         };
-        if let Err(err) = cmd_index(cli, &index_args, output) {
+        let mut archive_committed = false;
+        let indexed = index_archive(cli, &index_args, output, || archive_committed = true);
+        if let Err(err) = indexed {
+            if archive_committed {
+                return Err(err).with_context(|| {
+                    format!(
+                        "Archive data and lexical index committed. Kept the corresponding extraction at '{}'",
+                        output_dir.display()
+                    )
+                });
+            }
             if replacing {
                 let restore = fs::rename(&output_dir, &extracted)
                     .and_then(|()| fs::rename(&previous, &output_dir));
@@ -1304,8 +1314,17 @@ fn rebuild_lexical_index_from_storage(
     Ok(indexed)
 }
 
-#[allow(clippy::too_many_lines)]
 fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
+    index_archive(cli, args, output, || {})
+}
+
+#[allow(clippy::too_many_lines)]
+fn index_archive(
+    cli: &Cli,
+    args: &cli::IndexArgs,
+    output: &Output,
+    on_archive_commit: impl FnOnce(),
+) -> Result<()> {
     // Use provided path or fall back to config/default
     let config = Config::load();
     let default_path = config
@@ -1707,6 +1726,8 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     let _ = commit_timer.stop();
     Ok(())
     })?;
+    // SQLite and Tantivy now contain this import even if embedding work fails.
+    on_archive_commit();
 
     // Handle embeddings based on flags
     let effective_dims = config.semantic.effective_dimensions(args.dimensions);

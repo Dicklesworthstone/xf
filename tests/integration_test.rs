@@ -762,8 +762,12 @@ fn import_publishes_wrapped_archives_and_preserves_previous_files_on_failure() {
         }
         zip.finish().unwrap();
     };
-    let import = |flags: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_xf"))
+    let import_command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_xf"));
+        cmd.env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env_remove("XF_DIMS")
+            .env("XF_MODEL", "hash")
+            .env("XF_DAEMON", "0")
             .arg("--db")
             .arg(root.path().join("archive.db"))
             .arg("--index")
@@ -771,11 +775,10 @@ fn import_publishes_wrapped_archives_and_preserves_previous_files_on_failure() {
             .arg("import")
             .arg(&zip_path)
             .arg("-o")
-            .arg(&output)
-            .args(flags)
-            .output()
-            .unwrap()
+            .arg(&output);
+        cmd
     };
+    let import = |flags: &[&str]| import_command().args(flags).output().unwrap();
     let manifest = r#"window.YTD.manifest = {"userInfo":{"accountId":"1","userName":"test"}};"#;
     make_zip(&[
         ("export/data/manifest.js", manifest),
@@ -851,6 +854,47 @@ fn import_publishes_wrapped_archives_and_preserves_previous_files_on_failure() {
     ]);
     assert!(!import(&["--force"]).status.success());
     assert_eq!(fs::read(output.join("media/photo.jpg")).unwrap(), b"photo");
+
+    // Embedding validation runs after the SQLite transaction and lexical
+    // commit. The extraction must agree with both stores on that failure path.
+    let updated_like =
+        r#"window.YTD.like.part0 = [{"like":{"tweetId":"901","fullText":"phosphorescence"}}];"#;
+    make_zip(&[
+        ("data/manifest.js", manifest),
+        ("data/like.js", updated_like),
+    ]);
+    let result = import_command()
+        .arg("--force")
+        .env("XF_DIMS", "13")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("MRL dimensions must be"), "{stderr}");
+    assert!(
+        stderr.contains("Archive data and lexical index committed"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(output.join("data/like.js")).unwrap(),
+        updated_like
+    );
+    assert!(!output.join("media/photo.jpg").exists());
+    {
+        let conn = rusqlite::Connection::open(root.path().join("archive.db")).unwrap();
+        let text: String = conn
+            .query_row(
+                "SELECT full_text FROM likes WHERE tweet_id = '901'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(text, "phosphorescence");
+        let search = SearchEngine::open(&root.path().join("index")).unwrap();
+        let hits = search.search("phosphorescence", None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "901");
+    }
 
     // Older manifests can obtain the verified identity from account.js.
     make_zip(&[
