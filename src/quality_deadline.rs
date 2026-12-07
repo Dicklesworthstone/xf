@@ -1,8 +1,7 @@
 //! Deadline handling for optional quality refinement.
 
 use anyhow::{Context, Result};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// Whether quality results are necessary or may yield to usable fast results.
@@ -38,14 +37,21 @@ pub enum QualityOutcome<T> {
 /// Later requests cannot accumulate more workers behind a blocked model.
 #[derive(Debug, Default)]
 pub struct QualityRefiner {
-    active: Arc<AtomicBool>,
+    slot: Arc<QualitySlot>,
 }
 
-struct QualityPermit(Arc<AtomicBool>);
+#[derive(Debug, Default)]
+struct QualitySlot {
+    active: Mutex<bool>,
+    available: Condvar,
+}
+
+struct QualityPermit(Arc<QualitySlot>);
 
 impl Drop for QualityPermit {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        *self.0.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.available.notify_one();
     }
 }
 
@@ -59,9 +65,9 @@ impl QualityRefiner {
     ///
     /// # Errors
     ///
-    /// Returns an error if required work is already running, worker creation
-    /// fails, the initial callback fails, or inference fails without permission
-    /// to fall back.
+    /// Required queries wait for an earlier worker to release the model and
+    /// then run their own inference. Returns an error if the worker cannot be
+    /// created, the initial callback fails, or inference fails without fallback.
     pub fn refine<T: Send + 'static>(
         &self,
         policy: QualityPolicy,
@@ -72,19 +78,18 @@ impl QualityRefiner {
             return Ok(QualityOutcome::Disabled);
         }
 
-        if self
-            .active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return match policy {
-                QualityPolicy::Optional { .. } => Ok(QualityOutcome::Busy),
-                QualityPolicy::Required => anyhow::bail!(
-                    "Previous quality refinement is still running; retry when it finishes or restart the session"
-                ),
-            };
+        let mut active = self.slot.active.lock().unwrap_or_else(|e| e.into_inner());
+        if *active && matches!(policy, QualityPolicy::Optional { .. }) {
+            return Ok(QualityOutcome::Busy);
         }
-        let permit = QualityPermit(Arc::clone(&self.active));
+        active = self
+            .slot
+            .available
+            .wait_while(active, |active| *active)
+            .unwrap_or_else(|e| e.into_inner());
+        *active = true;
+        drop(active);
+        let permit = QualityPermit(Arc::clone(&self.slot));
         let QualityPolicy::Optional {
             timeout,
             fallback_on_error,
@@ -241,14 +246,6 @@ mod quality_deadline_tests {
             )?,
             QualityOutcome::Busy,
         ));
-        let error = refiner
-            .refine::<()>(
-                QualityPolicy::Required,
-                || panic!("busy required quality must not run"),
-                || panic!("busy required quality must not publish a preview"),
-            )
-            .unwrap_err();
-        assert!(error.to_string().contains("still running"));
         assert_eq!(
             refiner.refine::<()>(
                 optional(Duration::ZERO),
@@ -257,10 +254,31 @@ mod quality_deadline_tests {
             )?,
             QualityOutcome::Disabled,
         );
-        release.send(())?;
-        // The late result is dropped after releasing the worker's permit,
-        // never delivered to an output callback or a subsequent request.
-        discarded.recv_timeout(TEST_WAIT)?;
+        // A quality-only request issued immediately after a timeout must run
+        // its own query after the abandoned worker releases its model.
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let (waiting, arrived) = mpsc::channel();
+            let (finished, answer) = mpsc::channel();
+            let refiner = &refiner;
+            scope.spawn(move || {
+                waiting.send(()).unwrap();
+                let outcome = refiner.refine(
+                    QualityPolicy::Required,
+                    || Ok(17),
+                    || panic!("required preview"),
+                );
+                finished.send(outcome).unwrap();
+            });
+            arrived.recv_timeout(TEST_WAIT)?;
+            assert!(matches!(
+                answer.recv_timeout(Duration::from_millis(20)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            release.send(())?;
+            discarded.recv_timeout(TEST_WAIT)?;
+            assert_eq!(answer.recv_timeout(TEST_WAIT)??, QualityOutcome::Ready(17));
+            Ok(())
+        })?;
         assert_eq!(previews.load(Ordering::Relaxed), 1);
         assert_eq!(
             refiner.refine(
