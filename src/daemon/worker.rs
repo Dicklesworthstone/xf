@@ -218,7 +218,13 @@ impl EmbeddingWorker {
                     .flatten();
                     if let Err(error) = result {
                         error!("Embedding job failed: {error}");
-                        if let Ok(Some(storage)) = open_submission_db(&db_path, &submission) {
+                        // Failure persistence can wait behind an archive writer
+                        // just like normal publication. Keep it off the async
+                        // executor while retaining this submission's activity.
+                        let persistence = tokio::task::spawn_blocking(move || {
+                            let Some(storage) = open_submission_db(&db_path, &submission)? else {
+                                return Ok::<_, anyhow::Error>(());
+                            };
                             let message = error.to_string();
                             for id in submission.job_ids {
                                 if let Err(err) = storage.fail_submitted_embedding_job(
@@ -229,6 +235,13 @@ impl EmbeddingWorker {
                                     error!("Cannot mark embedding job {id} failed: {err}");
                                 }
                             }
+                            Ok(())
+                        })
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .flatten();
+                        if let Err(error) = persistence {
+                            error!("Cannot persist embedding job failure: {error}");
                         }
                     }
                     drop(activity);
@@ -625,8 +638,8 @@ mod tests {
         assert_eq!(quality.status, EmbeddingJobStatus::Completed);
         assert_eq!((quality.completed_docs, quality.total_docs), (1, 1));
         assert_eq!(storage.primary_embedding_model_id()?, "quality");
-        let index =
-            VectorIndex::load_named(&config.index_path, vector_index_filename("quality")?)?.unwrap();
+        let index = VectorIndex::load_named(&config.index_path, vector_index_filename("quality")?)?
+            .unwrap();
         let query = storage.sample_embedding("quality")?.unwrap();
         assert_eq!(
             index.search_top_k(&query, 1, Some(&["like"]))[0].doc_id,

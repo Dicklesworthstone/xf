@@ -749,15 +749,18 @@ async fn send_response(
     Ok(())
 }
 
-/// Run CPU-bound inference outside Tokio's executor threads. Model handles
-/// acquired by the operation outlive cache eviction and release shared state
-/// before inference begins, keeping control requests responsive.
-async fn run_inference(operation: impl FnOnce() -> Response + Send + 'static) -> Response {
+/// Keep inference, database I/O, and SQLite lock waits off the async executor.
+/// Once started, an operation finishes even if its client stops waiting. In
+/// particular, job registration and queue delivery must remain one operation.
+async fn run_blocking_request(
+    task: &'static str,
+    operation: impl FnOnce() -> Response + Send + 'static,
+) -> Response {
     match tokio::task::spawn_blocking(operation).await {
         Ok(response) => response,
         Err(error) => Response::error(
             error_codes::INTERNAL,
-            format!("Inference task failed: {error}"),
+            format!("{task} task failed: {error}"),
         ),
     }
 }
@@ -793,60 +796,65 @@ async fn submit_embedding_job(
         return Response::error(error_codes::INTERNAL, "Embedding worker not available");
     };
 
-    let db_path = &config.db_path;
-    let storage = match crate::storage::Storage::open_existing(db_path) {
-        Ok(s) => s,
-        Err(e) => {
-            return Response::error(
-                error_codes::DB_NOT_FOUND,
-                format!("Failed to open database: {e}"),
-            );
-        }
-    };
-    let doc_count = match storage.embeddable_document_count() {
-        Ok(count) => count,
-        Err(e) => {
-            return Response::error(
-                error_codes::INTERNAL,
-                format!("Failed to count documents: {e}"),
-            );
-        }
-    };
-
-    // A full or stopped worker must leave the current submission intact.
-    let permit = match handle.try_reserve_submission() {
-        Ok(permit) => permit,
-        Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
-            return Response::error(error_codes::OVERLOADED, "Embedding queue is full");
-        }
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
-            return Response::error(error_codes::JOB_ERROR, "Embedding worker stopped");
-        }
-    };
-    let slots: &[&str] = if config.two_tier {
-        &["fast", "quality"]
-    } else {
-        &["default"]
-    };
-    let submission =
-        match storage.submit_embedding_jobs(&db_path.to_string_lossy(), slots, doc_count) {
-            Ok(ids) => ids,
+    run_blocking_request("Job submission", move || {
+        // Reserve before opening SQLite: a saturated worker must reject the
+        // request without waiting for an unrelated archive write lock.
+        let permit = match handle.try_reserve_submission() {
+            Ok(permit) => permit,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+                return Response::error(error_codes::OVERLOADED, "Embedding queue is full");
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                return Response::error(error_codes::JOB_ERROR, "Embedding worker stopped");
+            }
+        };
+        let db_path = &config.db_path;
+        let storage = match crate::storage::Storage::open_existing(db_path) {
+            Ok(storage) => storage,
             Err(e) => {
                 return Response::error(
-                    error_codes::JOB_ERROR,
-                    format!("Failed to register embedding jobs: {e}"),
+                    error_codes::DB_NOT_FOUND,
+                    format!("Failed to open database: {e}"),
                 );
             }
         };
-    let Some(&job_id) = submission.job_ids.last() else {
-        return Response::error(error_codes::INTERNAL, "Missing registered embedding job");
-    };
-    handle.enqueue_reserved(permit, config, submission, dimensions);
+        let doc_count = match storage.embeddable_document_count() {
+            Ok(count) => count,
+            Err(e) => {
+                return Response::error(
+                    error_codes::INTERNAL,
+                    format!("Failed to count documents: {e}"),
+                );
+            }
+        };
+        let slots: &[&str] = if config.two_tier {
+            &["fast", "quality"]
+        } else {
+            &["default"]
+        };
+        let submission =
+            match storage.submit_embedding_jobs(&db_path.to_string_lossy(), slots, doc_count) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    return Response::error(
+                        error_codes::JOB_ERROR,
+                        format!("Failed to register embedding jobs: {e}"),
+                    );
+                }
+            };
+        let Some(&job_id) = submission.job_ids.last() else {
+            return Response::error(error_codes::INTERNAL, "Missing registered embedding job");
+        };
+        // There is no cancellation point between committing the rows and
+        // delivering their exact IDs to the already-reserved queue slot.
+        handle.enqueue_reserved(permit, config, submission, dimensions);
 
-    Response::JobSubmitted {
-        job_id,
-        estimated_docs: doc_count,
-    }
+        Response::JobSubmitted {
+            job_id,
+            estimated_docs: doc_count,
+        }
+    })
+    .await
 }
 
 /// Handle a decoded request.
@@ -864,7 +872,7 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
 
         Request::Embed { texts, model, dims } => {
             let state = Arc::clone(state);
-            run_inference(move || {
+            run_blocking_request("Inference", move || {
                 let models = models_for_inference(&state);
                 let embedder = match models.get_embedder(&model) {
                     Ok(embedder) => embedder,
@@ -884,7 +892,7 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
             model,
         } => {
             let state = Arc::clone(state);
-            run_inference(move || {
+            run_blocking_request("Inference", move || {
                 let models = models_for_inference(&state);
                 let reranker = match models.get_reranker(&model) {
                     Ok(Some(reranker)) => reranker,
@@ -959,55 +967,60 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
 
         Request::EmbeddingJobStatus { db_path } => {
             state.lock().await.touch();
-
-            let jobs = if let Some(path) = db_path {
-                let path = std::path::Path::new(&path);
-                match crate::storage::Storage::embedding_job_history(path) {
-                    Ok(jobs) => jobs,
-                    Err(error) => {
-                        let code = if path.try_exists().is_ok_and(|exists| !exists) {
-                            error_codes::DB_NOT_FOUND
-                        } else {
-                            error_codes::INTERNAL
-                        };
-                        return Response::error(
-                            code,
-                            format!("Failed to read job history: {error}"),
-                        );
+            run_blocking_request("Job status", move || {
+                let jobs = if let Some(path) = db_path {
+                    let path = std::path::Path::new(&path);
+                    match crate::storage::Storage::embedding_job_history(path) {
+                        Ok(jobs) => jobs,
+                        Err(error) => {
+                            let code = if path.try_exists().is_ok_and(|exists| !exists) {
+                                error_codes::DB_NOT_FOUND
+                            } else {
+                                error_codes::INTERNAL
+                            };
+                            return Response::error(
+                                code,
+                                format!("Failed to read job history: {error}"),
+                            );
+                        }
                     }
-                }
-            } else {
-                Vec::new()
-            };
-            let job_infos = jobs.into_iter().map(EmbeddingJobInfo::from).collect();
-            Response::JobStatus { jobs: job_infos }
+                } else {
+                    Vec::new()
+                };
+                let job_infos = jobs.into_iter().map(EmbeddingJobInfo::from).collect();
+                Response::JobStatus { jobs: job_infos }
+            })
+            .await
         }
 
         Request::CancelEmbeddingJob { db_path, model_id } => {
             state.lock().await.touch();
-            let storage = match crate::storage::Storage::open_existing(db_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    return Response::error(
-                        error_codes::DB_NOT_FOUND,
-                        format!("Failed to open database: {e}"),
-                    );
-                }
-            };
+            run_blocking_request("Job cancellation", move || {
+                let storage = match crate::storage::Storage::open_existing(db_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Response::error(
+                            error_codes::DB_NOT_FOUND,
+                            format!("Failed to open database: {e}"),
+                        );
+                    }
+                };
 
-            let cancelled = match storage.cancel_archive_embedding_jobs(model_id.as_deref()) {
-                Ok(count) => count,
-                Err(e) => {
-                    return Response::error(
-                        error_codes::JOB_ERROR,
-                        format!("Failed to cancel jobs: {e}"),
-                    );
-                }
-            };
+                let cancelled = match storage.cancel_archive_embedding_jobs(model_id.as_deref()) {
+                    Ok(count) => count,
+                    Err(e) => {
+                        return Response::error(
+                            error_codes::JOB_ERROR,
+                            format!("Failed to cancel jobs: {e}"),
+                        );
+                    }
+                };
 
-            Response::JobCancelled {
-                cancelled_count: cancelled,
-            }
+                Response::JobCancelled {
+                    cancelled_count: cancelled,
+                }
+            })
+            .await
         }
     }
 }
@@ -1430,9 +1443,160 @@ mod tests {
 
     #[tokio::test]
     async fn inference_panic_becomes_a_protocol_error() {
-        let response = run_inference(|| panic!("test inference failure")).await;
+        let response = run_blocking_request("Inference", || panic!("test inference failure")).await;
         assert!(matches!(response, Response::Error { code, message }
             if code == error_codes::INTERNAL && message.contains("Inference task failed")));
+    }
+
+    async fn check_controls_during_database_wait(
+        state: &Arc<Mutex<DaemonState>>,
+        started: &tokio::sync::Notify,
+    ) -> anyhow::Result<()> {
+        started.notified().await;
+        anyhow::ensure!(matches!(
+            handle_request(Request::Health, state).await,
+            Response::Health { .. }
+        ));
+        anyhow::ensure!(matches!(
+            handle_request(Request::Status, state).await,
+            Response::Status { .. }
+        ));
+        let inference = handle_request(
+            Request::Embed {
+                texts: vec!["search another archive".into()],
+                model: "hash".into(),
+                dims: Some(128),
+            },
+            state,
+        )
+        .await;
+        anyhow::ensure!(matches!(inference,
+            Response::Embeddings { vectors } if vectors.len() == 1 && vectors[0].len() == 128));
+        anyhow::ensure!(matches!(
+            handle_request(Request::Shutdown, state).await,
+            Response::Shutdown { ok: true }
+        ));
+        Ok(())
+    }
+
+    /// A single executor thread exposes synchronous SQLite waits. Use an
+    /// exclusive rollback-journal transaction so both reads and writes wait.
+    #[tokio::test]
+    async fn database_job_requests_keep_daemon_controls_responsive() -> anyhow::Result<()> {
+        for operation in ["submit", "cancel", "status"] {
+            let dir = tempfile::tempdir()?;
+            let db = dir.path().join("archive.db");
+            let storage = crate::storage::Storage::open(&db)?;
+            storage.upsert_embedding_job(&db.to_string_lossy(), "default", 0)?;
+            drop(storage);
+            let writer = rusqlite::Connection::open(&db)?;
+            writer.execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE")?;
+
+            let (_worker, handle) = EmbeddingWorker::new();
+            let state = Arc::new(Mutex::new(DaemonState::with_memory_limit(4, 0)));
+            state.lock().await.worker_handle = Some(handle);
+            let request = match operation {
+                "submit" => Request::SubmitEmbeddingJob {
+                    db_path: db.to_string_lossy().into_owned(),
+                    index_path: dir.path().join("index").to_string_lossy().into_owned(),
+                    model_id: "default".into(),
+                    two_tier: false,
+                    fast_model: None,
+                    quality_model: Some("hash".into()),
+                },
+                "cancel" => Request::CancelEmbeddingJob {
+                    db_path: db.to_string_lossy().into_owned(),
+                    model_id: None,
+                },
+                _ => Request::EmbeddingJobStatus {
+                    db_path: Some(db.to_string_lossy().into_owned()),
+                },
+            };
+            let started = Arc::new(tokio::sync::Notify::new());
+            let task_started = Arc::clone(&started);
+            let task_state = Arc::clone(&state);
+            let task = tokio::spawn(async move {
+                task_started.notify_one();
+                handle_request(request, &task_state).await
+            });
+            let controls = tokio::time::timeout(
+                Duration::from_secs(1),
+                check_controls_during_database_wait(&state, &started),
+            )
+            .await;
+            let still_waiting = !task.is_finished();
+            // Release the real database lock even if responsiveness failed.
+            writer.execute_batch("ROLLBACK")?;
+            let response = tokio::time::timeout(Duration::from_secs(2), task).await;
+            controls??;
+            anyhow::ensure!(still_waiting, "{operation} stopped waiting before unlock");
+            match (operation, response??) {
+                (
+                    "submit",
+                    Response::JobSubmitted {
+                        estimated_docs: 0, ..
+                    },
+                )
+                | ("cancel", Response::JobCancelled { cancelled_count: 1 }) => {}
+                ("status", Response::JobStatus { jobs }) => {
+                    assert_eq!(jobs.len(), 1);
+                    assert_eq!(jobs[0].status, "pending");
+                }
+                (_, response) => anyhow::bail!("{operation} failed after unlock: {response:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn abandoned_submission_still_reaches_worker_after_database_unlock() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("archive.db");
+        drop(crate::storage::Storage::open(&db)?);
+        let writer = rusqlite::Connection::open(&db)?;
+        writer.execute_batch("BEGIN IMMEDIATE")?;
+        let (worker, handle) = EmbeddingWorker::new();
+        let state = Arc::new(Mutex::new(DaemonState::with_memory_limit(1, 0)));
+        state.lock().await.worker_handle = Some(handle);
+        let request = Request::SubmitEmbeddingJobWithDimensions {
+            job: EmbeddingJobConfig {
+                db_path: db.clone(),
+                index_path: dir.path().join("index"),
+                two_tier: false,
+                fast_model: None,
+                quality_model: Some("hash".into()),
+            },
+            dimensions: 128,
+        };
+        let started = Arc::new(tokio::sync::Notify::new());
+        let task_started = Arc::clone(&started);
+        let task_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            task_started.notify_one();
+            handle_request(request, &task_state).await
+        });
+        started.notified().await;
+        let waiting = !task.is_finished();
+        task.abort();
+        let abandoned = task.await;
+        writer.execute_batch("ROLLBACK")?;
+        anyhow::ensure!(waiting, "Submission did not wait for the archive writer");
+        anyhow::ensure!(abandoned.is_err_and(|error| error.is_cancelled()));
+
+        // Simulate shutdown after the caller disappears. The blocking task
+        // retains its queue sender through registration and delivery, so the
+        // worker cannot exit between those two steps.
+        drop(state.lock().await.worker_handle.take());
+        tokio::time::timeout(Duration::from_secs(5), worker.run()).await?;
+        let jobs = crate::storage::Storage::embedding_job_history(&db)?;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            jobs[0].status,
+            crate::storage::EmbeddingJobStatus::Completed
+        );
+        assert_eq!(jobs[0].total_docs, 0);
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -1685,7 +1849,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_hash_queries_match_the_indexer_at_every_supported_width() -> anyhow::Result<()> {
+    async fn daemon_hash_queries_match_the_indexer_at_every_supported_width() -> anyhow::Result<()>
+    {
         use crate::model_registry::{EmbedderConfig, ModelRegistry};
 
         let state = Arc::new(Mutex::new(DaemonState::new(1)));
