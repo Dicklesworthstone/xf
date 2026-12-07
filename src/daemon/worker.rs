@@ -257,6 +257,7 @@ impl EmbeddingWorker {
         info!("Starting embedding job for {}", db_path_str);
 
         let passes = config.passes();
+        let mut first_pass_error = None;
         anyhow::ensure!(job_ids.len() == passes.len(), "Missing embedding pass IDs");
         for ((model_id, model_name), &job_id) in passes.into_iter().zip(job_ids) {
             let Some(storage) = open_submission_db(&config.db_path, submission)? else {
@@ -288,14 +289,26 @@ impl EmbeddingWorker {
                 }
                 match pass.generate_embeddings_with_progress_sync(model_name, dimensions) {
                     Err(err) if !retry && err.is::<EmbeddingSourceChanged>() => continue,
-                    result => {
-                        result?;
+                    Err(error) => {
+                        // The other tier uses its own model, job and staged
+                        // index. A failure here must not retire that pass.
+                        storage.fail_submitted_embedding_job(
+                            job_id,
+                            &error.to_string(),
+                            &submission.archive_id,
+                        )?;
+                        error!(job_id, model_id, %error, "Embedding pass failed");
+                        first_pass_error.get_or_insert(error);
                         break;
                     }
+                    Ok(()) => break,
                 }
             }
         }
 
+        if let Some(error) = first_pass_error {
+            return Err(error);
+        }
         let elapsed = start.elapsed();
         info!(
             "Embedding job completed for {} in {:.1}s",
@@ -573,6 +586,54 @@ impl Default for EmbeddingWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_fast_publication_preserves_its_slot_and_still_builds_quality() -> anyhow::Result<()> {
+        use crate::storage::EmbeddingJobStatus;
+        use crate::vector::{VectorIndex, vector_index_filename};
+
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("archive.db");
+        let index_path = dir.path().join("index");
+        let mut storage = Storage::open(&db_path)?;
+        storage.store_likes(&[crate::model::Like {
+            tweet_id: "current".into(),
+            full_text: Some("orbital telescope spectroscopy".into()),
+            expanded_url: None,
+        }])?;
+        storage.store_embedding_with_model("previous", "like", &[0.0, 1.0], None, "fast")?;
+        let generation = storage.get_embedding_generation("fast")?;
+        // Only the fast file cannot be installed. Its transaction must roll
+        // back while the quality model can still publish to its own file.
+        std::fs::create_dir_all(index_path.join(vector_index_filename("fast")?))?;
+        let submitted =
+            storage.submit_embedding_jobs(&db_path.to_string_lossy(), &["fast", "quality"], 1)?;
+        let config = EmbeddingJobConfig {
+            db_path,
+            index_path,
+            two_tier: true,
+            fast_model: Some("hash".into()),
+            quality_model: Some("hash".into()),
+        };
+        assert!(EmbeddingWorker::process_job(&config, &submitted, None).is_err());
+        let fast = storage.get_embedding_job(submitted.job_ids[0])?.unwrap();
+        let quality = storage.get_embedding_job(submitted.job_ids[1])?.unwrap();
+        assert_eq!(fast.status, EmbeddingJobStatus::Failed);
+        assert!(fast.error_message.is_some());
+        assert_eq!(storage.get_embedding_generation("fast")?, generation);
+        assert_eq!(storage.sample_embedding("fast")?.unwrap(), vec![0.0, 1.0]);
+        assert_eq!(quality.status, EmbeddingJobStatus::Completed);
+        assert_eq!((quality.completed_docs, quality.total_docs), (1, 1));
+        assert_eq!(storage.primary_embedding_model_id()?, "quality");
+        let index =
+            VectorIndex::load_named(&config.index_path, vector_index_filename("quality")?)?.unwrap();
+        let query = storage.sample_embedding("quality")?.unwrap();
+        assert_eq!(
+            index.search_top_k(&query, 1, Some(&["like"]))[0].doc_id,
+            "current"
+        );
+        Ok(())
+    }
 
     #[test]
     fn background_reindex_replaces_vectors_with_the_requested_width() -> anyhow::Result<()> {
