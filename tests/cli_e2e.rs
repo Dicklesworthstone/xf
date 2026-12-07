@@ -2473,11 +2473,23 @@ fn indexing_bookmarks_before_text_sources_resolves_both_tweets_and_likes() {
     let db = dir.path().join("archive.db");
     let index = dir.path().join("index");
     xf_cmd_with_isolated_models(&db, &index)
-        .args(["index", "--no-embeddings", "--only", "bookmark,like,tweet"])
+        .args([
+            "-v",
+            "index",
+            "--no-embeddings",
+            "--only",
+            "bookmark,like,tweet,like",
+        ])
+        .env("XF_LOG_FILE", dir.path().join("index.log"))
+        .env_remove("RUST_LOG")
         .arg(&archive_path)
         .assert()
         .success();
 
+    let log = fs::read_to_string(dir.path().join("index.log")).unwrap();
+    for collection in ["tweets", "likes", "bookmarks"] {
+        assert_eq!(log.matches(&format!("Parsing {collection}...")).count(), 1);
+    }
     let results = xf_cmd_with_isolated_models(&db, &index)
         .args(["search", "rust", "--types", "bookmark", "--format", "json"])
         .arg("--quiet")

@@ -2,12 +2,14 @@
 //!
 //! Main entry point for the xf command-line tool.
 
+mod index_input;
 mod quality_deadline;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use clap::Parser;
 use colored::control;
+use index_input::Collection;
 use quality_deadline::optional_quality;
 use rayon::ThreadPoolBuilder;
 use serde::Serialize;
@@ -1128,25 +1130,6 @@ fn unpack_index_data(zip_path: &Path) -> Result<tempfile::TempDir> {
     Ok(staging)
 }
 
-fn preflight_index_inputs(parser: &ArchiveParser, selected: &[DataType]) -> Result<()> {
-    // Keep only one type in memory at a time, even on a large multipart archive.
-    for kind in selected {
-        match kind {
-            DataType::Tweet => drop(parser.parse_tweets()?),
-            DataType::Like => drop(parser.parse_likes()?),
-            DataType::Dm => drop(parser.parse_direct_messages()?),
-            DataType::Grok => drop(parser.parse_grok_messages()?),
-            DataType::Bookmark => drop(parser.parse_bookmarks(&HashMap::new())?),
-            DataType::Follower => drop(parser.parse_followers()?),
-            DataType::Following => drop(parser.parse_following()?),
-            DataType::Block => drop(parser.parse_blocks()?),
-            DataType::Mute => drop(parser.parse_mutes()?),
-            DataType::All => unreachable!("all is expanded before indexing"),
-        }
-    }
-    Ok(())
-}
-
 /// Check every destination before clearing either one. A force rebuild may be
 /// pointed at arbitrary user paths through the CLI or configuration.
 fn validate_force_database(path: &Path) -> Result<bool> {
@@ -1489,10 +1472,11 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
         );
     }
 
-    // Validate every selected collection before changing metadata or records.
-    // SQLite writes each collection immediately, while Tantivy commits only
-    // after the entire import. A malformed later part must not split them.
-    preflight_index_inputs(&parser, &data_types)?;
+    // Store source texts before hydrating bookmarks, even for --only bookmark,tweet.
+    let mut seen = HashSet::new();
+    data_types.retain(|kind| seen.insert(std::mem::discriminant(kind)));
+    data_types.sort_by_key(|kind| matches!(kind, DataType::Bookmark));
+    let inputs = index_input::prepare(&parser, &data_types)?;
 
     // Create data directory
     if let Some(parent) = db_path.parent() {
@@ -1578,19 +1562,14 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     let mut pb =
         xf::progress::ProgressIndicator::new_bar(data_types.len() as u64, "indexing", output);
 
-    // Bookmarks contain IDs. Persist any selected text sources first, regardless
-    // of the order in which the user supplied --only.
-    data_types.sort_by_key(|kind| matches!(kind, DataType::Bookmark));
-
     // Merge each data type by document ID, just like SQLite. A later archive
     // can contain only a subset of earlier records (or omit an optional file).
     // The index_* methods replace incoming IDs without hiding retained data.
-    for data_type in &data_types {
+    for input in inputs {
         let item_start = Instant::now();
-        match data_type {
-            DataType::Tweet => {
+        match input? {
+            Collection::Tweets(tweets) => {
                 pb.set_message("tweets");
-                let tweets = parser.parse_tweets()?;
                 storage.store_tweets(&tweets)?;
                 if !rebuild_lexical_index {
                     search_engine.index_tweets(&mut writer, &tweets)?;
@@ -1604,9 +1583,8 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                     output,
                 );
             }
-            DataType::Like => {
+            Collection::Likes(likes) => {
                 pb.set_message("likes");
-                let likes = parser.parse_likes()?;
                 storage.store_likes(&likes)?;
                 if !rebuild_lexical_index {
                     search_engine.index_likes(&mut writer, &likes)?;
@@ -1620,9 +1598,8 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                     output,
                 );
             }
-            DataType::Dm => {
+            Collection::Dms(convos) => {
                 pb.set_message("DMs");
-                let convos = parser.parse_direct_messages()?;
                 let msg_count: usize = convos.iter().map(|c| c.messages.len()).sum();
                 storage.store_dm_conversations(&convos)?;
                 if !rebuild_lexical_index {
@@ -1638,9 +1615,8 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                     output,
                 );
             }
-            DataType::Grok => {
+            Collection::Grok(messages) => {
                 pb.set_message("Grok");
-                let messages = parser.parse_grok_messages()?;
                 storage.store_grok_messages(&messages)?;
                 if !rebuild_lexical_index {
                     search_engine.index_grok_messages(&mut writer, &messages)?;
@@ -1654,9 +1630,8 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                     output,
                 );
             }
-            DataType::Bookmark => {
+            Collection::Bookmarks(mut bookmarks) => {
                 pb.set_message("bookmarks");
-                let mut bookmarks = parser.parse_bookmarks(&HashMap::new())?;
                 storage.hydrate_bookmarks(&mut bookmarks)?;
                 storage.store_bookmarks(&bookmarks)?;
                 if !rebuild_lexical_index {
@@ -1673,9 +1648,8 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                     output,
                 );
             }
-            DataType::Follower => {
+            Collection::Followers(followers) => {
                 pb.set_message("followers");
-                let followers = parser.parse_followers()?;
                 storage.store_followers(&followers)?;
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
@@ -1686,9 +1660,8 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                     output,
                 );
             }
-            DataType::Following => {
+            Collection::Following(following) => {
                 pb.set_message("following");
-                let following = parser.parse_following()?;
                 storage.store_following(&following)?;
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
@@ -1699,9 +1672,8 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                     output,
                 );
             }
-            DataType::Block => {
+            Collection::Blocks(blocks) => {
                 pb.set_message("blocks");
-                let blocks = parser.parse_blocks()?;
                 storage.store_blocks(&blocks)?;
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
@@ -1712,9 +1684,8 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                     output,
                 );
             }
-            DataType::Mute => {
+            Collection::Mutes(mutes) => {
                 pb.set_message("mutes");
-                let mutes = parser.parse_mutes()?;
                 storage.store_mutes(&mutes)?;
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
@@ -1724,9 +1695,6 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                     ),
                     output,
                 );
-            }
-            DataType::All => {
-                // Already handled by DataType::all()
             }
         }
         pb.inc(1);
