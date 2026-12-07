@@ -365,7 +365,7 @@ pub fn write_vector_index_named(
     filename: &str,
     model_id_filter: Option<&str>,
 ) -> Result<WriteVectorIndexStats> {
-    use std::io::{BufWriter, Write};
+    use std::io::{BufWriter, Seek, SeekFrom, Write};
 
     ensure!(
         std::path::Path::new(filename)
@@ -392,112 +392,117 @@ pub fn write_vector_index_named(
     }
 
     storage.ensure_embedding_generation(&model_id)?;
+    let snapshot = storage.connection().unchecked_transaction()?;
     let generation = embedding_generation_tag(storage, &model_id)?;
-    let mut embeddings = storage.load_all_embeddings_raw_filtered(Some(&model_id))?;
-    ensure!(
-        embedding_generation_tag(storage, &model_id)? == generation,
-        "embedding slot '{model_id}' changed while reading vectors; retry the index write"
-    );
-    if embeddings.is_empty() {
+    let record_count = u64::try_from(storage.embedding_count_for_model(&model_id)?)?;
+    if record_count == 0 {
         return Ok(WriteVectorIndexStats {
             record_count: 0,
             file_size: 0,
         });
     }
-
-    let embedding_bytes = embeddings[0].2.len();
+    let embedding_bytes = usize::try_from(snapshot.query_row(
+        "SELECT length(embedding) FROM embeddings WHERE model_id = ? LIMIT 1",
+        [&model_id],
+        |row| row.get::<_, i64>(0),
+    )?)?;
     ensure!(
         embedding_bytes > 0 && embedding_bytes % 2 == 0,
         "invalid embedding byte length: {embedding_bytes}"
     );
-
-    for (doc_id, doc_type, embedding_f16) in &embeddings {
-        if encode_doc_type(doc_type).is_none() {
-            return Err(anyhow::anyhow!(
-                "unknown embedding doc_type '{doc_type}' for doc_id '{doc_id}'"
-            ));
-        }
-        if embedding_f16.len() != embedding_bytes {
-            return Err(anyhow::anyhow!(
-                "embedding byte length mismatch for doc_id '{doc_id}' (type '{doc_type}'): expected {embedding_bytes}, got {}",
-                embedding_f16.len()
-            ));
-        }
-    }
-
-    embeddings.sort_by(|a, b| {
-        let type_a = encode_doc_type(&a.1).unwrap_or(255);
-        let type_b = encode_doc_type(&b.1).unwrap_or(255);
-        type_a.cmp(&type_b).then_with(|| a.0.cmp(&b.0))
-    });
-
-    let dimension = embedding_bytes / 2;
-    let record_count = embeddings.len() as u64;
-
+    let dimension = u32::try_from(embedding_bytes / 2)?;
     let offsets_start = VECTOR_INDEX_HEADER_LEN as u64;
-    let offsets_bytes = record_count * 8;
-    let records_start = offsets_start + offsets_bytes;
+    let records_start = record_count
+        .checked_mul(8)
+        .and_then(|len| offsets_start.checked_add(len))
+        .ok_or_else(|| anyhow::anyhow!("vector index offset table exceeds maximum size"))?;
 
-    let mut offsets: Vec<u64> = Vec::with_capacity(embeddings.len());
-    let mut record_data: Vec<u8> = Vec::new();
-    let mut current_offset = records_start;
-
-    for (doc_id, doc_type, embedding_f16) in &embeddings {
-        offsets.push(current_offset);
-
-        let doc_type_code = encode_doc_type(doc_type).ok_or_else(|| {
-            anyhow::anyhow!("unknown embedding doc_type '{doc_type}' for doc_id '{doc_id}'")
-        })?;
-        let doc_id_bytes = doc_id.as_bytes();
-        let doc_id_len = u16::try_from(doc_id_bytes.len())
-            .map_err(|_| anyhow::anyhow!("doc_id exceeds maximum length of 65535 bytes"))?;
-
-        record_data.push(doc_type_code);
-        record_data.push(0);
-        record_data.extend_from_slice(&doc_id_len.to_le_bytes());
-        record_data.extend_from_slice(doc_id_bytes);
-        record_data.extend_from_slice(embedding_f16);
-
-        let record_len = 4 + doc_id_bytes.len() + embedding_bytes;
-        current_offset += record_len as u64;
-    }
-
-    let final_path = index_path.join(filename);
-    // Each writer owns its temporary file. Concurrent publications must never
-    // truncate the same temporary inode or alter an already-mapped cache.
     let file = tempfile::Builder::new()
         .prefix(&format!(".{filename}."))
         .suffix(".tmp")
         .tempfile_in(index_path)?;
-    let mut writer = BufWriter::new(file);
+    // Reopening gives the records writer an independent file position. Both
+    // writers buffer sequentially; neither the offset table nor the vectors
+    // need to be retained in memory.
+    let mut record_file = file.reopen()?;
+    record_file.seek(SeekFrom::Start(records_start))?;
+    let mut records = BufWriter::new(record_file);
+    let mut offsets = BufWriter::new(file.as_file());
+    offsets.write_all(&VECTOR_INDEX_MAGIC)?;
+    offsets.write_all(&VECTOR_INDEX_VERSION.to_le_bytes())?;
+    offsets.write_all(&[VECTOR_INDEX_DOC_TYPE_ENCODING, 0])?;
+    offsets.write_all(&dimension.to_le_bytes())?;
+    offsets.write_all(&record_count.to_le_bytes())?;
+    offsets.write_all(&offsets_start.to_le_bytes())?;
+    offsets.write_all(&[0u8; 4])?;
+    offsets.write_all(&generation)?;
 
-    let dimension_u32 = u32::try_from(dimension)
-        .map_err(|_| anyhow::anyhow!("embedding dimension exceeds u32 maximum"))?;
-    writer.write_all(&VECTOR_INDEX_MAGIC)?;
-    writer.write_all(&VECTOR_INDEX_VERSION.to_le_bytes())?;
-    writer.write_all(&[VECTOR_INDEX_DOC_TYPE_ENCODING])?;
-    writer.write_all(&[0u8])?;
-    writer.write_all(&dimension_u32.to_le_bytes())?;
-    writer.write_all(&record_count.to_le_bytes())?;
-    writer.write_all(&offsets_start.to_le_bytes())?;
-    writer.write_all(&[0u8; 4])?;
-    writer.write_all(&generation)?;
-
-    for offset in &offsets {
-        writer.write_all(&offset.to_le_bytes())?;
-    }
-
-    writer.write_all(&record_data)?;
-
-    writer.flush()?;
-    let file = writer.into_inner()?;
+    let file_size = {
+        // The primary key is (doc_id, doc_type, model_id, chunk_index). Walk
+        // its ordered keys and read blobs only for the selected type/slot.
+        // Unary + keeps SQLite from dropping constant key components while
+        // matching ORDER BY, which can otherwise allocate a temporary sorter
+        // for all chunks of a long document. Both parameters are text.
+        let mut stmt = snapshot.prepare(
+            "SELECT doc_id, embedding FROM embeddings INDEXED BY sqlite_autoindex_embeddings_1
+             WHERE +doc_type = ?1 AND +model_id = ?2
+             ORDER BY doc_id, doc_type, model_id, chunk_index",
+        )?;
+        let mut offset = records_start;
+        let mut written = 0;
+        let mut code = 0;
+        while let Some(kind) = decode_doc_type(code) {
+            let mut rows = stmt.query(rusqlite::params![kind, model_id])?;
+            while let Some(row) = rows.next()? {
+                let id = row.get_ref(0)?.as_str()?;
+                let embedding = row.get_ref(1)?.as_blob()?;
+                ensure!(
+                    embedding.len() == embedding_bytes,
+                    "embedding byte length mismatch for doc_id '{id}' (type '{kind}'): expected {embedding_bytes}, got {}",
+                    embedding.len()
+                );
+                let id_len = u16::try_from(id.len())
+                    .map_err(|_| anyhow::anyhow!("doc_id exceeds maximum length of 65535 bytes"))?;
+                offsets.write_all(&offset.to_le_bytes())?;
+                records.write_all(&[code, 0])?;
+                records.write_all(&id_len.to_le_bytes())?;
+                records.write_all(id.as_bytes())?;
+                records.write_all(embedding)?;
+                offset = offset
+                    .checked_add(4 + u64::from(id_len) + u64::try_from(embedding_bytes)?)
+                    .ok_or_else(|| anyhow::anyhow!("vector index exceeds maximum size"))?;
+                written += 1;
+            }
+            code += 1;
+        }
+        ensure!(
+            written == record_count,
+            "unknown document type in embedding slot '{model_id}'"
+        );
+        offset
+    };
+    offsets.flush()?;
+    records.flush()?;
+    drop(offsets);
+    drop(records);
+    snapshot.commit()?;
     file.as_file().sync_all()?;
-    let file_size = file.as_file().metadata()?.len();
-    file.persist(&final_path).map_err(|error| error.error)?;
 
-    #[allow(clippy::cast_possible_truncation)]
+    // Keep generation validation and the atomic rename together. A slow writer
+    // cannot overwrite a newer generation's completed cache.
+    let publication = rusqlite::Transaction::new_unchecked(
+        storage.connection(),
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    ensure!(
+        embedding_generation_tag(storage, &model_id)? == generation,
+        "embedding slot '{model_id}' changed while writing vectors; retry the index write"
+    );
+    file.persist(index_path.join(filename))
+        .map_err(|error| error.error)?;
+    publication.commit()?;
     Ok(WriteVectorIndexStats {
-        record_count: record_count as usize,
+        record_count: usize::try_from(record_count)?,
         file_size,
     })
 }
@@ -1850,6 +1855,51 @@ mod tests {
     }
 
     // Tests for write_vector_index
+    #[test]
+    fn streamed_cache_orders_chunks_and_preserves_the_previous_file_on_error() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(VECTOR_INDEX_FILENAME);
+        storage.store_embedding("é", "tweet", &[1.0, 0.0], None)?;
+        // Physical insertion order must not determine chunk order on disk.
+        storage
+            .connection()
+            .execute("UPDATE embeddings SET chunk_index=1 WHERE doc_id='é'", [])?;
+        storage.store_embedding("é", "tweet", &[0.0, 1.0], None)?;
+        storage.store_embedding("é", "like", &[1.0, 1.0], None)?;
+        let stats = write_vector_index(dir.path(), &storage)?;
+        let bytes = std::fs::read(&path)?;
+        assert_eq!(stats.file_size, u64::try_from(bytes.len())?);
+        assert_eq!(stats.record_count, 3);
+        validate_vector_index_layout(&bytes)?;
+        let record_base = VECTOR_INDEX_HEADER_LEN + 3 * 8;
+        let record_len = 4 + "é".len() + 4;
+        for (index, (code, expected)) in [
+            (0, [0_u8, 0, 0, 60]),
+            (0, [0, 60, 0, 0]),
+            (1, [0, 60, 0, 60]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let offset_pos = VECTOR_INDEX_HEADER_LEN + 8 * index;
+            let offset = usize::try_from(u64::from_le_bytes(
+                bytes[offset_pos..offset_pos + 8].try_into()?,
+            ))?;
+            assert_eq!(offset, record_base + index * record_len);
+            assert_eq!(bytes[offset], code);
+            assert_eq!(
+                &bytes[offset + record_len - 4..offset + record_len],
+                &expected
+            );
+        }
+        storage.store_embedding("z", "bookmark", &[0.0], None)?;
+        assert!(write_vector_index(dir.path(), &storage).is_err());
+        assert_eq!(std::fs::read(&path)?, bytes);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
     #[test]
     #[allow(clippy::cast_precision_loss)]
     fn test_write_vector_index_empty() {
