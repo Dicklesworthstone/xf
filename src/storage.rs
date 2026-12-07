@@ -1906,8 +1906,7 @@ impl Storage {
 
             let mut previous_stmt = tx.prepare(
                 "SELECT id, conversation_id, sender_id, recipient_id, text, created_at,
-                        COALESCE(urls_json, '[]'), COALESCE(media_urls_json, '[]')
-                 FROM direct_messages WHERE id = ?",
+                        urls_json, media_urls_json FROM direct_messages WHERE id = ?",
             )?;
             let mut changed_ids = HashSet::new();
             let mut invalidate = tx.prepare(
@@ -2840,26 +2839,7 @@ impl Storage {
         )?;
 
         let tweets = stmt
-            .query_map(params![query, limit], |row| {
-                Ok(Tweet {
-                    id: row.get(0)?,
-                    created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(1)?),
-                    full_text: row.get(2)?,
-                    source: row.get(3)?,
-                    favorite_count: row.get(4)?,
-                    retweet_count: row.get(5)?,
-                    lang: row.get(6)?,
-                    in_reply_to_status_id: row.get(7)?,
-                    in_reply_to_user_id: row.get(8)?,
-                    in_reply_to_screen_name: row.get(9)?,
-                    is_retweet: row.get::<_, i32>(10)? != 0,
-                    hashtags: serde_json::from_str(&row.get::<_, String>(11)?).unwrap_or_default(),
-                    user_mentions: serde_json::from_str(&row.get::<_, String>(12)?)
-                        .unwrap_or_default(),
-                    urls: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
-                    media: serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default(),
-                })
-            })?
+            .query_map(params![query, limit], Tweet::read)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(tweets)
@@ -3400,26 +3380,7 @@ impl Storage {
             FROM tweets WHERE id = ?
             ",
             params![id],
-            |row| {
-                Ok(Tweet {
-                    id: row.get(0)?,
-                    created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(1)?),
-                    full_text: row.get(2)?,
-                    source: row.get(3)?,
-                    favorite_count: row.get(4)?,
-                    retweet_count: row.get(5)?,
-                    lang: row.get(6)?,
-                    in_reply_to_status_id: row.get(7)?,
-                    in_reply_to_user_id: row.get(8)?,
-                    in_reply_to_screen_name: row.get(9)?,
-                    is_retweet: row.get::<_, i32>(10)? != 0,
-                    hashtags: serde_json::from_str(&row.get::<_, String>(11)?).unwrap_or_default(),
-                    user_mentions: serde_json::from_str(&row.get::<_, String>(12)?)
-                        .unwrap_or_default(),
-                    urls: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
-                    media: serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default(),
-                })
-            },
+            Tweet::read,
         );
 
         match result {
@@ -3459,27 +3420,7 @@ impl Storage {
         let tweets = stmt
             .query_map(
                 params![parent_id, include_parent.then_some(parent_id)],
-                |row| {
-                    Ok(Tweet {
-                        id: row.get(0)?,
-                        created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(1)?),
-                        full_text: row.get(2)?,
-                        source: row.get(3)?,
-                        favorite_count: row.get(4)?,
-                        retweet_count: row.get(5)?,
-                        lang: row.get(6)?,
-                        in_reply_to_status_id: row.get(7)?,
-                        in_reply_to_user_id: row.get(8)?,
-                        in_reply_to_screen_name: row.get(9)?,
-                        is_retweet: row.get::<_, i32>(10)? != 0,
-                        hashtags: serde_json::from_str(&row.get::<_, String>(11)?)
-                            .unwrap_or_default(),
-                        user_mentions: serde_json::from_str(&row.get::<_, String>(12)?)
-                            .unwrap_or_default(),
-                        urls: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
-                        media: serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default(),
-                    })
-                },
+                Tweet::read,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
@@ -3524,26 +3465,7 @@ impl Storage {
         )?;
 
         let tweets = stmt
-            .query_map(params![id], |row| {
-                Ok(Tweet {
-                    id: row.get(0)?,
-                    created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(1)?),
-                    full_text: row.get(2)?,
-                    source: row.get(3)?,
-                    favorite_count: row.get(4)?,
-                    retweet_count: row.get(5)?,
-                    lang: row.get(6)?,
-                    in_reply_to_status_id: row.get(7)?,
-                    in_reply_to_user_id: row.get(8)?,
-                    in_reply_to_screen_name: row.get(9)?,
-                    is_retweet: row.get::<_, i32>(10)? != 0,
-                    hashtags: serde_json::from_str(&row.get::<_, String>(11)?).unwrap_or_default(),
-                    user_mentions: serde_json::from_str(&row.get::<_, String>(12)?)
-                        .unwrap_or_default(),
-                    urls: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
-                    media: serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default(),
-                })
-            })?
+            .query_map(params![id], Tweet::read)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         Ok(tweets)
@@ -5576,6 +5498,47 @@ mod tests {
 
         let results = storage.search_likes("rust", 10).unwrap();
         assert_eq!(results.len(), 0);
+    }
+
+    #[test]
+    fn nullable_legacy_arrays_survive_tweet_lookups_and_dm_search() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let parent = create_test_tweet("old", "legacyword");
+        let mut child = create_test_tweet("reply", "replyword");
+        child.in_reply_to_status_id = Some(parent.id.clone());
+        storage.store_tweets(&[parent, child])?;
+        storage.store_dm_conversations(&[DmConversation {
+            conversation_id: "test_conv".into(),
+            messages: vec![create_test_dm("message", "legacyword")],
+        }])?;
+        storage.conn.execute_batch(
+            "UPDATE tweets SET hashtags_json = NULL, mentions_json = NULL,
+                 urls_json = NULL, media_json = NULL, created_at = 'invalid' WHERE id = 'old';
+             UPDATE tweets SET hashtags_json = '[\"valid\"]', media_json = 'malformed' WHERE id = 'reply';
+             UPDATE direct_messages SET urls_json = NULL, media_urls_json = NULL;",
+        )?;
+        let assert_old = |tweet: &Tweet| {
+            assert_eq!(tweet.id, "old");
+            assert_eq!(tweet.created_at, epoch_utc());
+            assert!(tweet.hashtags.is_empty() && tweet.user_mentions.is_empty());
+            assert!(tweet.urls.is_empty() && tweet.media.is_empty());
+        };
+        assert_old(&storage.get_tweet("old")?.unwrap());
+        assert_old(&storage.search_tweets("legacyword", 5)?[0]);
+        assert_old(&storage.get_tweet_with_replies("old")?[0]);
+        let thread = storage.get_tweet_thread("reply")?;
+        assert_old(thread.iter().find(|tweet| tweet.id == "old").unwrap());
+        let replies = storage.get_tweet_replies("old")?;
+        assert_eq!(replies[0].hashtags, ["valid"]);
+        assert!(replies[0].media.is_empty());
+        let messages = storage.search_dms("legacyword", 5)?;
+        assert_eq!(messages[0].id, "message");
+        assert!(messages[0].urls.is_empty() && messages[0].media_urls.is_empty());
+
+        // A SQL BLOB is still a type error, distinct from missing or malformed JSON text.
+        storage.conn.execute("UPDATE tweets SET urls_json = X'00' WHERE id = 'old'", [])?;
+        assert!(storage.get_tweet("old").is_err());
+        Ok(())
     }
 
     #[test]

@@ -262,6 +262,28 @@ fn doctor_rebuilds_a_missing_index_from_all_retained_document_types() -> Result<
         tweet_id: "saved".into(),
         full_text: Some("retainedbookmark".into()),
     }])?;
+    // Old archives can have SQL NULL instead of the serialized empty arrays.
+    storage.connection().execute_batch(
+        "UPDATE tweets SET hashtags_json = NULL, mentions_json = NULL, urls_json = NULL, media_json = NULL;
+         UPDATE direct_messages SET urls_json = NULL, media_urls_json = NULL;",
+    )?;
+    let exported = fallback_command(&db, &index)
+        .args(["export", "all", "--limit", "1"])
+        .output()?;
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let archive: Value = serde_json::from_slice(&exported.stdout)?;
+    assert_eq!(archive["tweets"][0]["id"], "tweet");
+    for field in ["hashtags", "user_mentions", "urls", "media"] {
+        assert_eq!(archive["tweets"][0][field], serde_json::json!([]));
+    }
+    for field in ["urls", "media_urls"] {
+        assert_eq!(archive["dms"][0][field], serde_json::json!([]));
+    }
+
     let generation = storage.lexical_generation()?;
     let expected = result_keys(storage.search_fts("", None, 600)?);
     assert_eq!(expected.len(), 517);

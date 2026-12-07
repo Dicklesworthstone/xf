@@ -68,6 +68,19 @@ impl Storage {
     }
 }
 
+// Older rows may omit these optional archive arrays entirely. Invalid JSON
+// text retains the historical empty-array fallback; SQL type errors propagate.
+fn read_array<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Vec<T>> {
+    let json: Option<String> = row.get(column)?;
+    Ok(json
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default())
+}
+
 impl ArchiveRecord for Tweet {
     const LIST_QUERY: &'static str = r"SELECT id, created_at, full_text, source, favorite_count, retweet_count,
                    lang, in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
@@ -87,10 +100,10 @@ impl ArchiveRecord for Tweet {
             in_reply_to_user_id: row.get(8)?,
             in_reply_to_screen_name: row.get(9)?,
             is_retweet: row.get::<_, i32>(10)? != 0,
-            hashtags: serde_json::from_str(&row.get::<_, String>(11)?).unwrap_or_default(),
-            user_mentions: serde_json::from_str(&row.get::<_, String>(12)?).unwrap_or_default(),
-            urls: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
-            media: serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default(),
+            hashtags: read_array(row, 11)?,
+            user_mentions: read_array(row, 12)?,
+            urls: read_array(row, 13)?,
+            media: read_array(row, 14)?,
         })
     }
 }
@@ -120,8 +133,8 @@ impl ArchiveRecord for DirectMessage {
             recipient_id: row.get(3)?,
             text: row.get(4)?,
             created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(5)?),
-            urls: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or_default(),
-            media_urls: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
+            urls: read_array(row, 6)?,
+            media_urls: read_array(row, 7)?,
         })
     }
 }
