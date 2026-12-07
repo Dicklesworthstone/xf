@@ -3482,13 +3482,13 @@ async fn test_embed_dims_equals_native_succeeds() {
     tracing::info!("dims=native (384) correctly returns full embeddings");
 }
 
-/// Test that non-MRL embedder rejects truncation to different dimension.
-///
-/// The hash embedder does not support MRL. Requesting dims != native should
-/// return an INVALID_REQUEST error.
+/// Compare a dimensioned daemon request with vectors used by the local indexer.
 #[tokio::test]
 #[serial]
-async fn test_embed_non_mrl_rejects_truncation() {
+async fn test_daemon_hash_matches_local_at_indexed_width() {
+    use xf::embedder::Embedder;
+    use xf::hash_embedder::HashEmbedder;
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter("xf=debug,daemon_e2e=debug")
         .try_init();
@@ -3496,20 +3496,17 @@ async fn test_embed_non_mrl_rejects_truncation() {
     let daemon = DaemonProcess::spawn().await.expect("spawn daemon");
     let mut client = DaemonClient::with_socket_path(daemon.socket_path.clone());
 
-    // Hash embedder is 384 dims, doesn't support MRL
-    // Requesting 128 should fail with INVALID_REQUEST
-    let result = client.embed(&["test text"], Some("hash"), Some(128)).await;
-
-    assert!(
-        result.is_err(),
-        "non-MRL embedder should reject dimension truncation"
-    );
-
-    let err_str = result.unwrap_err().to_string();
-    tracing::info!(
-        error = err_str.as_str(),
-        "non-MRL embedder correctly rejects truncation"
-    );
+    let texts = ["broadband satellite telemetry", "annual earnings forecast"];
+    for width in [128, 1024] {
+        let vectors = client
+            .embed(&texts, Some("hash"), Some(width))
+            .await
+            .expect("daemon should serve the indexed hash width");
+        assert_eq!(
+            vectors,
+            HashEmbedder::new(width).embed_batch(&texts).unwrap()
+        );
+    }
 }
 
 /// Test dimension truncation via raw protocol.
@@ -3572,15 +3569,12 @@ async fn test_dims_parameter_protocol_roundtrip() {
     }
 }
 
-/// Test that non-MRL truncation error includes model name.
-///
-/// Verifies the error response contains useful information about
-/// which model doesn't support MRL.
+/// Unsupported hash widths receive a protocol error identifying the bad width.
 #[tokio::test]
 #[serial]
 #[cfg(unix)]
 #[allow(clippy::cast_possible_truncation)]
-async fn test_non_mrl_truncation_error_message() {
+async fn test_unsupported_hash_width_error_message() {
     use tokio::net::UnixStream;
 
     let _ = tracing_subscriber::fmt()
@@ -3593,11 +3587,10 @@ async fn test_non_mrl_truncation_error_message() {
         .await
         .expect("connect to socket");
 
-    // Request truncation on non-MRL embedder
     let request = Request::Embed {
         texts: vec!["test".to_string()],
         model: "hash".to_string(),
-        dims: Some(128), // Not native, hash doesn't support MRL
+        dims: Some(127),
     };
 
     let envelope = Envelope::from_request(201, &request).expect("create envelope");
@@ -3619,29 +3612,20 @@ async fn test_non_mrl_truncation_error_message() {
 
     match response {
         Response::Error { code, message } => {
-            assert_eq!(
-                code,
-                error_codes::INVALID_REQUEST,
-                "should return INVALID_REQUEST for non-MRL truncation"
-            );
+            assert_eq!(code, error_codes::INVALID_REQUEST);
             assert!(
-                message.contains("MRL") || message.contains("truncation"),
-                "error message should mention MRL: {message}"
-            );
-            tracing::info!(
-                code,
-                message = message.as_str(),
-                "non-MRL truncation error message verified"
+                message.contains("127"),
+                "missing requested width: {message}"
             );
         }
         _ => panic!("expected Error response, got {response:?}"),
     }
 }
 
-/// Test that daemon remains functional after MRL truncation errors.
+/// Test that the daemon remains functional after rejecting unsupported widths.
 #[tokio::test]
 #[serial]
-async fn test_daemon_healthy_after_mrl_errors() {
+async fn test_daemon_healthy_after_dimension_errors() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("xf=debug,daemon_e2e=debug")
         .try_init();
@@ -3649,9 +3633,13 @@ async fn test_daemon_healthy_after_mrl_errors() {
     let daemon = DaemonProcess::spawn().await.expect("spawn daemon");
     let mut client = DaemonClient::with_socket_path(daemon.socket_path.clone());
 
-    // Trigger MRL errors with non-MRL embedder
-    for dims in [64, 128, 256, 512] {
-        let _ = client.embed(&["test"], Some("hash"), Some(dims)).await;
+    for dims in [0, 127] {
+        assert!(
+            client
+                .embed(&["test"], Some("hash"), Some(dims))
+                .await
+                .is_err()
+        );
     }
 
     // Daemon should still be healthy and serving valid requests

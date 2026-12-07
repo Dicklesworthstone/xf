@@ -873,39 +873,7 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
                     }
                 };
                 let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-                let embeddings = match embedder.embed_batch(&text_refs) {
-                    Ok(embeddings) => embeddings,
-                    Err(error) => {
-                        return Response::error(error_codes::EMBEDDING_FAILED, error.to_string());
-                    }
-                };
-
-                if let Some(target_dim) = dims {
-                    if target_dim == embedder.dimension() {
-                        Response::Embeddings {
-                            vectors: embeddings,
-                        }
-                    } else if embedder.supports_mrl() {
-                        match embedder.truncate_batch(&embeddings, target_dim) {
-                            Ok(vectors) => Response::Embeddings { vectors },
-                            Err(error) => {
-                                Response::error(error_codes::EMBEDDING_FAILED, error.to_string())
-                            }
-                        }
-                    } else {
-                        Response::error(
-                            error_codes::INVALID_REQUEST,
-                            format!(
-                                "model {} does not support MRL truncation",
-                                embedder.model_name()
-                            ),
-                        )
-                    }
-                } else {
-                    Response::Embeddings {
-                        vectors: embeddings,
-                    }
-                }
+                embed_at_width(embedder.as_ref(), &text_refs, dims)
             })
             .await
         }
@@ -1041,6 +1009,42 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
                 cancelled_count: cancelled,
             }
         }
+    }
+}
+
+fn embed_at_width(
+    model: &dyn crate::embedder::Embedder,
+    texts: &[&str],
+    dims: Option<usize>,
+) -> Response {
+    use crate::embedder::Embedder;
+
+    let width = dims.unwrap_or_else(|| model.dimension());
+    let embeddings = if width == model.dimension() {
+        model.embed_batch(texts)
+    } else if model.model_name() == crate::model_registry::EMBEDDER_HASH_FNV1A_384 {
+        // The hash bucket depends on the output width. Hash directly into the
+        // same buckets used at index time, including widths above the default.
+        if let Err(error) = crate::validate_index_dimensions(width) {
+            return Response::error(error_codes::INVALID_REQUEST, error.to_string());
+        }
+        crate::hash_embedder::HashEmbedder::new(width).embed_batch(texts)
+    } else if model.supports_mrl() && (1..model.dimension()).contains(&width) {
+        model
+            .embed_batch(texts)
+            .and_then(|vectors| model.truncate_batch(&vectors, width))
+    } else {
+        return Response::error(
+            error_codes::INVALID_REQUEST,
+            format!(
+                "model {} does not support {width} dimensions",
+                model.model_name()
+            ),
+        );
+    };
+    match embeddings {
+        Ok(vectors) => Response::Embeddings { vectors },
+        Err(error) => Response::error(error_codes::EMBEDDING_FAILED, error.to_string()),
     }
 }
 
@@ -1678,6 +1682,49 @@ mod tests {
             }
             _ => panic!("expected Embeddings response"),
         }
+    }
+
+    #[tokio::test]
+    async fn daemon_hash_queries_match_the_indexer_at_every_supported_width() -> anyhow::Result<()> {
+        use crate::model_registry::{EmbedderConfig, ModelRegistry};
+
+        let state = Arc::new(Mutex::new(DaemonState::new(1)));
+        let texts = ["orbital telescope spectroscopy", "world cup football"];
+        for width in [128, 256, 384, 512, 768, 1024] {
+            let mut config = EmbedderConfig::new("hash");
+            config.dimensions = Some(width);
+            let expected = ModelRegistry::new()
+                .embedder(&config)?
+                .embed_queries(&texts)?;
+            let response = handle_request(
+                Request::Embed {
+                    model: "fnv1a".into(),
+                    texts: texts.iter().map(ToString::to_string).collect(),
+                    dims: Some(width),
+                },
+                &state,
+            )
+            .await;
+            let Response::Embeddings { vectors } = response else {
+                anyhow::bail!("expected hash embeddings at width {width}, got {response:?}");
+            };
+            assert_eq!(vectors, expected, "hash bucket mismatch at width {width}");
+        }
+        for width in [0, usize::MAX] {
+            let response = handle_request(
+                Request::Embed {
+                    model: "hash".into(),
+                    texts: vec![texts[0].into()],
+                    dims: Some(width),
+                },
+                &state,
+            )
+            .await;
+            assert!(
+                matches!(response, Response::Error { code, .. } if code == error_codes::INVALID_REQUEST)
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
