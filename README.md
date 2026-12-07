@@ -658,9 +658,12 @@ Start the interactive REPL with history, tab completion, mode switching (`:mode`
 xf shell
 ```
 
+Switch to `:mode two-tier` to preview fast results while the quality tier refines the ranking. The shell reads `semantic.two_tier` settings at startup. Optional quality timeouts or failures retain the fast ranking. The preview is omitted from command pipelines and redirected output.
+
 Refine the cached results by text, type, inclusive date bounds, or reply status. These filters use the same date and reply rules as `xf search`; undated likes and bookmarks are excluded when a date bound is supplied.
 
 ```text
+:mode two-tier
 search rust
 refine --types tweet,dm --since "last month" --no-replies
 more
@@ -669,6 +672,8 @@ search async | refine "rust | async" --types tweet | export jsonl
 ```
 
 Quoted text can contain spaces and literal pipes. A failed refinement leaves the cached results and selection intact. New searches refresh the keyword index before retrieving or hydrating results. If the index is missing or unreadable, the shell searches SQLite and picks up the repaired index on a later query, including configured typo tolerance.
+
+The shell retains the complete final ranking, including matches beyond the first page. `more`, `refine`, `export`, and numbered references use that snapshot; background quality work cannot reorder it after the search returns.
 
 Use `context 3` to read the full archived DM conversation or tweet thread for result 3 in chronological order. The `>` marker identifies the selected result. After `show 3`, `context` opens the same conversation or thread. Use `more` to continue paging through the search results.
 

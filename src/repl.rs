@@ -15,7 +15,7 @@ use rustyline::validate::Validator;
 use rustyline::{CompletionType, Config, EditMode, Editor, Helper};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use tracing::{debug, info, trace, warn};
 
@@ -40,6 +40,8 @@ pub enum SearchMode {
     Lexical,
     /// Semantic search only (vector similarity)
     Semantic,
+    /// Fast semantic results followed by optional quality refinement
+    TwoTier,
 }
 
 impl std::fmt::Display for SearchMode {
@@ -48,6 +50,7 @@ impl std::fmt::Display for SearchMode {
             Self::Hybrid => write!(f, "hybrid"),
             Self::Lexical => write!(f, "lexical"),
             Self::Semantic => write!(f, "semantic"),
+            Self::TwoTier => write!(f, "two-tier"),
         }
     }
 }
@@ -60,8 +63,9 @@ impl std::str::FromStr for SearchMode {
             "hybrid" | "h" => Ok(Self::Hybrid),
             "lexical" | "l" | "lex" => Ok(Self::Lexical),
             "semantic" | "s" | "sem" => Ok(Self::Semantic),
+            "two-tier" | "twotier" | "two_tier" | "progressive" | "2tier" => Ok(Self::TwoTier),
             _ => Err(format!(
-                "Unknown search mode: '{s}'. Use 'hybrid', 'lexical', or 'semantic'."
+                "Unknown search mode: '{s}'. Use 'hybrid', 'lexical', 'semantic', or 'two-tier'."
             )),
         }
     }
@@ -360,7 +364,7 @@ pub fn render_repl_help(output: &Output) {
     if !output.is_styled() {
         println!("REPL Commands:");
         println!("  :help       - Show this help");
-        println!("  :mode MODE  - Switch mode (hybrid|lexical|semantic)");
+        println!("  :mode MODE  - Switch mode (hybrid|lexical|semantic|two-tier)");
         println!("  :history    - Show search history");
         println!("  :status     - Show archive and index status");
         println!("  :clear      - Clear screen");
@@ -395,7 +399,7 @@ pub fn render_repl_help(output: &Output) {
             (":help", "Show this help message"),
             (
                 ":mode <mode>",
-                "Switch search mode (hybrid|lexical|semantic)",
+                "Switch search mode (hybrid|lexical|semantic|two-tier)",
             ),
             ("context [n]", "Read a DM conversation or tweet thread"),
             (":history", "Show search history"),
@@ -425,7 +429,7 @@ pub fn render_repl_help(output: &Output) {
             (":help", "Show this help message"),
             (
                 ":mode <mode>",
-                "Switch search mode (hybrid|lexical|semantic)",
+                "Switch search mode (hybrid|lexical|semantic|two-tier)",
             ),
             ("context [n]", "Read a DM conversation or tweet thread"),
             (":history", "Show search history"),
@@ -490,6 +494,10 @@ pub struct ReplSession {
     prefer_daemon: bool,
     fuzzy: bool,
     semantic_identity: Option<(String, Option<String>)>,
+    two_tier_config: crate::config::TwoTierConfig,
+    quality_refiner: crate::quality_deadline::QualityRefiner,
+    quality_cache: std::sync::Arc<std::sync::Mutex<crate::embedder_resolution::QualityQueryCache>>,
+    in_pipeline: bool,
     search_mode: SearchMode,
     type_filter: Option<crate::search::DocType>,
     history_entries: Vec<HistoryEntry>,
@@ -767,6 +775,8 @@ const LIST_TARGETS: &[&str] = &[
 /// Export formats for completion.
 const EXPORT_FORMATS: &[&str] = &["json", "jsonl", "csv", "toon"];
 
+const SEARCH_MODES: &[&str] = &["hybrid", "lexical", "semantic", "two-tier"];
+
 /// Tab completion helper for xf REPL.
 #[derive(Default)]
 struct XfCompleter;
@@ -847,16 +857,18 @@ impl XfCompleter {
         match command {
             "list" | "l" if args.is_empty() => self.complete_list_targets(""),
             "export" | "e" if args.is_empty() => self.complete_export_formats(""),
+            "mode" | ":mode" if args.is_empty() => self.complete_search_modes(""),
             "help" | "h" | "?" if args.is_empty() => self.complete_help_topics(""),
             _ => Vec::new(),
         }
     }
 
     /// Complete a partial token based on command context.
-    fn complete_partial(&self, command: &str, partial: &str, _prior_args: &[&str]) -> Vec<Pair> {
+    fn complete_partial(&self, command: &str, partial: &str, prior_args: &[&str]) -> Vec<Pair> {
         match command {
             "list" | "l" => self.complete_list_targets(partial),
             "export" | "e" => self.complete_export_formats(partial),
+            "mode" | ":mode" if prior_args.is_empty() => self.complete_search_modes(partial),
             "help" | "h" | "?" => self.complete_help_topics(partial),
             _ => Vec::new(),
         }
@@ -890,6 +902,20 @@ impl XfCompleter {
             .map(|f| Pair {
                 display: (*f).to_string(),
                 replacement: (*f).to_string(),
+            })
+            .collect()
+    }
+
+    /// Complete search modes.
+    #[allow(clippy::unused_self)]
+    fn complete_search_modes(&self, prefix: &str) -> Vec<Pair> {
+        let prefix_lower = prefix.to_lowercase();
+        SEARCH_MODES
+            .iter()
+            .filter(|mode| mode.starts_with(&prefix_lower))
+            .map(|mode| Pair {
+                display: (*mode).to_string(),
+                replacement: (*mode).to_string(),
             })
             .collect()
     }
@@ -1010,6 +1036,10 @@ pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConf
         prefer_daemon: config.semantic.daemon,
         fuzzy: config.search.fuzzy,
         semantic_identity: None,
+        two_tier_config: config.semantic.two_tier,
+        quality_refiner: crate::quality_deadline::QualityRefiner::default(),
+        quality_cache: std::sync::Arc::default(),
+        in_pipeline: false,
         search_mode: SearchMode::Hybrid,
         type_filter: None,
         history_entries: Vec::new(),
@@ -1113,23 +1143,27 @@ impl ReplSession {
     /// Execute a command line, handling pipes and variable substitution.
     fn execute(&mut self, input: &str) -> Result<bool> {
         let pipe_segments = split_pipeline(input)?;
+        let previous_pipeline = self.in_pipeline;
+        self.in_pipeline |= pipe_segments.iter().filter(|part| !part.is_empty()).count() > 1;
+        let result = (|| {
+            for segment in pipe_segments {
+                if segment.is_empty() {
+                    continue;
+                }
 
-        for segment in pipe_segments {
-            if segment.is_empty() {
-                continue;
+                // Substitute variables in the segment
+                let substituted = self.substitute_vars(segment);
+                debug!(original = %segment, substituted = %substituted, "Variable substitution");
+
+                // Parse and execute
+                if !self.execute_single(&substituted)? {
+                    return Ok(false);
+                }
             }
-
-            // Substitute variables in the segment
-            let substituted = self.substitute_vars(segment);
-            debug!(original = %segment, substituted = %substituted, "Variable substitution");
-
-            // Parse and execute
-            if !self.execute_single(&substituted)? {
-                return Ok(false);
-            }
-        }
-
-        Ok(true)
+            Ok(true)
+        })();
+        self.in_pipeline = previous_pipeline;
+        result
     }
 
     /// Execute a single command (after variable substitution).
@@ -1328,6 +1362,34 @@ impl ReplSession {
     }
 
     fn run_search(&mut self, query: &str) -> Result<()> {
+        let show_initial = std::io::stdout().is_terminal() && !self.in_pipeline;
+        self.run_search_with_initial(query, |page| {
+            if show_initial {
+                println!("{}", "Fast results — refining with quality…".dimmed());
+                print_results(page, 0, page.len());
+                std::io::stdout()
+                    .flush()
+                    .context("Flush initial search results")?;
+            }
+            Ok(())
+        })?;
+        println!(
+            "{} {}",
+            format_number_usize(self.last_results.len()).bold(),
+            "results".dimmed()
+        );
+        print_results(&self.last_results, 0, self.page_size);
+        Ok(())
+    }
+
+    /// Publish one complete snapshot after refinement. The preview is only an
+    /// observer: numbered selections, pagination, export, and history always
+    /// refer to the final or fallback ranking.
+    fn run_search_with_initial(
+        &mut self,
+        query: &str,
+        on_initial: impl FnOnce(&[SearchResult]) -> Result<()>,
+    ) -> Result<()> {
         // Capture the source before checking the index so a concurrent import
         // cannot publish a snapshot assembled from different archive versions.
         let source_generation = self.storage.lexical_generation()?;
@@ -1341,7 +1403,7 @@ impl ReplSession {
         // documents. Refinement, export, and numbered references use this same
         // snapshot, including matches beyond the first displayed page.
         let lexical_results = match self.search_mode {
-            SearchMode::Lexical | SearchMode::Hybrid => {
+            SearchMode::Lexical | SearchMode::Hybrid | SearchMode::TwoTier => {
                 if let Some(engine) = self.search.as_ref().filter(|_| index_current) {
                     let limit = usize::try_from(engine.doc_count())
                         .context("Too many indexed documents for this platform")?;
@@ -1362,6 +1424,14 @@ impl ReplSession {
                 doc_types_slice,
                 lexical_results,
                 index_current,
+            )?,
+            SearchMode::TwoTier => self.execute_two_tier(
+                query,
+                doc_types_slice,
+                lexical_results,
+                index_current,
+                &source_generation,
+                on_initial,
             )?,
         };
 
@@ -1386,12 +1456,6 @@ impl ReplSession {
         self.last_selected = None; // Reset: new search invalidates previous selection
         self.prompt_context = PromptContext::WithResults(count);
 
-        println!(
-            "{} {}",
-            format_number_usize(count).bold(),
-            "results".dimmed()
-        );
-        print_results(&self.last_results, 0, self.page_size);
         Ok(())
     }
 
@@ -1435,7 +1499,19 @@ impl ReplSession {
     }
 
     fn ensure_semantic_resources(&mut self) -> Result<()> {
-        let identity = self.current_semantic_identity()?;
+        let model_id = self.storage.primary_embedding_model_id()?;
+        self.ensure_semantic_resources_for_slot(&model_id, None)
+    }
+
+    fn ensure_semantic_resources_for_slot(
+        &mut self,
+        model_id: &str,
+        configured_model: Option<&str>,
+    ) -> Result<()> {
+        let identity = (
+            model_id.to_string(),
+            self.storage.get_embedding_generation(model_id)?,
+        );
         if self.vector_index.is_none()
             || self.embedder.is_none()
             || self.semantic_identity.as_ref() != Some(&identity)
@@ -1453,12 +1529,12 @@ impl ReplSession {
             let config = crate::embedder_resolution::tier_query_config(
                 &self.storage,
                 model_id,
-                None,
+                configured_model,
                 None,
                 loaded.dimension(),
             )?;
             anyhow::ensure!(
-                self.current_semantic_identity()? == identity,
+                self.storage.get_embedding_generation(model_id)? == identity.1,
                 "Embeddings changed while loading; retry the search"
             );
             debug!(model_id, embedder = %config.model, "Resolved REPL query embedder");
@@ -1510,7 +1586,9 @@ impl ReplSession {
                     });
                     vector_index.search_top_k(&query_vec, vector_index.len(), type_strs.as_deref())
                 }
-                Err(err) if self.search_mode == SearchMode::Hybrid => {
+                Err(err)
+                    if matches!(self.search_mode, SearchMode::Hybrid | SearchMode::TwoTier) =>
+                {
                     warn!("Semantic query embedding unavailable ({err}); using lexical results");
                     Vec::new()
                 }
@@ -1542,34 +1620,227 @@ impl ReplSession {
         }
 
         let result_limit = lexical_results.len().saturating_add(semantic_hits.len());
-        let fused = crate::hybrid::rrf_fuse(&lexical_results, &semantic_hits, result_limit, 0);
-        let missing_lookups: Vec<_> = fused
-            .iter()
-            .filter(|hit| hit.lexical_rank.is_none())
-            .map(|h| crate::search::DocLookup::with_type(h.doc_id, h.doc_type))
-            .collect();
-        let mut fetched = self
-            .hydrate_search_results(&missing_lookups, index_current)?
-            .into_iter();
-        // Keep only ranks and scores before moving the owned lexical rows;
-        // retaining the full snapshot must not clone every matched body.
-        let ranked: Vec<_> = fused
-            .into_iter()
-            .map(|hit| (hit.lexical_rank, hit.score))
-            .collect();
-        let mut lexical_rows: Vec<_> = lexical_results.into_iter().map(Some).collect();
-        let mut out = Vec::with_capacity(ranked.len());
-        for (lexical_rank, score) in ranked {
-            let result = lexical_rank.map_or_else(
-                || fetched.next().flatten(),
-                |rank| lexical_rows[rank].take(),
+        crate::hybrid::fuse_and_hydrate(
+            Cow::Owned(lexical_results),
+            &semantic_hits,
+            result_limit,
+            |lookups| self.hydrate_search_results(lookups, index_current),
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_two_tier(
+        &mut self,
+        query: &str,
+        doc_types_slice: Option<&[crate::search::DocType]>,
+        lexical_results: Vec<SearchResult>,
+        index_current: bool,
+        source_generation: &Option<String>,
+        on_initial: impl FnOnce(&[SearchResult]) -> Result<()>,
+    ) -> Result<Vec<SearchResult>> {
+        use crate::quality_deadline::{QualityOutcome, QualityPolicy};
+
+        let blend = self.two_tier_config.blend_factor;
+        anyhow::ensure!(
+            blend.is_finite() && (0.0..=1.0).contains(&blend),
+            "Two-tier blend must be between 0 and 1"
+        );
+        let fast_count = self.storage.embedding_count_for_model("fast")?;
+        let quality_count = self.storage.embedding_count_for_model("quality")?;
+        if fast_count == 0 && quality_count == 0 && blend > 0.0 && blend < 1.0 {
+            return self.execute_semantic_or_hybrid(
+                query,
+                doc_types_slice,
+                lexical_results,
+                index_current,
             );
-            if let Some(mut result) = result {
-                result.score = score;
-                out.push(result);
+        }
+        anyhow::ensure!(
+            blend > 0.0 || fast_count > 0,
+            "No fast embeddings found. Run 'xf index <archive> --semantic --two-tier' first"
+        );
+        anyhow::ensure!(
+            blend < 1.0 || quality_count > 0,
+            "No quality embeddings found. Run 'xf index <archive> --semantic --two-tier' first"
+        );
+        let canonical_query = crate::canonicalize::canonicalize_for_embedding(query);
+        if canonical_query.is_empty() {
+            return Ok(lexical_results);
+        }
+        let type_strs: Option<Vec<&'static str>> = doc_types_slice.map(|types| {
+            types
+                .iter()
+                .copied()
+                .map(crate::search::DocType::as_str)
+                .collect()
+        });
+        let mut fast_hits = Vec::new();
+        let mut fast_generation = None;
+        if blend < 1.0 && fast_count > 0 {
+            let fast_model = self.two_tier_config.fast_model.clone();
+            let retrieved = (|| -> Result<_> {
+                self.ensure_semantic_resources_for_slot("fast", fast_model.as_deref())?;
+                let generation = self.storage.get_embedding_generation("fast")?;
+                let embedder = self
+                    .embedder
+                    .as_mut()
+                    .context("Fast query embedder unavailable")?;
+                let index = self
+                    .vector_index
+                    .as_ref()
+                    .context("Fast vector index unavailable")?;
+                let query_vec = embedder.embed(&canonical_query, self.prefer_daemon, false)?;
+                let hits = index.search_top_k(&query_vec, index.len(), type_strs.as_deref());
+                anyhow::ensure!(
+                    self.semantic_identity.as_ref()
+                        == Some(&("fast".to_string(), generation.clone())),
+                    "Fast embeddings changed while loading; retry the search"
+                );
+                Ok((generation, hits))
+            })();
+            match retrieved {
+                Ok((generation, hits)) => {
+                    fast_generation = Some(generation);
+                    fast_hits = hits;
+                }
+                Err(error) if blend > 0.0 && quality_count > 0 => {
+                    warn!("Fast query unavailable ({error:#}); requiring quality results");
+                }
+                Err(error) => return Err(error.context("Fast query embedding failed")),
             }
         }
-        Ok(out)
+        let initial_page = crate::hybrid::fuse_and_hydrate(
+            Cow::Borrowed(&lexical_results),
+            &fast_hits,
+            self.page_size,
+            |lookups| self.hydrate_search_results(lookups, index_current),
+        )?;
+        let can_fall_back = fast_generation.is_some() && !initial_page.is_empty();
+        let mut used_quality_generation = None;
+        let semantic_hits = if blend <= 0.0 {
+            fast_hits
+        } else if quality_count == 0 {
+            anyhow::ensure!(
+                can_fall_back,
+                "No usable fast results or quality embeddings found"
+            );
+            eprintln!("Quality embeddings unavailable; keeping fast results.");
+            fast_hits
+        } else {
+            let quality_generation = self.storage.get_embedding_generation("quality")?;
+            let candidates =
+                usize::try_from(quality_count).context("Invalid quality embedding count")?;
+            let db_path = self
+                .storage
+                .connection()
+                .path()
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from);
+            let request = db_path.map(|db_path| crate::embedder_resolution::QualityQuery {
+                db_path,
+                index_path: self.index_path.clone(),
+                query: canonical_query,
+                model: self.two_tier_config.quality_model.clone(),
+                shared_model: None,
+                dimensions: None,
+                doc_types: type_strs,
+                candidates,
+                prefer_daemon: self.prefer_daemon,
+                require_daemon: false,
+                generation: quality_generation.clone(),
+            });
+            let policy = if can_fall_back && blend < 1.0 {
+                QualityPolicy::Optional {
+                    timeout: std::time::Duration::from_millis(
+                        self.two_tier_config.quality_timeout_ms,
+                    ),
+                    fallback_on_error: true,
+                }
+            } else {
+                QualityPolicy::Required
+            };
+            let quality_cache = std::sync::Arc::clone(&self.quality_cache);
+            let outcome = self.quality_refiner.refine(
+                policy,
+                move || {
+                    let request = request
+                        .context("Quality refinement requires a file-backed archive database")?;
+                    let mut cache = quality_cache.lock().map_err(|_| {
+                        anyhow::anyhow!("Quality resource cache unavailable after a worker failure")
+                    })?;
+                    request.run_with_cache(&mut cache)
+                },
+                || {
+                    self.ensure_two_tier_snapshot_current(
+                        source_generation,
+                        fast_generation.as_ref(),
+                        None,
+                    )?;
+                    on_initial(&initial_page)
+                },
+            )?;
+            match outcome {
+                QualityOutcome::Ready(mut quality_hits) => {
+                    used_quality_generation = Some(quality_generation);
+                    if fast_generation.is_some() && blend < 1.0 {
+                        crate::hybrid::min_max_normalize(&mut fast_hits);
+                        crate::hybrid::min_max_normalize(&mut quality_hits);
+                        crate::hybrid::blend_two_tier(&fast_hits, &quality_hits, blend)
+                    } else {
+                        quality_hits
+                    }
+                }
+                QualityOutcome::Disabled => fast_hits,
+                QualityOutcome::TimedOut => {
+                    eprintln!("Quality refinement timed out; keeping fast results.");
+                    fast_hits
+                }
+                QualityOutcome::Busy => {
+                    eprintln!(
+                        "Previous quality refinement is still running; keeping fast results."
+                    );
+                    fast_hits
+                }
+                QualityOutcome::Unavailable(error) => {
+                    eprintln!("Quality refinement unavailable ({error}); keeping fast results.");
+                    fast_hits
+                }
+            }
+        };
+        let result_limit = lexical_results.len().saturating_add(semantic_hits.len());
+        let results = crate::hybrid::fuse_and_hydrate(
+            Cow::Owned(lexical_results),
+            &semantic_hits,
+            result_limit,
+            |lookups| self.hydrate_search_results(lookups, index_current),
+        )?;
+        self.ensure_two_tier_snapshot_current(
+            source_generation,
+            fast_generation.as_ref(),
+            used_quality_generation.as_ref(),
+        )?;
+        Ok(results)
+    }
+
+    fn ensure_two_tier_snapshot_current(
+        &self,
+        source_generation: &Option<String>,
+        fast_generation: Option<&Option<String>>,
+        quality_generation: Option<&Option<String>>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.storage.lexical_generation()? == *source_generation,
+            "Archive changed during the search; retry with the current archive"
+        );
+        for (slot, generation) in [("fast", fast_generation), ("quality", quality_generation)] {
+            if let Some(generation) = generation {
+                anyhow::ensure!(
+                    self.storage.get_embedding_generation(slot)? == *generation,
+                    "{slot} embeddings changed during the search; retry with the current model"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn hydrate_search_results(
@@ -2219,10 +2490,9 @@ fn parse_command(input: &str) -> Result<Command> {
             Ok(Command::Set { name, value })
         }
         "mode" | ":mode" => {
-            let mode_str = parts
-                .get(1)
-                .copied()
-                .ok_or_else(|| anyhow::anyhow!("Usage: :mode <hybrid|lexical|semantic>"))?;
+            let mode_str = parts.get(1).copied().ok_or_else(|| {
+                anyhow::anyhow!("Usage: :mode <hybrid|lexical|semantic|two-tier>")
+            })?;
             let mode = mode_str
                 .parse::<SearchMode>()
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -3126,6 +3396,26 @@ mod tests {
     }
 
     #[test]
+    fn test_complete_two_tier_mode() {
+        let completer = XfCompleter;
+        for input in ["mode ", ":mode "] {
+            let completions = completer.get_completions(input, input.len());
+            assert_eq!(completions.len(), 4);
+            assert!(
+                completions
+                    .iter()
+                    .any(|pair| pair.replacement == "two-tier")
+            );
+        }
+        let input = ":mode tw";
+        let completions = completer.get_completions(input, input.len());
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].replacement, "two-tier");
+        let input = ":mode two-tier extra";
+        assert!(completer.get_completions(input, input.len()).is_empty());
+    }
+
+    #[test]
     fn test_complete_help_topics() {
         let completer = XfCompleter;
         let completions = completer.get_completions("help ", 5);
@@ -3591,6 +3881,7 @@ mod tests {
         assert_eq!(SearchMode::Hybrid.to_string(), "hybrid");
         assert_eq!(SearchMode::Lexical.to_string(), "lexical");
         assert_eq!(SearchMode::Semantic.to_string(), "semantic");
+        assert_eq!(SearchMode::TwoTier.to_string(), "two-tier");
     }
 
     #[test]
@@ -3614,6 +3905,22 @@ mod tests {
         );
         assert_eq!("s".parse::<SearchMode>().unwrap(), SearchMode::Semantic);
         assert_eq!("sem".parse::<SearchMode>().unwrap(), SearchMode::Semantic);
+        for alias in [
+            "two-tier",
+            "twotier",
+            "two_tier",
+            "progressive",
+            "2tier",
+            "TWO-TIER",
+        ] {
+            assert_eq!(alias.parse::<SearchMode>().unwrap(), SearchMode::TwoTier);
+            assert!(matches!(
+                parse_command(&format!(":mode {alias}")).unwrap(),
+                Command::Mode {
+                    mode: SearchMode::TwoTier
+                }
+            ));
+        }
     }
 
     #[test]
@@ -3856,6 +4163,10 @@ mod tests {
             prefer_daemon: false,
             fuzzy: false,
             semantic_identity: None,
+            two_tier_config: crate::config::TwoTierConfig::default(),
+            quality_refiner: crate::quality_deadline::QualityRefiner::default(),
+            quality_cache: std::sync::Arc::default(),
+            in_pipeline: false,
             search_mode: SearchMode::Hybrid,
             type_filter: None,
             history_entries: Vec::new(),
@@ -4042,6 +4353,10 @@ mod tests {
             prefer_daemon: false,
             fuzzy: false,
             semantic_identity: None,
+            two_tier_config: crate::config::TwoTierConfig::default(),
+            quality_refiner: crate::quality_deadline::QualityRefiner::default(),
+            quality_cache: std::sync::Arc::default(),
+            in_pipeline: false,
             search_mode: SearchMode::Semantic,
             type_filter: None,
             history_entries: Vec::new(),
@@ -4149,6 +4464,329 @@ mod tests {
             .iter()
             .map(|result| (result.id.clone(), result.result_type))
             .collect()
+    }
+
+    fn two_tier_test_session() -> Result<(tempfile::TempDir, ReplSession)> {
+        use crate::embedder::Embedder;
+
+        let temp = tempfile::tempdir()?;
+        let mut storage = Storage::open(&temp.path().join("archive.db"))?;
+        let mut tweets: Vec<_> = (0..18)
+            .map(|index| {
+                sample_stats_tweet(
+                    &format!("middle-{index:02}"),
+                    "2025-01-01T00:00:00Z",
+                    "an unrelated archived post",
+                    0,
+                    0,
+                    &[],
+                    &[],
+                )
+            })
+            .collect();
+        for id in ["fast-doc", "quality-doc"] {
+            tweets.push(sample_stats_tweet(
+                id,
+                "2025-01-01T00:00:00Z",
+                "an unrelated archived post",
+                0,
+                0,
+                &[],
+                &[],
+            ));
+        }
+        storage.store_tweets(&tweets)?;
+        storage.store_likes(&[crate::model::Like {
+            tweet_id: "fast-doc".into(),
+            full_text: Some("a separate liked post".into()),
+            expanded_url: None,
+        }])?;
+        let embedder = crate::hash_embedder::HashEmbedder::default();
+        let vector = embedder.embed_query("vectorneedle")?;
+        let opposite: Vec<_> = vector.iter().map(|value| -value).collect();
+        let mut neutral = vec![0.0; vector.len()];
+        neutral[vector
+            .iter()
+            .position(|value| value.abs() < f32::EPSILON)
+            .unwrap()] = 1.0;
+        for slot in ["fast", "quality"] {
+            let embeddings: Vec<_> = tweets
+                .iter()
+                .map(|tweet| {
+                    let embedding = match (slot, tweet.id.as_str()) {
+                        ("fast", "fast-doc") | ("quality", "quality-doc") => &vector,
+                        ("fast", "quality-doc") | ("quality", "fast-doc") => &opposite,
+                        _ => &neutral,
+                    };
+                    (tweet.id.clone(), "tweet".into(), embedding.clone(), None)
+                })
+                .chain(std::iter::once((
+                    "fast-doc".into(),
+                    "like".into(),
+                    neutral.clone(),
+                    None,
+                )))
+                .collect();
+            storage.store_embeddings_batch_with_model(&embeddings, slot)?;
+            storage.set_embedding_model(slot, embedder.model_name())?;
+        }
+        // Neither tier may accidentally reuse the selected single-pass model.
+        storage.set_embedding_model("default", "unused-invalid-model")?;
+        storage.set_primary_embedding_model_id("default")?;
+        let mut session = make_stats_test_session(storage);
+        session.search_mode = SearchMode::TwoTier;
+        session.page_size = 3;
+        session.two_tier_config.blend_factor = 0.8;
+        session.two_tier_config.quality_timeout_ms = 5_000;
+        Ok((temp, session))
+    }
+
+    #[test]
+    fn repl_two_tier_refines_once_and_preserves_complete_snapshot() -> Result<()> {
+        let (_temp, mut session) = two_tier_test_session()?;
+        let mut initial = Vec::new();
+        session.run_search_with_initial("vectorneedle", |page| {
+            initial = result_keys(page);
+            Ok(())
+        })?;
+        assert_eq!(initial.len(), 3);
+        assert_eq!(
+            initial[0],
+            ("fast-doc".into(), crate::SearchResultType::Tweet)
+        );
+        assert_eq!(session.last_results[0].id, "quality-doc");
+        assert_eq!(session.last_results.len(), 21);
+        assert_eq!(session.history_entries.len(), 1);
+        assert_eq!(session.history_entries[0].result_count, 21);
+        assert_eq!((session.current_offset, session.next_offset), (0, 3));
+        let ranking = result_keys(&session.last_results);
+        assert!(ranking.contains(&("fast-doc".into(), crate::SearchResultType::Tweet)));
+        assert!(ranking.contains(&("fast-doc".into(), crate::SearchResultType::Like)));
+        let mut displayed = result_keys(&session.last_results[..session.next_offset]);
+        session.execute_single(":limit 5")?;
+        while session.next_offset < session.last_results.len() {
+            session.run_more()?;
+            displayed.extend(result_keys(
+                &session.last_results[session.current_offset..session.next_offset],
+            ));
+        }
+        assert_eq!(displayed, ranking);
+        session.run_show(1)?;
+        assert_eq!(session.substitute_vars("$1 $_"), "quality-doc quality-doc");
+        let mut exported = Vec::new();
+        session.write_export(ExportFormat::Json, &mut exported)?;
+        let exported: Vec<SearchResult> = serde_json::from_slice(&exported)?;
+        assert_eq!(result_keys(&exported), ranking);
+        session.run_refine("--types like")?;
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(
+            session.last_results[0].result_type,
+            crate::SearchResultType::Like
+        );
+        assert_eq!(session.history_entries.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn repl_two_tier_zero_budget_skips_quality_and_refreshes_fast_slot() -> Result<()> {
+        use crate::embedder::Embedder;
+
+        let (_temp, mut session) = two_tier_test_session()?;
+        session.two_tier_config.quality_timeout_ms = 0;
+        session
+            .storage
+            .set_embedding_model("quality", "unavailable-quality-model")?;
+        session.run_search_with_initial("vectorneedle", |_| {
+            anyhow::bail!("zero budget must not publish an initial phase")
+        })?;
+        assert_eq!(session.last_results[0].id, "fast-doc");
+        let identity = session.semantic_identity.clone();
+        assert_eq!(identity.as_ref().unwrap().0, "fast");
+        session.run_search_with_initial("vectorneedle", |_| Ok(()))?;
+        assert_eq!(session.semantic_identity, identity);
+
+        let vector = crate::hash_embedder::HashEmbedder::default().embed_query("vectorneedle")?;
+        let opposite: Vec<_> = vector.iter().map(|value| -value).collect();
+        session
+            .storage
+            .store_embedding_with_model("fast-doc", "tweet", &opposite, None, "fast")?;
+        session.storage.store_embedding_with_model(
+            "quality-doc",
+            "tweet",
+            &vector,
+            None,
+            "fast",
+        )?;
+        session.run_search_with_initial("vectorneedle", |_| Ok(()))?;
+        assert_eq!(session.last_results[0].id, "quality-doc");
+        assert_ne!(session.semantic_identity, identity);
+        assert_eq!(session.last_results.len(), 21);
+        Ok(())
+    }
+
+    #[test]
+    fn repl_two_tier_unavailable_quality_preserves_fast_snapshot_or_errors_when_required()
+    -> Result<()> {
+        let (_temp, mut session) = two_tier_test_session()?;
+        session
+            .storage
+            .set_embedding_model("quality", "unavailable-quality-model")?;
+        let mut initial_calls = 0;
+        session.run_search_with_initial("vectorneedle", |_| {
+            initial_calls += 1;
+            Ok(())
+        })?;
+        assert_eq!(initial_calls, 1);
+        assert_eq!(session.last_results[0].id, "fast-doc");
+        let snapshot = serde_json::to_value(&session.last_results)?;
+        session.last_selected = Some(0);
+        session.two_tier_config.blend_factor = 1.0;
+        let error = session
+            .run_search_with_initial("vectorneedle", |_| {
+                anyhow::bail!("required quality must not publish a fast phase")
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("unknown embedder"));
+        assert_eq!(serde_json::to_value(&session.last_results)?, snapshot);
+        assert_eq!(session.history_entries.len(), 1);
+        assert_eq!(session.last_selected, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn repl_two_tier_empty_filtered_page_requires_quality_even_with_zero_budget() -> Result<()> {
+        use crate::embedder::Embedder;
+
+        let (_temp, mut session) = two_tier_test_session()?;
+        session.storage.connection().execute(
+            "DELETE FROM embeddings WHERE model_id = 'fast' AND doc_type = 'like'",
+            [],
+        )?;
+        let vector = crate::hash_embedder::HashEmbedder::default().embed_query("vectorneedle")?;
+        session
+            .storage
+            .store_embedding_with_model("fast-doc", "tweet", &vector, None, "fast")?;
+        session.type_filter = Some(crate::search::DocType::Like);
+        session.two_tier_config.quality_timeout_ms = 0;
+        session.run_search_with_initial("vectorneedle", |_| {
+            anyhow::bail!("an empty filtered fast page is not a usable fallback")
+        })?;
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(
+            session.last_results[0].result_type,
+            crate::SearchResultType::Like
+        );
+        assert_eq!(session.last_results[0].id, "fast-doc");
+        Ok(())
+    }
+
+    #[test]
+    fn repl_two_tier_fileless_archive_reports_unavailable_when_quality_is_required() -> Result<()> {
+        use crate::embedder::Embedder;
+
+        let mut session = pagination_test_session(false)?;
+        let embedder = crate::hash_embedder::HashEmbedder::default();
+        let vector = embedder.embed_query("paginationneedle")?;
+        for slot in ["fast", "quality"] {
+            session.storage.store_embedding_with_model(
+                "tweet-0000",
+                "tweet",
+                &vector,
+                None,
+                slot,
+            )?;
+            session
+                .storage
+                .set_embedding_model(slot, embedder.model_name())?;
+        }
+        session.search_mode = SearchMode::TwoTier;
+        session.two_tier_config.quality_timeout_ms = 5_000;
+        session.run_search_with_initial("paginationneedle", |_| Ok(()))?;
+        assert_eq!(session.history_entries.len(), 1);
+        let snapshot = serde_json::to_value(&session.last_results)?;
+        session.two_tier_config.blend_factor = 1.0;
+        let error = session
+            .run_search_with_initial("paginationneedle", |_| Ok(()))
+            .unwrap_err();
+        assert!(error.to_string().contains("file-backed archive database"));
+        assert_eq!(serde_json::to_value(&session.last_results)?, snapshot);
+        assert_eq!(session.history_entries.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn repl_two_tier_pipeline_uses_final_snapshot_and_restores_context() -> Result<()> {
+        let (_temp, mut session) = two_tier_test_session()?;
+        assert!(session.execute(":mode two-tier | search vectorneedle | set winner $1")?);
+        assert_eq!(
+            session.named_vars.get("winner").map(String::as_str),
+            Some("quality-doc")
+        );
+        assert_eq!(session.history_entries.len(), 1);
+        assert!(!session.in_pipeline);
+        assert!(session.execute(":mode two-tier | :limit 0").is_err());
+        assert!(!session.in_pipeline);
+        assert!(!session.execute(":mode two-tier | quit")?);
+        assert!(!session.in_pipeline);
+        Ok(())
+    }
+
+    #[test]
+    fn repl_two_tier_rejects_generation_changes_after_initial_without_publishing() -> Result<()> {
+        use crate::embedder::Embedder;
+
+        for change_source in [false, true] {
+            let (temp, mut session) = two_tier_test_session()?;
+            session.two_tier_config.quality_timeout_ms = 0;
+            session.run_search_with_initial("vectorneedle", |_| Ok(()))?;
+            let snapshot = serde_json::to_value(&session.last_results)?;
+            session.last_selected = Some(1);
+            session.two_tier_config.quality_timeout_ms = 5_000;
+            let mut writer = Storage::open_existing(&temp.path().join("archive.db"))?;
+            let error = session
+                .run_search_with_initial("vectorneedle", |_| {
+                    if change_source {
+                        writer.store_tweets(&[sample_stats_tweet(
+                            "new-post",
+                            "2025-01-01T00:00:00Z",
+                            "new archived text",
+                            0,
+                            0,
+                            &[],
+                            &[],
+                        )])?;
+                    } else {
+                        let vector = crate::hash_embedder::HashEmbedder::default()
+                            .embed_query("replacement")?;
+                        writer.store_embedding_with_model(
+                            "fast-doc", "tweet", &vector, None, "fast",
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(error.to_string().contains("changed during the search"));
+            assert_eq!(serde_json::to_value(&session.last_results)?, snapshot);
+            assert_eq!(session.history_entries.len(), 1);
+            assert_eq!(session.last_selected, Some(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repl_two_tier_without_slots_uses_primary_hybrid_fallback() -> Result<()> {
+        let mut session = pagination_test_session(false)?;
+        session.search_mode = SearchMode::Hybrid;
+        session.run_search_with_initial("paginationneedle", |_| Ok(()))?;
+        let ranking = result_keys(&session.last_results);
+        session.search_mode = SearchMode::TwoTier;
+        session.run_search_with_initial("paginationneedle", |_| {
+            anyhow::bail!("single-pass fallback cannot publish a two-tier initial phase")
+        })?;
+        assert_eq!(result_keys(&session.last_results), ranking);
+        assert_eq!(session.history_entries.len(), 2);
+        assert_eq!(session.semantic_identity.as_ref().unwrap().0, "default");
+        Ok(())
     }
 
     #[test]
@@ -5049,6 +5687,10 @@ mod tests {
             prefer_daemon: false,
             fuzzy: false,
             semantic_identity: None,
+            two_tier_config: crate::config::TwoTierConfig::default(),
+            quality_refiner: crate::quality_deadline::QualityRefiner::default(),
+            quality_cache: std::sync::Arc::default(),
+            in_pipeline: false,
             search_mode: SearchMode::Hybrid,
             type_filter: None,
             history_entries: Vec::new(),

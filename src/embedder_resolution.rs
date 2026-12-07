@@ -53,6 +53,13 @@ impl QueryInference {
         }
     }
 
+    fn has_config(&self, config: &EmbedderConfig) -> bool {
+        self.config.model == config.model
+            && self.config.dimensions == config.dimensions
+            && self.config.cache_dir == config.cache_dir
+            && self.config.show_progress == config.show_progress
+    }
+
     /// Embed a single canonical query, optionally using the model daemon.
     ///
     /// # Errors
@@ -131,6 +138,7 @@ fn validate_query_embedding(embedding: &[f32], dimension: usize) -> anyhow::Resu
 /// An owned quality query that can run without borrowing a caller's SQLite
 /// connection. Index loading and model inference both happen inside the worker,
 /// so the refinement deadline covers the complete quality stage.
+#[derive(Clone)]
 pub struct QualityQuery {
     pub db_path: std::path::PathBuf,
     pub index_path: Option<std::path::PathBuf>,
@@ -145,6 +153,24 @@ pub struct QualityQuery {
     pub generation: Option<String>,
 }
 
+/// Reusable quality resources for one caller.
+///
+/// The caller may retain this behind a mutex across deadline-bounded workers.
+/// `SQLite` connections remain local to each request. Unfinished work cannot
+/// publish a result through this cache.
+#[derive(Default)]
+pub struct QualityQueryCache {
+    resources: Option<QualityResources>,
+}
+
+struct QualityResources {
+    db_path: std::path::PathBuf,
+    index_path: Option<std::path::PathBuf>,
+    generation: Option<String>,
+    index: crate::vector::VectorIndex,
+    inference: QueryInference,
+}
+
 impl QualityQuery {
     /// Retrieve quality hits from the exact generation selected by the caller.
     ///
@@ -153,23 +179,67 @@ impl QualityQuery {
     /// Returns an error if the slot changes, its index or model is unavailable,
     /// or inference cannot produce a valid query vector.
     pub fn run(self) -> anyhow::Result<Vec<crate::vector::VectorSearchResult>> {
-        let storage = Storage::open_existing(&self.db_path)?;
-        self.ensure_current(&storage)?;
-        anyhow::ensure!(
-            storage.embedding_count_for_model("quality")? > 0,
-            "Quality vector index unavailable during refinement"
-        );
-        let index = if let Some(path) = &self.index_path {
-            crate::vector::VectorIndex::load_from_file_or_storage_for_model(
-                path, &storage, "quality",
-            )?
-        } else {
-            crate::vector::VectorIndex::load_from_storage_for_model(&storage, "quality")?
-        };
-        self.ensure_current(&storage)?;
-        if index.is_empty() || self.query.is_empty() {
-            return Ok(Vec::new());
+        self.run_with_cache(&mut QualityQueryCache::default())
+    }
+
+    /// Retrieve quality hits while reusing the exact slot's index and query
+    /// model.
+    ///
+    /// Successful work remains reusable even if its caller stopped waiting.
+    /// Every request revalidates its model and dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot changes, configuration does not match the
+    /// index, or loading and inference fail. Changed generations discard all
+    /// previously loaded resources before another request can use them.
+    pub fn run_with_cache(
+        &self,
+        cache: &mut QualityQueryCache,
+    ) -> anyhow::Result<Vec<crate::vector::VectorSearchResult>> {
+        if cache.resources.as_ref().is_some_and(|resources| {
+            resources.db_path != self.db_path
+                || resources.index_path != self.index_path
+                || resources.generation != self.generation
+        }) {
+            cache.resources = None;
         }
+        let storage = Storage::open_existing(&self.db_path)?;
+        self.ensure_current(&storage)
+            .inspect_err(|_| cache.resources = None)?;
+        if storage.embedding_count_for_model("quality")? == 0 {
+            cache.resources = None;
+            anyhow::bail!("Quality vector index unavailable during refinement");
+        }
+        let result = self.search_with_cache(&storage, cache);
+        // Check even after an inference error: retaining resources from a slot
+        // replaced during that failed request would keep an obsolete model warm.
+        self.ensure_current(&storage)
+            .inspect_err(|_| cache.resources = None)?;
+        result
+    }
+
+    fn search_with_cache(
+        &self,
+        storage: &Storage,
+        cache: &mut QualityQueryCache,
+    ) -> anyhow::Result<Vec<crate::vector::VectorSearchResult>> {
+        let loaded = if cache.resources.is_none() {
+            Some(if let Some(path) = &self.index_path {
+                crate::vector::VectorIndex::load_from_file_or_storage_for_model(
+                    path, storage, "quality",
+                )?
+            } else {
+                crate::vector::VectorIndex::load_from_storage_for_model(storage, "quality")?
+            })
+        } else {
+            None
+        };
+        self.ensure_current(storage)?;
+        let index = loaded
+            .as_ref()
+            .or_else(|| cache.resources.as_ref().map(|resources| &resources.index))
+            .context("Quality vector index unavailable during refinement")?;
         let dimension = index.dimension();
         anyhow::ensure!(
             self.dimensions
@@ -177,21 +247,40 @@ impl QualityQuery {
             "Requested dimensions do not match the quality index dimension ({dimension})"
         );
         let config = tier_query_config(
-            &storage,
+            storage,
             "quality",
             self.model.as_deref(),
             self.shared_model.as_deref(),
             dimension,
         )?;
-        let query = QueryInference::new(config).embed(
-            &self.query,
-            self.prefer_daemon,
-            self.require_daemon,
-        )?;
-        self.ensure_current(&storage)?;
-        let hits = index.search_top_k(&query, self.candidates, self.doc_types.as_deref());
-        self.ensure_current(&storage)?;
-        Ok(hits)
+        if let Some(index) = loaded {
+            cache.resources = Some(QualityResources {
+                db_path: self.db_path.clone(),
+                index_path: self.index_path.clone(),
+                generation: self.generation.clone(),
+                index,
+                inference: QueryInference::new(config),
+            });
+        } else if let Some(resources) = &mut cache.resources
+            && !resources.inference.has_config(&config)
+        {
+            resources.inference = QueryInference::new(config);
+        }
+        let resources = cache
+            .resources
+            .as_mut()
+            .context("Quality resources unavailable")?;
+        if resources.index.is_empty() || self.query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query =
+            resources
+                .inference
+                .embed(&self.query, self.prefer_daemon, self.require_daemon)?;
+        self.ensure_current(storage)?;
+        Ok(resources
+            .index
+            .search_top_k(&query, self.candidates, self.doc_types.as_deref()))
     }
 
     fn ensure_current(&self, storage: &Storage) -> anyhow::Result<()> {
@@ -744,6 +833,171 @@ mod tests {
             let error = request.run().unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
+        Ok(())
+    }
+
+    struct CountingQualityEmbedder {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        inner: HashEmbedder,
+    }
+
+    impl Embedder for CountingQualityEmbedder {
+        fn embed(&self, text: &str) -> EmbedderResult<Vec<f32>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.embed(text)
+        }
+
+        fn dimension(&self) -> usize {
+            self.inner.dimension()
+        }
+
+        fn id(&self) -> &str {
+            self.inner.id()
+        }
+
+        fn model_name(&self) -> &str {
+            self.inner.model_name()
+        }
+
+        fn is_semantic(&self) -> bool {
+            false
+        }
+    }
+
+    fn count_quality_inference(
+        cache: &mut QualityQueryCache,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resources = cache.resources.as_mut().unwrap();
+        resources.inference.local = Some(Box::new(CountingQualityEmbedder {
+            calls: std::sync::Arc::clone(&calls),
+            inner: HashEmbedder::new(resources.index.dimension()),
+        }));
+        calls
+    }
+
+    #[test]
+    fn quality_cache_reuses_warm_model_and_revalidates_each_request() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let (_dir, _storage, mut request) = quality_query_fixture()?;
+        let mut cache = QualityQueryCache::default();
+        assert_eq!(request.run_with_cache(&mut cache)?[0].doc_id, "dm-match");
+        assert!(cache.resources.as_ref().unwrap().inference.local.is_some());
+        let calls = count_quality_inference(&mut cache);
+
+        // Equivalent aliases and changing result filters do not reload the
+        // model. The retained local instance serves each actual query.
+        request.model = Some(EMBEDDER_HASH_FNV1A_384.into());
+        request.doc_types = None;
+        request.candidates = 3;
+        assert_eq!(request.run_with_cache(&mut cache)?.len(), 3);
+        request.doc_types = Some(vec!["tweet"]);
+        assert_eq!(request.run_with_cache(&mut cache)?[0].doc_type, "tweet");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        request.model = Some(EMBEDDER_MINILM_L6_V2.into());
+        let error = request.run_with_cache(&mut cache).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("differs from the quality index model")
+        );
+        request.model = None;
+        request.dimensions = Some(8);
+        let error = request.run_with_cache(&mut cache).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("do not match the quality index dimension")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        request.dimensions = Some(16);
+        request.run_with_cache(&mut cache)?;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn quality_cache_discards_replaced_slots_and_changed_paths() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let (dir, storage, mut request) = quality_query_fixture()?;
+        let mut cache = QualityQueryCache::default();
+        request.run_with_cache(&mut cache)?;
+        let calls = count_quality_inference(&mut cache);
+        let vector = HashEmbedder::new(16).embed("needle")?;
+        let opposite: Vec<_> = vector.iter().map(|value| -value).collect();
+        storage.store_embedding_with_model("dm-match", "dm", &opposite, None, "quality")?;
+        storage.store_embedding_with_model("shared", "dm", &vector, None, "quality")?;
+        let error = request.run_with_cache(&mut cache).unwrap_err();
+        assert!(error.to_string().contains("Quality embeddings changed"));
+        assert!(cache.resources.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        request.generation = storage.get_embedding_generation("quality")?;
+        assert_eq!(request.run_with_cache(&mut cache)?[0].doc_id, "shared");
+        let calls = count_quality_inference(&mut cache);
+        request.index_path = None;
+        assert_eq!(request.run_with_cache(&mut cache)?[0].doc_id, "shared");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(cache.resources.as_ref().unwrap().index_path.is_none());
+
+        // A model switch must release the previous successful model even when
+        // its replacement cannot be resolved or loaded.
+        storage.set_embedding_model("quality", "unavailable-new-quality-model")?;
+        request.generation = storage.get_embedding_generation("quality")?;
+        assert!(request.run_with_cache(&mut cache).is_err());
+        assert!(cache.resources.is_none());
+        storage.set_embedding_model("quality", "hash")?;
+        request.generation = storage.get_embedding_generation("quality")?;
+        request.run_with_cache(&mut cache)?;
+        request.db_path = dir.path().join("missing-archive.db");
+        assert!(request.run_with_cache(&mut cache).is_err());
+        assert!(cache.resources.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn timed_out_quality_work_warms_resources_for_the_next_query() -> anyhow::Result<()> {
+        use crate::quality_deadline::{QualityOutcome, QualityPolicy, QualityRefiner};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        let (_dir, _storage, request) = quality_query_fixture()?;
+        let cache = Arc::new(Mutex::new(QualityQueryCache::default()));
+        let worker_cache = Arc::clone(&cache);
+        let worker_request = request.clone();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let (finished_tx, finished_rx) = mpsc::sync_channel(1);
+        let refiner = QualityRefiner::default();
+        let outcome = refiner.refine(
+            QualityPolicy::Optional {
+                timeout: Duration::from_millis(1),
+                fallback_on_error: true,
+            },
+            move || {
+                entered_tx.send(())?;
+                release_rx.recv_timeout(Duration::from_secs(5))?;
+                let result = worker_request.run_with_cache(&mut worker_cache.lock().unwrap());
+                finished_tx.send(())?;
+                result
+            },
+            || {
+                entered_rx.recv_timeout(Duration::from_secs(5))?;
+                Ok(())
+            },
+        )?;
+        assert!(matches!(outcome, QualityOutcome::TimedOut));
+        assert!(cache.lock().unwrap().resources.is_none());
+        release_tx.send(())?;
+        finished_rx.recv_timeout(Duration::from_secs(5))?;
+        let mut cache = cache.lock().unwrap();
+        assert!(cache.resources.as_ref().unwrap().inference.local.is_some());
+        let calls = count_quality_inference(&mut cache);
+        assert_eq!(request.run_with_cache(&mut cache)?[0].doc_id, "dm-match");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         Ok(())
     }
 
