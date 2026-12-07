@@ -354,7 +354,11 @@ pub struct TweetArgs {
     /// Tweet ID to show
     pub id: String,
 
-    /// Show thread context (replies)
+    /// Include direct archived replies to this tweet
+    #[arg(long, short = 'r', conflicts_with = "thread")]
+    pub replies: bool,
+
+    /// Show the full archived conversation thread
     #[arg(long, short = 't')]
     pub thread: bool,
 

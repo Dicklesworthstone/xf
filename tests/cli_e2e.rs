@@ -2400,6 +2400,64 @@ fn daemon_cancel_scopes_by_archive_and_slot_without_starting_a_daemon() {
 }
 
 #[test]
+fn tweet_replies_only_includes_immediate_children_even_when_parent_is_missing() {
+    let entries: Vec<_> = [
+        ("root", None),
+        ("b", Some("root")),
+        ("a", Some("root")),
+        ("grandchild", Some("a")),
+        ("orphan", Some("outside")),
+    ]
+    .into_iter()
+    .map(|(id, parent)| {
+        serde_json::json!({"tweet": {
+            "id_str": id, "full_text": id, "created_at": "Wed Jan 08 12:00:00 +0000 2025",
+            "in_reply_to_status_id_str": parent
+        }})
+    })
+    .collect();
+    let tweets = format!("window.YTD.tweets.part0 = {}", serde_json::json!(entries));
+    let (_archive, path) = create_test_archive(Some(&tweets), None, None, None, None);
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let command = || xf_cmd_with_isolated_models(&db, &index);
+    command()
+        .args(["index", "--only", "tweet", "--no-embeddings"])
+        .arg(path)
+        .assert()
+        .success();
+    for (id, expected) in [
+        ("root", vec!["root", "a", "b"]),
+        ("outside", vec!["orphan"]),
+        ("absent", vec![]),
+    ] {
+        let output = command()
+            .args(["tweet", id, "-r", "--format", "jsonl"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let items: Vec<xf::model::Tweet> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            items.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    command()
+        .args(["tweet", "root", "--replies", "--thread"])
+        .assert()
+        .failure();
+}
+
+#[test]
 fn indexing_bookmarks_before_text_sources_resolves_both_tweets_and_likes() {
     let (_archive, archive_path) = create_minimal_archive();
     fs::write(

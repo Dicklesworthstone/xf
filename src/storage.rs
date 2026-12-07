@@ -2842,40 +2842,53 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_tweet_replies(&self, parent_id: &str) -> Result<Vec<Tweet>> {
+        self.query_tweet_replies(parent_id, false)
+    }
+
+    /// Read the selected tweet and its immediate archived replies in one snapshot.
+    /// Replies can be present even when the parent belongs to another account.
+    pub fn get_tweet_with_replies(&self, parent_id: &str) -> Result<Vec<Tweet>> {
+        self.query_tweet_replies(parent_id, true)
+    }
+
+    fn query_tweet_replies(&self, parent_id: &str, include_parent: bool) -> Result<Vec<Tweet>> {
         let mut stmt = self.conn.prepare(
             r"
             SELECT id, created_at, full_text, source, favorite_count, retweet_count,
                    lang, in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
                    is_retweet, hashtags_json, mentions_json, urls_json, media_json
             FROM tweets
-            WHERE in_reply_to_status_id = ?
-            ORDER BY created_at ASC
+            WHERE in_reply_to_status_id = ?1 OR id = ?2
+            ORDER BY id = ?2 DESC, created_at ASC, id ASC
             ",
         )?;
 
         let tweets = stmt
-            .query_map(params![parent_id], |row| {
-                Ok(Tweet {
-                    id: row.get(0)?,
-                    created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(1)?),
-                    full_text: row.get(2)?,
-                    source: row.get(3)?,
-                    favorite_count: row.get(4)?,
-                    retweet_count: row.get(5)?,
-                    lang: row.get(6)?,
-                    in_reply_to_status_id: row.get(7)?,
-                    in_reply_to_user_id: row.get(8)?,
-                    in_reply_to_screen_name: row.get(9)?,
-                    is_retweet: row.get::<_, i32>(10)? != 0,
-                    hashtags: serde_json::from_str(&row.get::<_, String>(11)?).unwrap_or_default(),
-                    user_mentions: serde_json::from_str(&row.get::<_, String>(12)?)
-                        .unwrap_or_default(),
-                    urls: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
-                    media: serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default(),
-                })
-            })?
-            .filter_map(std::result::Result::ok)
-            .collect();
+            .query_map(
+                params![parent_id, include_parent.then_some(parent_id)],
+                |row| {
+                    Ok(Tweet {
+                        id: row.get(0)?,
+                        created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(1)?),
+                        full_text: row.get(2)?,
+                        source: row.get(3)?,
+                        favorite_count: row.get(4)?,
+                        retweet_count: row.get(5)?,
+                        lang: row.get(6)?,
+                        in_reply_to_status_id: row.get(7)?,
+                        in_reply_to_user_id: row.get(8)?,
+                        in_reply_to_screen_name: row.get(9)?,
+                        is_retweet: row.get::<_, i32>(10)? != 0,
+                        hashtags: serde_json::from_str(&row.get::<_, String>(11)?)
+                            .unwrap_or_default(),
+                        user_mentions: serde_json::from_str(&row.get::<_, String>(12)?)
+                            .unwrap_or_default(),
+                        urls: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
+                        media: serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default(),
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(tweets)
     }

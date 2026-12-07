@@ -3967,8 +3967,8 @@ fn cmd_tweet(cli: &Cli, args: &cli::TweetArgs, output: &Output) -> Result<()> {
     let db_path = get_db_path(cli);
     let storage = Storage::open(&db_path)?;
 
-    if args.thread {
-        return cmd_tweet_thread(cli, &storage, args, output);
+    if args.thread || args.replies {
+        return cmd_tweet_context(cli, &storage, args, output);
     }
 
     let lookup_timer = xf::perf::Timer::start(xf::perf::STORAGE_LOOKUP);
@@ -4796,55 +4796,47 @@ fn cmd_config(cli: &Cli, args: &cli::ConfigArgs, output: &Output) -> Result<()> 
     Ok(())
 }
 
-fn cmd_tweet_thread(
+fn cmd_tweet_context(
     cli: &Cli,
     storage: &Storage,
     args: &cli::TweetArgs,
     output: &Output,
 ) -> Result<()> {
-    let thread = storage.get_tweet_thread(&args.id)?;
-
-    if thread.is_empty() {
+    let (title, tweets) = if args.replies {
+        (
+            "Tweet and direct replies",
+            storage.get_tweet_with_replies(&args.id)?,
+        )
+    } else {
+        ("Thread", storage.get_tweet_thread(&args.id)?)
+    };
+    if print_list_machine_output(cli, &tweets, output)? {
+        return Ok(());
+    }
+    if tweets.is_empty() {
         output.print(&format!("[red]Tweet {} not found.[/]", args.id));
         return Ok(());
     }
 
-    match cli.format {
-        OutputFormat::Json | OutputFormat::JsonPretty | OutputFormat::Jsonl => {
-            let json = if matches!(cli.format, OutputFormat::JsonPretty) {
-                serde_json::to_string_pretty(&thread)?
-            } else {
-                serde_json::to_string(&thread)?
-            };
-            output.print_data(&json);
-        }
-        OutputFormat::Toon => {
-            let json = serde_json::to_value(&thread)?;
-            output.print_data(&toon_rust::encode(json, None));
-        }
-        _ => {
-            output.print("[bold cyan]Thread[/]");
-            output.print(&format!("[dim]{}[/]", "─".repeat(CONTENT_DIVIDER_WIDTH)));
-            for tweet in &thread {
-                let date = format_relative_date(tweet.created_at);
-                let text = truncate_text(&tweet.full_text, 100);
-                output.print(&format!(
-                    "[dim]{} {}[/] {}",
-                    date,
-                    format_short_id(&tweet.id),
-                    text
-                ));
-                if args.engagement {
-                    output.print(&format!(
-                        "  [bold]{}[/] likes  [bold]{}[/] retweets",
-                        format_number(tweet.favorite_count),
-                        format_number(tweet.retweet_count)
-                    ));
-                }
-            }
+    output.print(&format!("[bold cyan]{title}[/]"));
+    output.print(&format!("[dim]{}[/]", "─".repeat(CONTENT_DIVIDER_WIDTH)));
+    for tweet in &tweets {
+        let date = format_relative_date(tweet.created_at);
+        let text = truncate_text(&tweet.full_text, 100);
+        output.print(&format!(
+            "[dim]{} {}[/] {}",
+            date,
+            format_short_id(&tweet.id),
+            text
+        ));
+        if args.engagement {
+            output.print(&format!(
+                "  [bold]{}[/] likes  [bold]{}[/] retweets",
+                format_number(tweet.favorite_count),
+                format_number(tweet.retweet_count)
+            ));
         }
     }
-
     Ok(())
 }
 
