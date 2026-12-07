@@ -566,6 +566,80 @@ mod search_inference {
     }
 
     #[test]
+    fn filtered_fast_hits_cannot_skip_the_only_matching_quality_result() -> anyhow::Result<()> {
+        for (options, expected) in [
+            (vec!["--since", "2025-01-01"], Some("reply")),
+            (vec!["--replies-only"], Some("reply")),
+            (vec!["--offset", "2"], None),
+        ] {
+            let dir = two_tier_fixture()?;
+            let mut storage = Storage::open(dir.path().join("archive.db"))?;
+            storage.store_tweets(&[xf::model::Tweet {
+                id: "reply".into(),
+                created_at: "2025-02-01T12:00:00Z".parse()?,
+                full_text: "an archived response".into(),
+                source: None,
+                favorite_count: 0,
+                retweet_count: 0,
+                lang: None,
+                in_reply_to_status_id: Some("parent".into()),
+                in_reply_to_user_id: None,
+                in_reply_to_screen_name: None,
+                is_retweet: false,
+                hashtags: vec![],
+                user_mentions: vec![],
+                urls: vec![],
+                media: vec![],
+            }])?;
+            let mut vector = vec![0.0; 768];
+            vector[1] = 1.0;
+            storage.store_embedding_with_model("reply", "tweet", &vector, None, "quality")?;
+            drop(storage);
+            // Two fast likes cannot answer a date/reply filter or fill page
+            // three. The quality slot adds the only eligible reply.
+            let stub = respond_once(&dir, quality_response())?;
+            let output = command(&dir)
+                .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "0")
+                .args(["--mode", "two-tier"])
+                .args(options)
+                .output()?;
+            let ids = result_ids(&output)?;
+            assert_eq!(ids.len(), 1);
+            if let Some(expected) = expected {
+                assert_eq!(ids[0], expected);
+            }
+            assert!(matches!(
+                stub.join().expect("daemon stub panicked")?,
+                Request::Embed {
+                    dims: Some(768),
+                    ..
+                }
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lexical_matches_can_fill_the_fast_fallback_page() -> anyhow::Result<()> {
+        let dir = two_tier_fixture()?;
+        let mut storage = Storage::open(dir.path().join("archive.db"))?;
+        storage.store_likes(&[xf::model::Like {
+            tweet_id: "extra".into(),
+            full_text: Some("needle".into()),
+            expanded_url: None,
+        }])?;
+        drop(storage);
+        // The two fast likes and a lexical-only match fill a three-row union.
+        // Quality has no local backend and must be skipped at zero budget.
+        let output = command(&dir)
+            .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "0")
+            .args(["--mode", "two-tier", "--offset", "2"])
+            .output()?;
+        assert_eq!(result_ids(&output)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn zero_quality_deadline_skips_optional_inference() -> anyhow::Result<()> {
         let dir = two_tier_fixture()?;
         let listener = UnixListener::bind(dir.path().join("daemon.sock"))?;

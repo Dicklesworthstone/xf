@@ -2410,6 +2410,38 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 Ok(index.search_top_k(&query, candidate_count, type_strs.as_deref()))
             };
 
+            let has_fast_fallback = |hits: &[xf::vector::VectorSearchResult]| -> Result<bool> {
+                if hits.is_empty() {
+                    return Ok(false);
+                }
+                if !needs_post_filter && args.offset == 0 && config.search.min_score == 0.0 {
+                    return Ok(true);
+                }
+                // Use the same fusion and filters as the displayed fast page.
+                // Lexical-only matches can fill a page beyond the fast vector count.
+                let fused = hybrid::rrf_fuse(&lexical_results, hits, fuse_limit, 0);
+                let mut eligible = 0;
+                for batch in fused.chunks(64) {
+                    let lookups: Vec<_> = batch
+                        .iter()
+                        .filter(|hit| hit.score >= config.search.min_score)
+                        .map(|hit| search::DocLookup::with_type(hit.doc_id, hit.doc_type))
+                        .collect();
+                    let mut rows = hydrate_lookups(&lookups)?.into_iter().flatten().collect();
+                    apply_search_filters(
+                        &mut rows,
+                        since,
+                        until,
+                        args.replies_only,
+                        args.no_replies,
+                    );
+                    eligible += rows.len();
+                    if eligible > args.offset {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
             let blend = two_tier_cfg.blend_factor;
             let fast_index = if blend < 1.0 && storage.embedding_count_for_model("fast")? > 0 {
                 VECTOR_INDEX_CACHE
@@ -2440,7 +2472,8 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                         require_daemon: args.daemon,
                         generation: generation.clone(),
                     };
-                    let quality_result = if fast_hits.is_empty() {
+                    let fast_fallback = has_fast_fallback(&fast_hits)?;
+                    let quality_result = if !fast_fallback {
                         // There is nothing to retain on timeout. Quality must
                         // succeed rather than silently discarding the query.
                         quality_query.run().map(Some)
@@ -2478,7 +2511,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                             }
                             fast_hits
                         }
-                        Err(err) if args.daemon || fast_hits.is_empty() => return Err(err),
+                        Err(err) if args.daemon || !fast_fallback => return Err(err),
                         Err(err) => {
                             warn!("Quality refinement unavailable ({err}); using fast results");
                             fast_hits
@@ -2640,6 +2673,18 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         results.truncate(effective_limit);
     }
 
+    if !config.search.highlight {
+        for result in &mut results {
+            result.highlights.clear();
+        }
+    }
+
+    // Hydrating whole conversations can span multiple SQLite reads. Finish
+    // those reads before checking the source and vector generations.
+    let contexts = args
+        .context
+        .then(|| build_dm_context(&results, &storage))
+        .transpose()?;
     if primary_used {
         let meta = VECTOR_INDEX_CACHE
             .meta()
@@ -2714,14 +2759,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         return Ok(());
     }
 
-    if !config.search.highlight {
-        for result in &mut results {
-            result.highlights.clear();
-        }
-    }
-
-    if args.context {
-        let contexts = build_dm_context(&results, &storage)?;
+    if let Some(contexts) = contexts {
         output_dm_context(cli, &contexts, config.search.highlight, output)?;
         return Ok(());
     }
