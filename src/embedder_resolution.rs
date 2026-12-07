@@ -70,6 +70,8 @@ impl QueryInference {
             .context("Missing query embedding dimension")?;
         let is_semantic =
             ModelRegistry::canonical_name(&self.config.model) != Some(EMBEDDER_HASH_FNV1A_384);
+        // Both the daemon protocol and the local model consume the prepared text.
+        let input = crate::fastembed_embedder::prepare_query_text(&self.config.model, text);
         if require_daemon || (prefer_daemon && is_semantic) {
             let client_cfg = crate::daemon::ClientConfig::default();
             let mut client = crate::daemon::DaemonClient::with_config(if require_daemon {
@@ -83,7 +85,7 @@ impl QueryInference {
                         .enable_all()
                         .build()?;
                     let mut vectors = rt.block_on(client.embed(
-                        &[text],
+                        &[input.as_ref()],
                         Some(&self.config.model),
                         Some(dimension),
                     ))?;
@@ -111,7 +113,7 @@ impl QueryInference {
             Some(embedder) => embedder,
             slot @ None => slot.insert(ModelRegistry::new().cached_embedder(&self.config)?),
         };
-        let embedding = local.embed(text)?;
+        let embedding = local.embed(&input)?;
         validate_query_embedding(&embedding, dimension)?;
         Ok(embedding)
     }
@@ -572,15 +574,14 @@ mod tests {
     #[test]
     fn tier_query_planning_does_not_load_weights() {
         let (_dir, storage) = temp_storage();
-        // This backend cannot load locally, but a plan must still be usable
-        // by a separately provisioned daemon.
+        // Planning needs only recorded model metadata. Local inference with an
+        // empty cache is covered by the offline model-loading integration test.
         storage
             .set_embedding_model("quality", "embeddinggemma-300m")
             .unwrap();
         let config = tier_query_config(&storage, "quality", None, Some("hash"), 768).unwrap();
         assert_eq!(config.model, "embeddinggemma-300m");
         assert_eq!(config.dimensions, Some(768));
-        assert!(ModelRegistry::new().cached_embedder(&config).is_err());
         assert!(tier_query_config(&storage, "quality", Some("hash"), None, 768).is_err());
         assert!(tier_query_config(&storage, "quality", None, None, 0).is_err());
     }
@@ -777,54 +778,6 @@ mod tests {
         assert!(quality.degraded);
         assert!(!quality.hash_index);
         assert!(quality.detail.contains("384"));
-    }
-
-    #[test]
-    fn test_resolve_tier_models_does_not_borrow_default_metadata() {
-        let (_dir, storage) = temp_storage();
-        storage
-            .set_embedding_model(DEFAULT_MODEL_ID, EMBEDDER_MINILM_L6_V2)
-            .unwrap();
-        storage
-            .set_embedding_model("fast", EMBEDDER_HASH_FNV1A_384)
-            .unwrap();
-        // Registered but unsupported: resolution fails without downloading.
-        storage
-            .set_embedding_model("quality", "embeddinggemma-300m")
-            .unwrap();
-
-        let fast = resolve_query_embedder_for_model(&storage, "fast");
-        assert!(!fast.degraded);
-        assert!(fast.hash_index);
-        assert_eq!(fast.embedder.id(), "fnv1a-384");
-        assert!(fast.detail.contains("recorded at index time"));
-
-        let quality = resolve_query_embedder_for_model(&storage, "quality");
-        assert!(quality.degraded);
-        assert!(!quality.hash_index);
-        assert!(quality.detail.contains("embeddinggemma-300m"));
-    }
-
-    #[test]
-    fn test_resolve_unloadable_model_is_loud_degraded_hash_fallback() {
-        // Regression test for issue #9 part 2: when a semantic model was
-        // expected but cannot be loaded, the fallback must be flagged as
-        // degraded (never silent) and the detail must name the model.
-        let (_dir, storage) = temp_storage();
-        // `embeddinggemma-300m` is registered but its backend is not
-        // implemented, so loading fails deterministically without network.
-        storage
-            .set_embedding_model(DEFAULT_MODEL_ID, "embeddinggemma-300m")
-            .unwrap();
-        let resolved = resolve_query_embedder(&storage);
-        assert!(resolved.degraded, "fallback must be marked degraded");
-        assert!(!resolved.hash_index);
-        assert_eq!(resolved.embedder.id(), "fnv1a-384");
-        assert!(
-            resolved.detail.contains("embeddinggemma-300m"),
-            "detail should name the failing model: {}",
-            resolved.detail
-        );
     }
 
     #[test]

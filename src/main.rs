@@ -3317,8 +3317,8 @@ fn validate_output_fields(fields: &[String]) -> Result<()> {
 
 fn validate_mrl_dims(dims: usize) -> Result<()> {
     match dims {
-        256 | 512 | 768 | 1024 => Ok(()),
-        _ => anyhow::bail!("MRL dimensions must be 256, 512, 768, or 1024; got {dims}"),
+        128 | 256 | 512 | 768 | 1024 => Ok(()),
+        _ => anyhow::bail!("MRL dimensions must be 128, 256, 512, 768, or 1024; got {dims}"),
     }
 }
 

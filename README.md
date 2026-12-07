@@ -514,8 +514,11 @@ xf index ~/Downloads/x-archive --semantic
 # Build two-tier progressive embeddings (fast + quality)
 xf index ~/Downloads/x-archive --two-tier
 
-# Choose a specific embedding model and MRL dimension
-xf index ~/Downloads/x-archive --model hash-fnv1a-384 --dimensions 256
+# Index with EmbeddingGemma at 256 dimensions (downloads model files on first use)
+xf index ~/Downloads/x-archive --model embeddinggemma-300m --dimensions 256 --sync-embeddings
+
+# Semantic search reuses the indexed model and dimension from the local cache
+xf search "finding an apartment" --mode semantic
 
 # Index only specific data types
 xf index ~/Downloads/x-archive --only tweet,like,bookmark

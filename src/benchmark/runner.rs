@@ -19,7 +19,7 @@ use crate::benchmark::metrics::{
     QualityMetrics, SpeedMetrics, coefficient_of_variation, compute_mrr, map_at_k, ndcg_at_k,
     percentile, precision_at_k, recall_at_k,
 };
-use crate::embedder::{Embedder, ModelCategory};
+use crate::embedder::{Embedder, ModelCategory, RetrievalRole};
 
 /// Configuration for a benchmark run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,7 +195,7 @@ pub fn evaluate_embedder_quality(
 
     // Embed all corpus documents
     let doc_texts: Vec<&str> = corpus.corpus.iter().map(|d| d.text.as_str()).collect();
-    let doc_embeddings = embedder.embed_batch(&doc_texts)?;
+    let doc_embeddings = embedder.embed_retrieval_batch(RetrievalRole::Document, &doc_texts)?;
 
     // Build doc_id -> index map (used for relevance lookup)
     let _doc_id_to_idx: HashMap<&str, usize> = corpus
@@ -213,7 +213,8 @@ pub fn evaluate_embedder_quality(
 
     for query in &corpus.queries {
         // Embed query
-        let query_emb = embedder.embed_batch(&[query.text.as_str()])?;
+        let query_emb =
+            embedder.embed_retrieval_batch(RetrievalRole::Query, &[query.text.as_str()])?;
         let query_vec = &query_emb[0];
 
         // Compute cosine similarities (embeddings should be normalized)
@@ -282,9 +283,11 @@ pub fn evaluate_mrl_quality_sweep(
     }
 
     let doc_texts: Vec<&str> = corpus.corpus.iter().map(|d| d.text.as_str()).collect();
-    let full_doc_embeddings = embedder.embed_batch(&doc_texts)?;
+    let full_doc_embeddings =
+        embedder.embed_retrieval_batch(RetrievalRole::Document, &doc_texts)?;
     let query_texts: Vec<&str> = corpus.queries.iter().map(|q| q.text.as_str()).collect();
-    let full_query_embeddings = embedder.embed_batch(&query_texts)?;
+    let full_query_embeddings =
+        embedder.embed_retrieval_batch(RetrievalRole::Query, &query_texts)?;
 
     let mut dims_tested = Vec::with_capacity(valid_dims.len());
     let mut quality_at_dims = Vec::with_capacity(valid_dims.len());
@@ -369,12 +372,12 @@ where
 
     // Time-to-first-result (single batch)
     let ttfr_begin = Instant::now();
-    let _ = embedder.embed_batch(&texts)?;
+    let _ = embedder.embed_retrieval_batch(RetrievalRole::Document, &texts)?;
     let ttfr_ms = ttfr_begin.elapsed().as_secs_f64() * 1000.0;
 
     // Warmup phase
     for _ in 0..config.warmup_iters {
-        let _ = embedder.embed_batch(&texts)?;
+        let _ = embedder.embed_retrieval_batch(RetrievalRole::Document, &texts)?;
     }
 
     // Measurement phase
@@ -382,7 +385,7 @@ where
     let measure_start = Instant::now();
     for _ in 0..config.measure_iters {
         let iter_start = Instant::now();
-        let _ = embedder.embed_batch(&texts)?;
+        let _ = embedder.embed_retrieval_batch(RetrievalRole::Document, &texts)?;
         let elapsed = iter_start.elapsed().as_secs_f64() * 1000.0;
         latencies.push(elapsed);
     }
@@ -465,12 +468,12 @@ where
 
     // Time-to-first-result
     let ttfr_begin = Instant::now();
-    let _ = embedder.embed_batch(&texts)?;
+    let _ = embedder.embed_retrieval_batch(RetrievalRole::Document, &texts)?;
     let ttfr_ms = ttfr_begin.elapsed().as_secs_f64() * 1000.0;
 
     // 2. Warmup phase (discard results)
     for _ in 0..config.warmup_iters {
-        let _ = embedder.embed_batch(&texts)?;
+        let _ = embedder.embed_retrieval_batch(RetrievalRole::Document, &texts)?;
     }
 
     // 3. Measurement phase
@@ -481,7 +484,7 @@ where
 
     for _ in 0..config.measure_iters {
         let iter_start = Instant::now();
-        match embedder.embed_batch(&texts) {
+        match embedder.embed_retrieval_batch(RetrievalRole::Document, &texts) {
             Ok(_) => {
                 let elapsed = iter_start.elapsed().as_secs_f64() * 1000.0;
                 latencies.push(elapsed);

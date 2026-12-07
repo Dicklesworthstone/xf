@@ -288,9 +288,9 @@ impl ModelRegistry {
                 backend: "fastembed".to_string(),
                 supports_mrl: true,
                 native_dims: 768,
-                size_mb: Some(600.0),
-                downloaded: false,
-                available: false, // Not implemented yet
+                size_mb: Some(1230.0),
+                downloaded: fastembed_model_downloaded(&EmbeddingModel::EmbeddingGemma300M),
+                available: true,
             },
         ]
     }
@@ -380,9 +380,7 @@ impl ModelRegistry {
                     .map_err(|e| EmbedderError::Unavailable(format!("{e}")))?,
             ),
             EMBEDDER_EMBEDDINGGEMMA_300M => {
-                return Err(EmbedderError::Unavailable(
-                    "embeddinggemma-300m backend not implemented yet".to_string(),
-                ));
+                Box::new(load_transformer(EmbeddingModel::EmbeddingGemma300M, true)?)
             }
             _ => {
                 return Err(EmbedderError::InvalidInput(format!(
@@ -497,6 +495,14 @@ impl TruncateEmbedder {
 }
 
 impl Embedder for TruncateEmbedder {
+    fn document_chunks(&self, text: &str) -> EmbedderResult<Vec<std::ops::Range<usize>>> {
+        self.inner.document_chunks(text)
+    }
+
+    fn truncate_embedding(&self, embedding: &[f32], target_dim: usize) -> EmbedderResult<Vec<f32>> {
+        self.inner.truncate_embedding(embedding, target_dim)
+    }
+
     fn embed(&self, text: &str) -> EmbedderResult<Vec<f32>> {
         let embedding = self.inner.embed(text)?;
         self.inner.truncate_embedding(&embedding, self.target_dim)

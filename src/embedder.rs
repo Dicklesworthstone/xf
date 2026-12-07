@@ -118,6 +118,13 @@ pub struct EmbedderInfo {
     pub category: ModelCategory,
 }
 
+/// Intended use of an embedding in an asymmetric retrieval model.
+#[derive(Clone, Copy, Debug)]
+pub enum RetrievalRole {
+    Document,
+    Query,
+}
+
 /// Trait for text embedding implementations.
 ///
 /// Embedders convert text into fixed-dimension dense vectors that can be
@@ -131,6 +138,35 @@ pub struct EmbedderInfo {
 /// - `FastEmbedder` (optional): ML-based semantic embeddings using `MiniLM`.
 ///   Requires model files, ~5ms per embedding.
 pub trait Embedder: Send + Sync {
+    /// Apply model-specific retrieval prompts, keeping raw batch inference available
+    /// for callers (including the daemon) that already prepared their inputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying model's inference error.
+    fn embed_retrieval_batch(
+        &self,
+        role: RetrievalRole,
+        texts: &[&str],
+    ) -> EmbedderResult<Vec<Vec<f32>>> {
+        use crate::fastembed_embedder::{prepare_document_text, prepare_query_text};
+        use crate::model_registry::{EMBEDDER_EMBEDDINGGEMMA_300M, ModelRegistry};
+
+        let model = self.model_name();
+        if ModelRegistry::canonical_name(model) != Some(EMBEDDER_EMBEDDINGGEMMA_300M) {
+            return self.embed_batch(texts);
+        }
+        let prepared: Vec<_> = texts
+            .iter()
+            .map(|text| match role {
+                RetrievalRole::Document => prepare_document_text(model, text),
+                RetrievalRole::Query => prepare_query_text(model, text),
+            })
+            .collect();
+        let inputs: Vec<&str> = prepared.iter().map(AsRef::as_ref).collect();
+        self.embed_batch(&inputs)
+    }
+
     /// Full-document windows, expressed as byte ranges in the original text.
     /// Models with a token limit must override this to check every window.
     fn document_chunks(&self, text: &str) -> EmbedderResult<Vec<std::ops::Range<usize>>> {
@@ -199,18 +235,7 @@ pub trait Embedder: Send + Sync {
     ///
     /// By default, truncation is supported only when `supports_mrl()` is true.
     fn truncate_embedding(&self, embedding: &[f32], target_dim: usize) -> EmbedderResult<Vec<f32>> {
-        if !self.supports_mrl() {
-            return Err(EmbedderError::InvalidInput(
-                "model does not support MRL truncation".to_string(),
-            ));
-        }
-        if target_dim == 0 || target_dim > embedding.len() {
-            return Err(EmbedderError::InvalidInput(format!(
-                "invalid target_dim {target_dim} for embedding length {}",
-                embedding.len()
-            )));
-        }
-        Ok(embedding[..target_dim].to_vec())
+        truncate_mrl_prefix(self.supports_mrl(), embedding, target_dim)
     }
 
     /// Truncate a batch of embeddings to a target dimension.
@@ -236,6 +261,26 @@ pub trait Embedder: Send + Sync {
             category: self.category(),
         }
     }
+}
+
+/// Validate and take the requested prefix of a Matryoshka embedding.
+pub(crate) fn truncate_mrl_prefix(
+    supported: bool,
+    embedding: &[f32],
+    target_dim: usize,
+) -> EmbedderResult<Vec<f32>> {
+    if !supported {
+        return Err(EmbedderError::InvalidInput(
+            "model does not support MRL truncation".to_string(),
+        ));
+    }
+    if target_dim == 0 || target_dim > embedding.len() {
+        return Err(EmbedderError::InvalidInput(format!(
+            "invalid target_dim {target_dim} for embedding length {}",
+            embedding.len()
+        )));
+    }
+    Ok(embedding[..target_dim].to_vec())
 }
 
 /// L2-normalize a vector in place.

@@ -729,7 +729,7 @@ pub(crate) fn embed_document_chunks(
     for batch in ranges.chunks(32) {
         let texts: Vec<_> = batch.iter().map(|range| &text[range.clone()]).collect();
         let batch_embeddings = embedder
-            .embed_batch(&texts)
+            .embed_retrieval_batch(crate::embedder::RetrievalRole::Document, &texts)
             .map_err(|e| anyhow::anyhow!("Cannot embed {doc_type} document {doc_id}: {e}"))?;
         if batch_embeddings.len() != texts.len() {
             return Err(
@@ -756,8 +756,10 @@ pub(crate) fn embed_hashed_documents(
     documents
         .par_iter()
         .map(|(doc_id, canonical, hash)| {
+            let input =
+                crate::fastembed_embedder::prepare_document_text(embedder.model_name(), canonical);
             let embedding = embedder
-                .embed(canonical)
+                .embed(&input)
                 .map_err(|e| anyhow::anyhow!("Cannot embed document {doc_id}: {e}"))?;
             validate_generated_embedding(&embedding, embedder.dimension(), doc_id)?;
             Ok((*hash, embedding))
@@ -1076,6 +1078,59 @@ mod tests {
     use std::time::Duration as StdDuration;
 
     type EmbedBatch = Vec<(String, String, Vec<f32>, Option<[u8; 32]>)>;
+
+    #[test]
+    fn gemma_ingestion_prompts_documents_and_keeps_source_chunk_hashes() -> Result<()> {
+        use crate::embedder::EmbedderResult;
+        use std::sync::Mutex;
+
+        struct RecordingGemma(Mutex<Vec<String>>);
+        impl Embedder for RecordingGemma {
+            fn embed(&self, input: &str) -> EmbedderResult<Vec<f32>> {
+                self.0.lock().unwrap().push(input.to_string());
+                Ok(vec![1.0])
+            }
+            fn id(&self) -> &str {
+                crate::model_registry::EMBEDDER_EMBEDDINGGEMMA_300M
+            }
+            fn dimension(&self) -> usize {
+                1
+            }
+            fn is_semantic(&self) -> bool {
+                true
+            }
+            fn document_chunks(&self, text: &str) -> EmbedderResult<Vec<std::ops::Range<usize>>> {
+                Ok(vec![0..5, 5..text.len()])
+            }
+        }
+
+        let model = RecordingGemma(Mutex::default());
+        let storage = Storage::open_memory()?;
+        let hash = content_hash("short");
+        let rows = super::embed_hashed_documents(&model, &[("doc".into(), "short".into(), hash)])?;
+        assert_eq!(rows[0].0, hash);
+        let text = "firstsecond";
+        super::embed_document_chunks(&storage, &model, "long", "tweet", text, "quality")?;
+        assert_eq!(
+            *model.0.lock().unwrap(),
+            [
+                "title: none | text: short",
+                "title: none | text: first",
+                "title: none | text: second",
+            ]
+        );
+        assert!(storage.document_chunks_match(
+            "long",
+            "tweet",
+            "quality",
+            &[
+                (0..5, content_hash("first")),
+                (5..11, content_hash("second"))
+            ],
+            1,
+        )?);
+        Ok(())
+    }
 
     struct FailingEmbedder {
         missing_batch: bool,

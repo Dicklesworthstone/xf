@@ -129,7 +129,7 @@ pub struct SemanticConfig {
     /// Environment variable: `XF_MODEL`
     pub model: Option<String>,
 
-    /// Default MRL dimensions (256, 512, 768, or 1024).
+    /// Default MRL dimensions (128, 256, 512, 768, or 1024).
     /// Environment variable: `XF_DIMS`
     pub dimensions: Option<usize>,
 

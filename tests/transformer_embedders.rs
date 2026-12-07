@@ -147,6 +147,11 @@ mod constants {
             .unwrap();
         assert_eq!(gemma.native_dims, 768);
         assert!(gemma.supports_mrl);
+        assert!(
+            gemma.available,
+            "the backend supports installing this model"
+        );
+        assert_eq!(gemma.backend, "fastembed");
     }
 }
 
@@ -177,10 +182,18 @@ mod offline_loading {
             let explicit =
                 PathBuf::from(std::env::var_os("XF_TEST_OFFLINE_EXPLICIT_CACHE").unwrap());
             let registry = ModelRegistry::new();
+            let gemma = registry
+                .list_models()
+                .into_iter()
+                .find(|m| m.name == EMBEDDER_EMBEDDINGGEMMA_300M)
+                .expect("registered model");
+            assert!(gemma.available);
+            assert!(!gemma.downloaded, "the isolated cache has no weights");
             for model in [
                 EMBEDDER_MINILM_L6_V2,
                 EMBEDDER_BGE_SMALL_EN_V15,
                 EMBEDDER_NOMIC_V15,
+                EMBEDDER_EMBEDDINGGEMMA_300M,
                 xf::model_registry::EMBEDDER_E5_SMALL,
             ] {
                 let mut config = EmbedderConfig::new(model);
@@ -198,6 +211,7 @@ mod offline_loading {
                 );
                 assert!(!expected.exists(), "offline load created cache directories");
             }
+            assert_missing_recorded_model_is_reported()?;
             let mut config = EmbedderConfig::new("hash");
             config.dimensions = Some(256);
             assert_eq!(
@@ -238,6 +252,34 @@ mod offline_loading {
             }
             child.assert().success();
             assert_no_hub_request(&listener);
+        }
+        Ok(())
+    }
+
+    // Run inside the same empty-cache subprocess to exercise a supported
+    // model even on developer machines with the full weights installed.
+    fn assert_missing_recorded_model_is_reported() -> anyhow::Result<()> {
+        use xf::embedder_resolution::{resolve_query_embedder, resolve_query_embedder_for_model};
+        let storage = xf::Storage::open_memory()?;
+        storage.set_embedding_model("default", EMBEDDER_MINILM_L6_V2)?;
+        storage.set_embedding_model("fast", "hash-fnv1a-384")?;
+        storage.set_embedding_model("quality", EMBEDDER_EMBEDDINGGEMMA_300M)?;
+        let fast = resolve_query_embedder_for_model(&storage, "fast");
+        assert!(fast.hash_index && !fast.degraded);
+        assert_eq!(fast.embedder.id(), "fnv1a-384");
+        assert!(fast.detail.contains("recorded at index time"));
+
+        let quality = resolve_query_embedder_for_model(&storage, "quality");
+        storage.set_embedding_model("default", EMBEDDER_EMBEDDINGGEMMA_300M)?;
+        for resolution in [quality, resolve_query_embedder(&storage)] {
+            assert!(resolution.degraded && !resolution.hash_index);
+            assert_eq!(resolution.embedder.id(), "fnv1a-384");
+            assert!(resolution.detail.contains(EMBEDDER_EMBEDDINGGEMMA_300M));
+            assert!(
+                resolution
+                    .detail
+                    .contains("Search does not download models")
+            );
         }
         Ok(())
     }
@@ -367,21 +409,27 @@ mod loading {
         assert!(embedder.is_semantic());
     }
 
-    /// EmbeddingGemma loading test - currently returns Unavailable error.
-    /// Will work when backend is implemented.
     #[test]
-    fn test_embeddinggemma_not_yet_available() {
-        let result = create_embedder(EMBEDDER_EMBEDDINGGEMMA_300M);
-        // Expected to fail with Unavailable until backend is implemented
-        assert!(result.is_err());
-        let err = match result {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("expected unavailable error"),
-        };
-        assert!(
-            err.contains("not implemented") || err.contains("unavailable"),
-            "Should indicate model is not implemented: {err}"
-        );
+    #[ignore = "requires cached EmbeddingGemma ONNX weights"]
+    fn test_cached_embeddinggemma_inference_at_native_and_reduced_dimensions() -> anyhow::Result<()>
+    {
+        use xf::embedder::RetrievalRole;
+        let registry = ModelRegistry::new();
+        for dims in [768, 128] {
+            let mut config = EmbedderConfig::new(EMBEDDER_EMBEDDINGGEMMA_300M);
+            config.dimensions = Some(dims);
+            let model = registry.cached_embedder(&config)?;
+            assert_eq!(model.dimension(), dims);
+            for role in [RetrievalRole::Query, RetrievalRole::Document] {
+                let vectors = model.embed_retrieval_batch(role, &["lunar orbit"])?;
+                assert_eq!(vectors.len(), 1);
+                let vector = &vectors[0];
+                assert_eq!(vector.len(), dims);
+                let squared_norm = vector.iter().map(|v| v * v).sum::<f32>();
+                assert!((squared_norm - 1.0).abs() < 1e-3, "{squared_norm}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

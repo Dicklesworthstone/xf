@@ -196,7 +196,7 @@ pub struct IndexArgs {
     #[arg(long)]
     pub model: Option<String>,
 
-    /// MRL dimension override (256, 512, 768, or 1024)
+    /// MRL dimension override (128, 256, 512, 768, or 1024)
     #[arg(long, value_parser = validate_mrl_dims)]
     pub dimensions: Option<usize>,
 }
@@ -271,7 +271,7 @@ pub struct SearchArgs {
     #[arg(long)]
     pub model: Option<String>,
 
-    /// MRL dimension override (256, 512, 768, or 1024)
+    /// MRL dimension override (128, 256, 512, 768, or 1024)
     #[arg(long, value_parser = validate_mrl_dims)]
     pub dimensions: Option<usize>,
 

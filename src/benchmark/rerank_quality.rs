@@ -260,7 +260,8 @@ impl RerankQualityBenchmark {
 
         for embedder in &self.embedders {
             tracing::info!(embedder = embedder.model_name(), "Embedding corpus");
-            let doc_embeddings = embedder.embed_batch(&doc_texts)?;
+            let doc_embeddings = embedder
+                .embed_retrieval_batch(crate::embedder::RetrievalRole::Document, &doc_texts)?;
 
             // Baseline: no reranking
             let (baseline_result, baseline_ndcg_values) =
@@ -345,7 +346,9 @@ impl RerankQualityBenchmark {
             let start = Instant::now();
 
             // Embed query
-            let query_embedding = embedder.embed(&query.text)?;
+            let input =
+                crate::fastembed_embedder::prepare_query_text(embedder.model_name(), &query.text);
+            let query_embedding = embedder.embed(&input)?;
 
             // Compute similarities and rank
             let mut scored: Vec<(usize, f32)> = doc_embeddings

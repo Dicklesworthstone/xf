@@ -411,6 +411,8 @@ mod search_inference {
         cmd.current_dir(dir.path())
             .env("XF_DAEMON_SOCK", dir.path().join("daemon.sock"))
             .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("HF_HOME", dir.path().join("empty-model-cache"))
+            .env("FASTEMBED_CACHE_DIR", dir.path().join("empty-model-cache"))
             .env("XF_DAEMON", "true")
             .env("XF_RERANKER", "none")
             .env_remove("XF_RERANK")
@@ -738,8 +740,8 @@ mod search_inference {
 
     #[test]
     fn daemon_search_does_not_load_the_local_query_model() -> anyhow::Result<()> {
-        // The registry knows this model but cannot load its backend. Successful
-        // retrieval therefore proves the daemon is consulted before local loading.
+        // The subprocess has an empty model cache. Only the daemon can
+        // produce the requested model's query vector.
         let model = "embeddinggemma-300m";
         for (slot, flags) in [
             ("default", vec!["--mode", "semantic", "--daemon"]),
@@ -774,7 +776,7 @@ mod search_inference {
                 } => {
                     assert_eq!(requested_model, model);
                     assert_eq!(dims, Some(768));
-                    assert_eq!(texts, ["needle"]);
+                    assert_eq!(texts, ["task: search result | query: needle"]);
                 }
                 other => panic!("expected query embedding, got {other:?}"),
             }
@@ -823,7 +825,7 @@ mod search_inference {
             if let Some(stub) = stub {
                 assert!(matches!(stub.join().expect("daemon stub panicked")?,
                     Request::Embed { model: requested, dims: Some(768), texts }
-                    if requested == model && texts == ["vectoronlyquery"]
+                    if requested == model && texts == ["task: search result | query: vectoronlyquery"]
                 ));
             }
         }
@@ -907,9 +909,9 @@ mod search_inference {
                     1
                 );
             } else {
-                assert!(
-                    String::from_utf8_lossy(&output.stderr).contains("backend not implemented")
-                );
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert!(error.contains("Search does not download models"), "{error}");
+                assert!(error.contains("empty-model-cache"), "{error}");
             }
             assert_eq!(
                 listener.accept().unwrap_err().kind(),

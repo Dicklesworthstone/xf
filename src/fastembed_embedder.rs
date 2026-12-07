@@ -20,6 +20,7 @@
 //! - Batching provides ~3x throughput improvement
 //! - Thread-safe via internal Mutex
 
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -33,6 +34,44 @@ use asupersync::Cx;
 use asupersync::runtime::{Runtime, RuntimeBuilder};
 use frankensearch_core::Embedder as FrankensearchEmbedder;
 use frankensearch_embed::FastEmbedEmbedder as FsFastEmbedder;
+
+/// Format an archive document for the selected model's retrieval task.
+#[must_use]
+pub fn prepare_document_text<'a>(model_name: &str, text: &'a str) -> Cow<'a, str> {
+    retrieval_input(model_name, text, "title: none | text: ")
+}
+
+/// Format a search query for the selected model's retrieval task.
+#[must_use]
+pub fn prepare_query_text<'a>(model_name: &str, text: &'a str) -> Cow<'a, str> {
+    retrieval_input(model_name, text, "task: search result | query: ")
+}
+
+fn is_embeddinggemma(model_name: &str) -> bool {
+    model_name.eq_ignore_ascii_case(crate::model_registry::EMBEDDER_EMBEDDINGGEMMA_300M)
+        || model_name.eq_ignore_ascii_case("google/embeddinggemma-300m")
+}
+
+fn retrieval_input<'a>(model_name: &str, text: &'a str, prefix: &str) -> Cow<'a, str> {
+    if !text.is_empty() && is_embeddinggemma(model_name) {
+        Cow::Owned(format!("{prefix}{text}"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn truncate_transformer(
+    model_name: &str,
+    supports_mrl: bool,
+    vector: &[f32],
+    dimension: usize,
+) -> EmbedderResult<Vec<f32>> {
+    let mut result = crate::embedder::truncate_mrl_prefix(supports_mrl, vector, dimension)?;
+    if is_embeddinggemma(model_name) {
+        l2_normalize(&mut result);
+    }
+    Ok(result)
+}
 
 /// Directory name where model files are stored.
 const MODEL_DIR_NAME: &str = "all-MiniLM-L6-v2";
@@ -522,7 +561,8 @@ impl Embedder for FastEmbedModelEmbedder {
         })?;
         tokenizer.with_padding(None);
         crate::embedder::overlapping_chunks(text, |chunk| {
-            let encoded = tokenizer.encode(chunk, true).map_err(|e| {
+            let input = prepare_document_text(&self.model_name, chunk);
+            let encoded = tokenizer.encode(&*input, true).map_err(|e| {
                 EmbedderError::InvalidInput(format!("cannot tokenize document chunk: {e}"))
             })?;
             Ok(encoded.len() <= limit)
@@ -615,6 +655,10 @@ impl Embedder for FastEmbedModelEmbedder {
         true
     }
 
+    fn truncate_embedding(&self, embedding: &[f32], target_dim: usize) -> EmbedderResult<Vec<f32>> {
+        truncate_transformer(&self.model_name, self.supports_mrl, embedding, target_dim)
+    }
+
     fn supports_mrl(&self) -> bool {
         self.supports_mrl
     }
@@ -623,6 +667,66 @@ impl Embedder for FastEmbedModelEmbedder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemma_retrieval_roles_and_reduced_dimensions() {
+        let gemma = crate::model_registry::EMBEDDER_EMBEDDINGGEMMA_300M;
+        assert_eq!(prepare_document_text(gemma, "星"), "title: none | text: 星");
+        assert_eq!(
+            prepare_query_text("google/EmbeddingGemma-300M", "星"),
+            "task: search result | query: 星"
+        );
+        assert!(matches!(
+            prepare_document_text("hash", "text"),
+            Cow::Borrowed("text")
+        ));
+        assert!(matches!(prepare_query_text(gemma, ""), Cow::Borrowed("")));
+        let full = [0.3, 0.4, 0.75_f32.sqrt()];
+        let reduced = truncate_transformer(gemma, true, &full, 2).unwrap();
+        assert!((reduced[0] - 0.6).abs() < 1e-6);
+        assert!((reduced[1] - 0.8).abs() < 1e-6);
+        assert!(truncate_transformer(gemma, true, &full, 4).is_err());
+        assert_eq!(
+            truncate_transformer(gemma, true, &[0.0; 3], 2).unwrap(),
+            [0.0; 2]
+        );
+    }
+
+    #[test]
+    fn gemma_cache_requires_external_weights_and_preserves_output_selection() -> anyhow::Result<()>
+    {
+        let model = EmbeddingModel::EmbeddingGemma300M;
+        let cache = tempfile::tempdir()?;
+        let repo = cache
+            .path()
+            .join("models--onnx-community--embeddinggemma-300m-ONNX");
+        let snapshot = repo.join("snapshots/test");
+        std::fs::create_dir_all(snapshot.join("onnx"))?;
+        std::fs::create_dir_all(repo.join("refs"))?;
+        std::fs::write(repo.join("refs/main"), "test")?;
+        for name in [
+            "onnx/model.onnx",
+            "tokenizer.json",
+            "config.json",
+            "special_tokens_map.json",
+            "tokenizer_config.json",
+        ] {
+            std::fs::write(snapshot.join(name), name)?;
+        }
+        assert!(cached_model_snapshot(&model, cache.path()).is_err());
+        std::fs::write(snapshot.join("onnx/model.onnx_data"), b"weights")?;
+        let definition = cached_model_definition(&model, cache.path())?;
+        assert_eq!(definition.pooling, Some(fastembed::Pooling::Mean));
+        assert!(matches!(
+            definition.output_key,
+            Some(fastembed::OutputKey::ByName("sentence_embedding"))
+        ));
+        assert_eq!(definition.external_initializers.len(), 1);
+        let external = &definition.external_initializers[0];
+        assert_eq!(external.file_name, "model.onnx_data");
+        assert_eq!(external.buffer, b"weights");
+        Ok(())
+    }
 
     #[test]
     fn cached_snapshot_requires_complete_selected_revision() -> anyhow::Result<()> {
