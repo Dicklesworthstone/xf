@@ -800,6 +800,33 @@ pub(crate) fn embed_hashed_documents(
 ) -> Result<Vec<([u8; 32], Vec<f32>)>> {
     use rayon::prelude::*;
 
+    if embedder.is_semantic() {
+        let mut generated = Vec::with_capacity(documents.len());
+        // Bound native inference memory independently of SQLite's page size.
+        for batch in documents.chunks(32) {
+            let inputs: Vec<_> = batch.iter().map(|(_, text, _)| text.as_str()).collect();
+            let vectors = embedder
+                .embed_retrieval_batch(crate::embedder::RetrievalRole::Document, &inputs)
+                .map_err(|error| {
+                    let ids: Vec<_> = batch.iter().map(|(id, _, _)| id.as_str()).collect();
+                    anyhow::anyhow!("Cannot embed document batch {}: {error}", ids.join(", "))
+                })?;
+            if vectors.len() != batch.len() {
+                return Err(anyhow::anyhow!(
+                    "Model returned {} vectors for {} documents in a batch",
+                    vectors.len(),
+                    batch.len()
+                )
+                .into());
+            }
+            for ((doc_id, _, hash), vector) in batch.iter().zip(vectors) {
+                validate_generated_embedding(&vector, embedder.dimension(), doc_id)?;
+                generated.push((*hash, vector));
+            }
+        }
+        return Ok(generated);
+    }
+
     documents
         .par_iter()
         .map(|(doc_id, canonical, hash)| {
@@ -1513,6 +1540,52 @@ mod tests {
                 "repaired vectors should reuse the next import"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_document_batches_preserve_prompts_order_and_content_hashes() -> Result<()> {
+        use crate::embedder::EmbedderResult;
+        use std::sync::Mutex;
+
+        struct BatchModel(Mutex<Vec<usize>>);
+        impl Embedder for BatchModel {
+            fn embed(&self, _text: &str) -> EmbedderResult<Vec<f32>> {
+                panic!("short semantic documents must use batch inference");
+            }
+            fn embed_batch(&self, texts: &[&str]) -> EmbedderResult<Vec<Vec<f32>>> {
+                self.0.lock().unwrap().push(texts.len());
+                Ok(texts
+                    .iter()
+                    .map(|text| {
+                        let number: u8 = text.strip_prefix("passage: doc ").unwrap().parse().unwrap();
+                        vec![f32::from(number), 1.0]
+                    })
+                    .collect())
+            }
+            fn id(&self) -> &str {
+                "multilingual-e5-small"
+            }
+            fn dimension(&self) -> usize {
+                2
+            }
+            fn is_semantic(&self) -> bool {
+                true
+            }
+        }
+        let documents: Vec<_> = (0_u8..67)
+            .map(|id| (id.to_string(), format!("doc {id}"), [id; 32]))
+            .collect();
+        let model = BatchModel(Mutex::default());
+        let rows = super::embed_hashed_documents(&model, &documents)?;
+        assert_eq!(*model.0.lock().unwrap(), [32, 32, 3]);
+        assert_eq!(rows.len(), documents.len());
+        for ((hash, vector), (_, _, expected_hash)) in rows.iter().zip(&documents) {
+            assert_eq!(hash, expected_hash);
+            assert_eq!(vector, &[f32::from(expected_hash[0]), 1.0]);
+        }
+        let incomplete = FailingEmbedder { missing_batch: true };
+        assert!(super::embed_hashed_documents(&incomplete, &documents).is_err());
         Ok(())
     }
 
