@@ -14,9 +14,10 @@ use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::{CompletionType, Config, EditMode, Editor, Helper};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tracing::{debug, info, trace, warn};
 
 use crate::output::Output;
@@ -370,6 +371,7 @@ pub fn render_repl_help(output: &Output) {
         println!("  :clear      - Clear screen");
         println!("  :limit N    - Set results per page");
         println!("  :type TYPE  - Filter by type (tweet|like|dm|grok|bookmark)");
+        println!("  :conversation ID|all - Search DMs in one conversation or clear the filter");
         println!("  :quit       - Exit REPL");
         println!();
         println!("Search Commands:");
@@ -406,6 +408,7 @@ pub fn render_repl_help(output: &Output) {
             (":status", "Show archive and index status"),
             (":clear", "Clear screen"),
             (":limit <n>", "Set results per page"),
+            (":conversation <id|all>", "Set or clear the DM search scope"),
             (
                 ":type <type>",
                 "Filter by doc type (tweet|like|dm|grok|bookmark)",
@@ -436,6 +439,7 @@ pub fn render_repl_help(output: &Output) {
             (":status", "Show archive and index status"),
             (":clear", "Clear screen"),
             (":limit <n>", "Set results per page"),
+            (":conversation <id|all>", "Set or clear the DM search scope"),
             (
                 ":type <type>",
                 "Filter by doc type (tweet|like|dm|grok|bookmark)",
@@ -503,6 +507,7 @@ pub struct ReplSession {
     in_pipeline: bool,
     search_mode: SearchMode,
     type_filter: Option<crate::search::DocType>,
+    conversation_filter: Option<String>,
     history_entries: Vec<HistoryEntry>,
     last_results: Vec<SearchResult>,
     last_query: Option<String>,
@@ -522,6 +527,24 @@ pub struct ReplSession {
     last_selected: Option<usize>,
     /// Named variables (for $name)
     named_vars: HashMap<String, String>,
+}
+
+/// One archive membership snapshot shared by lexical, fast and quality retrieval.
+struct SearchScope {
+    doc_type: Option<crate::search::DocType>,
+    message_ids: Option<Arc<HashSet<String>>>,
+}
+
+impl SearchScope {
+    fn doc_types(&self) -> Option<&[crate::search::DocType]> {
+        self.doc_type.as_ref().map(std::slice::from_ref)
+    }
+
+    fn limit(&self, available: usize) -> usize {
+        self.message_ids
+            .as_ref()
+            .map_or(available, |ids| ids.len().min(available))
+    }
 }
 
 #[derive(Default)]
@@ -572,6 +595,9 @@ enum Command {
     },
     TypeFilter {
         doc_type: Option<crate::search::DocType>,
+    },
+    ConversationFilter {
+        id: Option<String>,
     },
     Quit,
 }
@@ -758,9 +784,42 @@ fn refine_tokens(input: &str) -> Result<Vec<String>> {
 
 /// Commands available in the REPL for completion.
 const COMMANDS: &[&str] = &[
-    "search", "s", "list", "l", "refine", "r", "more", "m", "show", "context", "export", "e",
-    "stats", "set", "mode", ":mode", "history", ":history", "clear", ":clear", "status", ":status",
-    "limit", ":limit", "type", ":type", "help", ":help", "h", "?", "quit", ":quit", "exit", "q",
+    "search",
+    "s",
+    "list",
+    "l",
+    "refine",
+    "r",
+    "more",
+    "m",
+    "show",
+    "context",
+    "export",
+    "e",
+    "stats",
+    "set",
+    "mode",
+    ":mode",
+    "history",
+    ":history",
+    "clear",
+    ":clear",
+    "status",
+    ":status",
+    "limit",
+    ":limit",
+    "type",
+    ":type",
+    "conversation",
+    ":conversation",
+    "help",
+    ":help",
+    "h",
+    "?",
+    "quit",
+    ":quit",
+    "exit",
+    "q",
 ];
 
 /// List targets for completion.
@@ -938,7 +997,16 @@ impl XfCompleter {
         let prefix_lower = prefix.to_lowercase();
         // Only primary commands, not aliases
         let topics = [
-            "search", "list", "refine", "more", "show", "context", "export", "stats", "quit",
+            "search",
+            "list",
+            "refine",
+            "more",
+            "show",
+            "context",
+            "conversation",
+            "export",
+            "stats",
+            "quit",
         ];
         topics
             .iter()
@@ -1057,6 +1125,7 @@ pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConf
         in_pipeline: false,
         search_mode: SearchMode::Hybrid,
         type_filter: None,
+        conversation_filter: None,
         history_entries: Vec::new(),
         last_results: Vec::new(),
         last_query: None,
@@ -1127,6 +1196,14 @@ pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConf
 
 impl ReplSession {
     fn format_prompt(&self) -> String {
+        let prompt = self.format_context_prompt();
+        match &self.conversation_filter {
+            Some(id) => format!("[conversation {id:?}] {prompt}"),
+            None => prompt,
+        }
+    }
+
+    fn format_context_prompt(&self) -> String {
         if self.prompt_str == "xf> " {
             let output = Output::new_tty();
             let theme = Theme::for_terminal();
@@ -1268,6 +1345,9 @@ impl ReplSession {
                 let status_line =
                     ReplStatusLine::new(archive_name, doc_count, index_status, &theme);
                 output.print(&status_line.render(&output));
+                if let Some(id) = &self.conversation_filter {
+                    println!("Search conversation: {id:?}");
+                }
             }
             Command::Limit { limit } => {
                 if limit == 0 {
@@ -1279,10 +1359,41 @@ impl ReplSession {
                     format_number_usize(limit).cyan().bold()
                 );
             }
+            Command::ConversationFilter { id } => {
+                anyhow::ensure!(
+                    id.is_none()
+                        || self
+                            .type_filter
+                            .is_none_or(|t| t == crate::search::DocType::DirectMessage),
+                    "Use ':type all' or ':type dm' before setting a conversation."
+                );
+                if self.conversation_filter != id {
+                    self.conversation_filter = id;
+                    self.last_results.clear();
+                    self.last_selected = None;
+                    self.last_query = None;
+                    self.result_generation = None;
+                    self.current_offset = 0;
+                    self.next_offset = 0;
+                    self.prompt_context = PromptContext::Normal;
+                }
+                match &self.conversation_filter {
+                    Some(id) => println!("Searching DMs in conversation {id:?}"),
+                    None => println!("Conversation filter cleared"),
+                }
+            }
             Command::TypeFilter { doc_type } => {
+                anyhow::ensure!(
+                    self.conversation_filter.is_none()
+                        || doc_type.is_none_or(|t| t == crate::search::DocType::DirectMessage),
+                    "Use ':conversation all' before searching another document type."
+                );
                 self.type_filter = doc_type;
                 match doc_type {
                     Some(dt) => println!("Type filter set to {}", dt.as_str().cyan().bold()),
+                    None if self.conversation_filter.is_some() => {
+                        println!("Type filter cleared; searching this conversation's DMs");
+                    }
                     None => println!("Type filter cleared (searching all types)"),
                 }
             }
@@ -1411,8 +1522,19 @@ impl ReplSession {
         let source_generation = self.storage.lexical_generation()?;
         let index_current = self.refresh_lexical_index()?;
         let start = std::time::Instant::now();
-        let type_filter_copy = self.type_filter;
-        let doc_types_slice = type_filter_copy.as_ref().map(std::slice::from_ref);
+        let message_ids = self
+            .conversation_filter
+            .as_deref()
+            .map(|id| self.storage.conversation_message_ids(id).map(Arc::new))
+            .transpose()?;
+        let scope = SearchScope {
+            doc_type: if message_ids.is_some() {
+                Some(crate::search::DocType::DirectMessage)
+            } else {
+                self.type_filter
+            },
+            message_ids,
+        };
 
         // Cache one complete ranking for this query. Growing the candidate set
         // on `more` would reorder hybrid RRF results and could skip or repeat
@@ -1423,27 +1545,38 @@ impl ReplSession {
                 if let Some(engine) = self.search.as_ref().filter(|_| index_current) {
                     let limit = usize::try_from(engine.doc_count())
                         .context("Too many indexed documents for this platform")?;
-                    engine.search(query, doc_types_slice, limit)?
+                    engine.search_date_range_in_ids(
+                        query,
+                        scope.doc_types(),
+                        scope.limit(limit),
+                        None,
+                        None,
+                        None,
+                        scope.message_ids.as_deref(),
+                    )?
+                } else if let (Some(room), Some(ids)) =
+                    (&self.conversation_filter, &scope.message_ids)
+                {
+                    self.storage
+                        .search_conversation_fts(query, room, ids.len())?
                 } else {
                     let limit = usize::try_from(self.storage.indexable_document_count()?)
                         .context("Invalid searchable document count")?;
-                    self.storage.search_fts(query, doc_types_slice, limit)?
+                    self.storage.search_fts(query, scope.doc_types(), limit)?
                 }
             }
             SearchMode::Semantic => Vec::new(),
         };
 
         let mut results = match self.search_mode {
+            _ if scope.message_ids.as_ref().is_some_and(|ids| ids.is_empty()) => Vec::new(),
             SearchMode::Lexical => lexical_results,
-            SearchMode::Semantic | SearchMode::Hybrid => self.execute_semantic_or_hybrid(
-                query,
-                doc_types_slice,
-                lexical_results,
-                index_current,
-            )?,
+            SearchMode::Semantic | SearchMode::Hybrid => {
+                self.execute_semantic_or_hybrid(query, &scope, lexical_results, index_current)?
+            }
             SearchMode::TwoTier => self.execute_two_tier(
                 query,
-                doc_types_slice,
+                &scope,
                 lexical_results,
                 index_current,
                 &source_generation,
@@ -1597,7 +1730,7 @@ impl ReplSession {
     fn execute_semantic_or_hybrid(
         &mut self,
         query: &str,
-        doc_types_slice: Option<&[crate::search::DocType]>,
+        scope: &SearchScope,
         lexical_results: Vec<SearchResult>,
         index_current: bool,
     ) -> Result<Vec<SearchResult>> {
@@ -1625,13 +1758,13 @@ impl ReplSession {
         {
             match embedder.embed(&canonical_query, self.prefer_daemon, false) {
                 Ok(query_vec) => {
-                    let type_strs: Option<Vec<&str>> = doc_types_slice.map(|ts| {
-                        ts.iter()
-                            .copied()
-                            .map(crate::search::DocType::as_str)
-                            .collect()
-                    });
-                    vector_index.search_top_k(&query_vec, vector_index.len(), type_strs.as_deref())
+                    let kind = scope.doc_type.map(crate::search::DocType::as_str);
+                    vector_index.search_top_k_in_ids(
+                        &query_vec,
+                        scope.limit(vector_index.len()),
+                        kind.as_ref().map(std::slice::from_ref),
+                        scope.message_ids.as_deref(),
+                    )
                 }
                 Err(err)
                     if matches!(self.search_mode, SearchMode::Hybrid | SearchMode::TwoTier) =>
@@ -1679,7 +1812,7 @@ impl ReplSession {
     fn execute_two_tier(
         &mut self,
         query: &str,
-        doc_types_slice: Option<&[crate::search::DocType]>,
+        scope: &SearchScope,
         lexical_results: Vec<SearchResult>,
         index_current: bool,
         source_generation: &Option<String>,
@@ -1695,12 +1828,7 @@ impl ReplSession {
         let fast_count = self.storage.embedding_count_for_model("fast")?;
         let quality_count = self.storage.embedding_count_for_model("quality")?;
         if fast_count == 0 && quality_count == 0 && blend > 0.0 && blend < 1.0 {
-            return self.execute_semantic_or_hybrid(
-                query,
-                doc_types_slice,
-                lexical_results,
-                index_current,
-            );
+            return self.execute_semantic_or_hybrid(query, scope, lexical_results, index_current);
         }
         anyhow::ensure!(
             blend > 0.0 || fast_count > 0,
@@ -1714,13 +1842,7 @@ impl ReplSession {
         if canonical_query.is_empty() {
             return Ok(lexical_results);
         }
-        let type_strs: Option<Vec<&'static str>> = doc_types_slice.map(|types| {
-            types
-                .iter()
-                .copied()
-                .map(crate::search::DocType::as_str)
-                .collect()
-        });
+        let type_strs = scope.doc_type.map(|kind| vec![kind.as_str()]);
         let mut fast_hits = Vec::new();
         let mut fast_generation = None;
         if blend < 1.0 && fast_count > 0 {
@@ -1737,7 +1859,12 @@ impl ReplSession {
                     .as_ref()
                     .context("Fast vector index unavailable")?;
                 let query_vec = embedder.embed(&canonical_query, self.prefer_daemon, false)?;
-                let hits = index.search_top_k(&query_vec, index.len(), type_strs.as_deref());
+                let hits = index.search_top_k_in_ids(
+                    &query_vec,
+                    scope.limit(index.len()),
+                    type_strs.as_deref(),
+                    scope.message_ids.as_deref(),
+                );
                 anyhow::ensure!(
                     self.semantic_identity.as_ref()
                         == Some(&("fast".to_string(), generation.clone())),
@@ -1796,8 +1923,8 @@ impl ReplSession {
                 shared_model: self.query_model.clone(),
                 dimensions: self.query_dimensions,
                 doc_types: type_strs,
-                doc_ids: None,
-                candidates,
+                doc_ids: scope.message_ids.clone(),
+                candidates: scope.limit(candidates),
                 prefer_daemon: self.prefer_daemon,
                 require_daemon: false,
                 generation: quality_generation.clone(),
@@ -2583,6 +2710,20 @@ fn parse_command(input: &str) -> Result<Command> {
                 .map_err(|_| anyhow::anyhow!("Invalid limit: {limit_str}"))?;
             Ok(Command::Limit { limit })
         }
+        "conversation" | ":conversation" => {
+            let value = input.trim_start()[parts[0].len()..].trim();
+            let id = if value.is_empty() || value == "all" {
+                None
+            } else {
+                let mut args = refine_tokens(value)?;
+                anyhow::ensure!(
+                    args.len() == 1 && !args[0].trim().is_empty(),
+                    "Usage: :conversation <id|all> (quote IDs containing spaces)"
+                );
+                args.pop()
+            };
+            Ok(Command::ConversationFilter { id })
+        }
         "type" | ":type" => {
             let type_str = parts.get(1).copied().unwrap_or("all");
             let doc_type = parse_type_filter(type_str)?;
@@ -2870,6 +3011,11 @@ fn print_help(command: Option<&str>) {
             println!("{}", "show <number>".cyan());
             println!("  Show full details of a result by its number");
             println!("  Example: show 1");
+        }
+        Some("conversation" | ":conversation") => {
+            println!("{}", ":conversation <id|all>".cyan());
+            println!("  Search DMs in one conversation. Use 'list conversations' to find its ID.");
+            println!("  Use ':conversation all' to clear the filter.");
         }
         Some("context") => {
             println!("{}", "context [result-number]".cyan());
@@ -4244,6 +4390,7 @@ mod tests {
             in_pipeline: false,
             search_mode: SearchMode::Hybrid,
             type_filter: None,
+            conversation_filter: None,
             history_entries: Vec::new(),
             last_results: vec![SearchResult {
                 result_type: crate::SearchResultType::DirectMessage,
@@ -4438,6 +4585,7 @@ mod tests {
             in_pipeline: false,
             search_mode: SearchMode::Semantic,
             type_filter: None,
+            conversation_filter: None,
             history_entries: Vec::new(),
             last_results: Vec::new(),
             last_query: None,
@@ -4619,6 +4767,100 @@ mod tests {
         session.two_tier_config.blend_factor = 0.8;
         session.two_tier_config.quality_timeout_ms = 5_000;
         Ok((temp, session))
+    }
+
+    #[test]
+    fn conversation_filter_isolates_cached_rankings_across_search_modes() -> Result<()> {
+        use crate::embedder::Embedder;
+        use crate::model::{DirectMessage, DmConversation};
+
+        let temp = tempfile::tempdir()?;
+        let mut storage = Storage::open(temp.path().join("archive.db"))?;
+        let conversations: Vec<_> = [("first", "shared"), ("second", "elsewhere")]
+            .into_iter()
+            .map(|(room, id)| DmConversation {
+                conversation_id: room.into(),
+                messages: vec![DirectMessage {
+                    id: id.into(),
+                    conversation_id: room.into(),
+                    sender_id: "sender".into(),
+                    recipient_id: "recipient".into(),
+                    text: "needle".into(),
+                    created_at: Utc::now(),
+                    urls: Vec::new(),
+                    media_urls: Vec::new(),
+                }],
+            })
+            .collect();
+        let tweet = sample_stats_tweet("shared", "2025-01-01T00:00:00Z", "needle", 0, 0, &[], &[]);
+        storage.store_tweets(std::slice::from_ref(&tweet))?;
+        storage.store_dm_conversations(&conversations)?;
+        let embedder = crate::hash_embedder::HashEmbedder::default();
+        let vector = embedder.embed_query("vectorneedle")?;
+        for slot in ["default", "fast", "quality"] {
+            for (kind, id) in [("dm", "shared"), ("dm", "elsewhere"), ("tweet", "shared")] {
+                storage.store_embedding_with_model(id, kind, &vector, None, slot)?;
+            }
+            storage.set_embedding_model(slot, embedder.model_name())?;
+        }
+        storage.set_primary_embedding_model_id("default")?;
+        let engine = SearchEngine::open_memory()?;
+        let mut writer = engine.writer(15_000_000)?;
+        engine.index_tweets(&mut writer, &[tweet])?;
+        engine.index_dms(&mut writer, &conversations)?;
+        engine.commit_for_storage(&mut writer, &storage)?;
+        drop(writer);
+        let mut session = make_stats_test_session(storage);
+        assert!(matches!(
+            parse_command(r#":conversation "room's | one""#)?,
+            Command::ConversationFilter { id: Some(id) } if id == "room's | one"
+        ));
+        session.execute_single(":type tweet")?;
+        assert!(session.execute_single(":conversation first").is_err());
+        session.execute_single(":type all")?;
+        session.execute_single(":conversation first")?;
+        assert!(session.format_prompt().contains("first"));
+        assert!(session.execute_single(":type tweet").is_err());
+        session.search_mode = SearchMode::Lexical;
+        session.run_search("needle")?;
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(session.last_results[0].metadata["conversation_id"], "first");
+        session.search = Some(engine);
+        for (mode, query) in [
+            (SearchMode::Lexical, "needle"),
+            (SearchMode::Semantic, "vectorneedle"),
+            (SearchMode::Hybrid, "vectorneedle"),
+            (SearchMode::TwoTier, "vectorneedle"),
+        ] {
+            session.search_mode = mode;
+            session.two_tier_config.blend_factor = 0.5;
+            session.two_tier_config.quality_timeout_ms = 5_000;
+            session.run_search_with_initial(query, |page| {
+                assert!(
+                    page.iter()
+                        .all(|r| r.metadata["conversation_id"] == "first")
+                );
+                Ok(())
+            })?;
+            assert_eq!(session.last_results.len(), 1, "{mode}");
+            assert_eq!(session.last_results[0].metadata["conversation_id"], "first");
+        }
+        // A warmed quality cache must use the new request's room membership.
+        session.execute_single(":conversation second")?;
+        assert!(session.last_results.is_empty());
+        assert!(session.last_selected.is_none());
+        session.two_tier_config.blend_factor = 1.0;
+        session.run_search("vectorneedle")?;
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(session.last_results[0].id, "elsewhere");
+        session.execute_single(":conversation missing")?;
+        session.run_search("vectorneedle")?;
+        assert!(session.last_results.is_empty());
+        session.execute_single(":conversation all")?;
+        session.search_mode = SearchMode::Lexical;
+        session.run_search("needle")?;
+        assert_eq!(session.last_results.len(), 3);
+        Ok(())
     }
 
     #[test]
@@ -5937,6 +6179,7 @@ mod tests {
             in_pipeline: false,
             search_mode: SearchMode::Hybrid,
             type_filter: None,
+            conversation_filter: None,
             history_entries: Vec::new(),
             last_results: Vec::new(),
             last_query: None,

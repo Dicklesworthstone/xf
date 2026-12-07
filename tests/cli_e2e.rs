@@ -772,6 +772,7 @@ fn conversation_search_restricts_each_ranking_before_pagination() {
         store.store_embeddings_batch_with_model(&vectors, slot).unwrap();
         store.set_embedding_model(slot, "hash-fnv1a-384").unwrap();
     }
+    store.set_primary_embedding_model_id("default").unwrap();
     drop(store);
 
     for sqlite_only in [false, true] {
