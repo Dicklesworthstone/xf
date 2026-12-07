@@ -590,7 +590,10 @@ impl ArchiveParser {
                             "{}: expected an event object",
                             context()
                         );
-                        let Some(mc) = message.get("messageCreate") else {
+                        let Some(mc) = message
+                            .get("messageCreate")
+                            .or_else(|| message.get("welcomeMessageCreate"))
+                        else {
                             if let Some(details) = Self::parse_dm_group_event(message) {
                                 groups
                                     .entry(conversation_id.to_string())
@@ -698,7 +701,9 @@ impl ArchiveParser {
             id: id.to_string(),
             conversation_id: conversation_id.to_string(),
             sender_id: Self::required_id(message, "senderId")?.to_string(),
+            // Group events omit the recipient or use "0" in its place.
             recipient_id: Self::optional_string(message, "recipientId")?
+                .filter(|id| *id != "0")
                 .unwrap_or("group")
                 .to_string(),
             text: Self::required_string(message, "text")?.to_string(),
@@ -2120,8 +2125,8 @@ mod tests {
             "direct-messages-part1.js",
             &serde_json::json!([
                 {"dmConversation": {"conversationId": "direct", "messages": [
-                    {"messageCreate": {"id": "recovered", "senderId": "b", "recipientId": "a", "text": "First 🦀", "createdAt": "2025-01-10T12:00:00Z"}},
-                    {"messageCreate": {"id": "late", "senderId": "a", "recipientId": "b", "text": "Duplicate", "createdAt": "2025-01-10T13:00:00Z"}}
+                    {"welcomeMessageCreate": {"id": "recovered", "senderId": "b", "recipientId": "a", "text": "First 🦀", "createdAt": "2025-01-10T12:00:00Z"}},
+                    {"welcomeMessageCreate": {"id": "late", "senderId": "a", "recipientId": "b", "text": "Duplicate", "createdAt": "2025-01-10T13:00:00Z"}}
                 ]}}
             ]),
         );
@@ -2142,6 +2147,7 @@ mod tests {
         assert_eq!(conversations[0].messages.len(), 2);
         assert_eq!(conversations[0].messages[0].id, "recovered");
         assert_eq!(conversations[0].messages[0].text, "First 🦀");
+        assert_eq!(conversations[0].messages[0].recipient_id, "a");
         assert_eq!(conversations[0].messages[1].text, "Second");
         assert_eq!(conversations[1].messages[0].recipient_id, "group");
         assert_eq!(
