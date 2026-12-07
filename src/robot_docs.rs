@@ -603,6 +603,13 @@ fn commands() -> Vec<CommandDoc> {
                     required: false,
                 },
                 FlagDoc {
+                    name: "--report".into(),
+                    short: None,
+                    description: "Readable offline report in html or markdown, for any export target".into(),
+                    default: None,
+                    required: false,
+                },
+                FlagDoc {
                     name: "--output".into(),
                     short: Some("-o".into()),
                     description: "Output file (stdout if not specified)".into(),

@@ -1,4 +1,6 @@
 //! Export indexed records from one SQLite snapshot.
+mod report;
+
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -199,6 +201,7 @@ impl<'a> Export<'a> {
                     Ok(())
                 })?;
             }
+            ExportFormat::Report(format) => report::write(self, out, *format)?,
             ExportFormat::Toon => {
                 // The TOON codec selects a tabular layout using the collection as a whole.
                 let value = if all {
@@ -428,6 +431,50 @@ mod tests {
         assert!(messages.iter().all(|dm| dm.conversation_id == "room_1"));
 
         assert!(Export::new(&store, &ExportTarget::All, None, Some("room_1")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reports_stream_only_the_selected_transcript_and_escape_archived_markup() -> Result<()> {
+        use xf::ReportFormat;
+
+        let temp = tempfile::tempdir()?;
+        let store = Storage::open(temp.path().join("archive.db"))?;
+        store.connection().execute_batch(
+            "INSERT INTO dm_conversations(conversation_id, participant_ids, message_count)
+             VALUES ('room<&', 'a,b', 2), ('other', 'a,c', 1);
+             INSERT INTO direct_messages(id,conversation_id,sender_id,recipient_id,text,created_at,urls_json,media_urls_json)
+             VALUES ('2','room<&','b','a','second','2025-01-02T00:00:00Z','[]','[]'),
+                    ('1','room<&','a','b','<img src=x> [read](outside)','2025-01-01T00:00:00Z','[]','[]'),
+                    ('3','other','a','c','unrelated conversation','2025-01-01T00:00:00Z','[]','[]');",
+        )?;
+        for format in [ReportFormat::Html, ReportFormat::Markdown] {
+            let mut out = Vec::new();
+            Export::new(&store, &ExportTarget::Dms, Some(1), Some("room<&"))?
+                .write_data(&mut out, &ExportFormat::Report(format))?;
+            let text = String::from_utf8(out)?;
+            assert!(text.contains("Direct messages"));
+            assert!(text.contains("sender id"));
+            assert!(!text.contains("second") && !text.contains("unrelated conversation"));
+            assert!(!text.contains("<img src=x>"));
+            match format {
+                ReportFormat::Html => {
+                    assert!(text.contains("room&lt;&amp;"));
+                    assert!(text.contains("&lt;img src=x&gt;"));
+                    assert!(text.trim_end().ends_with("</html>"));
+                }
+                ReportFormat::Markdown => {
+                    assert!(text.contains(r"\[read\]\(outside\)"));
+                    assert!(text.contains(r"\<img src\=x\>"));
+                }
+            }
+            let mut all = Vec::new();
+            Export::new(&store, &ExportTarget::All, Some(0), None)?
+                .write_data(&mut all, &ExportFormat::Report(format))?;
+            let all = String::from_utf8(all)?;
+            assert_eq!(all.matches("No records.").count(), SECTIONS.len());
+            assert!(all.contains("Grok messages"));
+        }
         Ok(())
     }
 

@@ -659,6 +659,13 @@ xf export dms --conversation 123-456 --format jsonl -o transcript.jsonl
 xf export likes --format csv -o likes.csv
 ```
 
+Use `--report html` for a self-contained report you can open offline, or `--report markdown` for a readable text copy. Reports support the same collections, limits, and chronological DM transcripts as data exports.
+
+```bash
+xf export all --report html -o archive.html
+xf export dms --conversation 123-456 --report markdown -o transcript.md
+```
+
 ### `xf doctor`
 
 Run archive, SQLite, FTS5, Tantivy, and vector index diagnostics.

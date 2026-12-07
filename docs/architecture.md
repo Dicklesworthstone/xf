@@ -260,6 +260,8 @@ The hybrid approach gives us:
 - **Tantivy** for blazing-fast text search
 - **SQLite** for structured queries, statistics, and automatic FTS5 fallback when the Tantivy index directory is absent
 
+Archive reports stream the selected records from one SQLite snapshot. HTML and Markdown share the same collection cursors and chronological DM transcript query as the structured exports.
+
 ### Why Parse JavaScript Files?
 
 X exports data as JavaScript files (`window.YTD.* = [...]`) rather than
@@ -286,4 +288,3 @@ rayon provides 3-4x speedup on typical multi-core systems.
 
 1. **Remote Search**: Optional local HTTP API mode
 2. **Multiple Archives**: Unified search across multiple X accounts
-3. **Additional Export Formats**: Markdown and HTML archive reports

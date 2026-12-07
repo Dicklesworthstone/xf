@@ -411,10 +411,10 @@ pub struct ExportArgs {
     #[arg(long, short = 'o')]
     pub output: Option<PathBuf>,
 
-    // The export format comes from the global --format/-f (json, jsonl or csv;
-    // any other value exports JSON). A second --format here made clap panic on
-    // every `xf export` call, because argument names must be unique across
-    // globals and subcommands.
+    /// Write a self-contained, human-readable archive report.
+    #[arg(long, value_enum, conflicts_with = "format")]
+    pub report: Option<ReportFormat>,
+
     /// Limit number of items
     #[arg(long, short = 'n')]
     pub limit: Option<usize>,
@@ -831,7 +831,7 @@ pub enum ListTarget {
     Account,
 }
 
-#[derive(ValueEnum, Clone, Debug, Default)]
+#[derive(ValueEnum, Clone, Debug, Default, PartialEq, Eq)]
 pub enum ExportTarget {
     #[default]
     #[value(alias = "tweet")]
@@ -856,6 +856,12 @@ pub enum ExportTarget {
     All,
 }
 
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportFormat {
+    Html,
+    Markdown,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ExportFormat {
     #[default]
@@ -863,6 +869,7 @@ pub enum ExportFormat {
     Jsonl,
     Csv,
     Toon,
+    Report(ReportFormat),
 }
 
 impl ExportFormat {
@@ -986,6 +993,14 @@ mod tests {
             assert_eq!(cli.format, OutputFormat::Json);
         }
         assert!(Cli::try_parse_from(["xf", "models", "download"]).is_err());
+    }
+
+    #[test]
+    fn reports_are_an_export_format_choice() {
+        let cli = Cli::try_parse_from(["xf", "export", "all", "--report", "html"]).unwrap();
+        let Some(Commands::Export(args)) = cli.command else { panic!("expected export") };
+        assert_eq!(args.report, Some(ReportFormat::Html));
+        assert!(Cli::try_parse_from(["xf", "export", "all", "--report", "html", "--format", "csv"]).is_err());
     }
 
     #[test]

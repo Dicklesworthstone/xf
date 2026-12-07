@@ -4588,7 +4588,7 @@ fn cmd_export(cli: &Cli, args: &cli::ExportArgs, output: &Output) -> Result<()> 
         args.limit,
         args.conversation.as_deref(),
     )?;
-    let format = ExportFormat::from_output(&cli.format);
+    let format = args.report.map_or_else(|| ExportFormat::from_output(&cli.format), ExportFormat::Report);
 
     if let Some(path) = &args.output {
         export.to_file(path, &db_path, &format)?;
