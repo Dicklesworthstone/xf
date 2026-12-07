@@ -41,7 +41,7 @@ pub struct ClientConfig {
     pub pid_path: PathBuf,
     /// Timeout for connecting to the daemon.
     pub connect_timeout: Duration,
-    /// Timeout for individual requests.
+    /// Time allowed per connected attempt to write the request and receive its reply.
     pub request_timeout: Duration,
     /// Maximum number of retry attempts.
     pub max_retries: u8,
@@ -264,7 +264,6 @@ impl DaemonClient {
 
     /// Try to send a request once.
     #[cfg(unix)]
-    #[allow(clippy::cast_possible_truncation)]
     async fn try_send(&mut self, request: &Request) -> anyhow::Result<Response> {
         // Connect (with potential spawn)
         let mut stream = self.connect().await?;
@@ -276,12 +275,22 @@ impl DaemonClient {
 
         // Serialize and send
         let bytes = rmp_serde::to_vec(&envelope)?;
-        stream.write_u32(bytes.len() as u32).await?;
-        stream.write_all(&bytes).await?;
+        let len = u32::try_from(bytes.len())?;
+        let mut sent = false;
+        let reply = tokio::time::timeout(self.config.request_timeout, async {
+            stream.write_u32(len).await?;
+            stream.write_all(&bytes).await?;
+            sent = true;
+            Self::read_response(&mut stream, id).await
+        })
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("daemon request timeout")));
 
         // The daemon dispatches only complete frames. After this write, a lost
         // acknowledgement must not replay a mutation or trigger local fallback.
-        let reply = self.read_response(&mut stream, id).await;
+        if !sent {
+            return reply;
+        }
         match request {
             Request::SubmitEmbeddingJob { .. }
             | Request::CancelEmbeddingJob { .. }
@@ -295,22 +304,15 @@ impl DaemonClient {
     }
 
     #[cfg(unix)]
-    async fn read_response(&self, stream: &mut UnixStream, id: u64) -> anyhow::Result<Response> {
-        let resp_len = tokio::time::timeout(self.config.request_timeout, stream.read_u32())
-            .await
-            .map_err(|_| anyhow::anyhow!("response timeout"))?? as usize;
+    async fn read_response(stream: &mut UnixStream, id: u64) -> anyhow::Result<Response> {
+        let resp_len = stream.read_u32().await? as usize;
 
         if resp_len > 10 * 1024 * 1024 {
             anyhow::bail!("response too large: {resp_len} bytes");
         }
 
         let mut resp_buf = vec![0u8; resp_len];
-        tokio::time::timeout(
-            self.config.request_timeout,
-            stream.read_exact(&mut resp_buf),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("response read timeout"))??;
+        stream.read_exact(&mut resp_buf).await?;
 
         // Decode response envelope
         let resp_envelope: Envelope = rmp_serde::from_slice(&resp_buf)?;
@@ -665,6 +667,50 @@ impl Default for InferenceMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn request_timeout_covers_blocked_writes_and_preserves_delivery_state()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let socket = dir.path().join("stalled.sock");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let mut client = DaemonClient::with_config(ClientConfig {
+            request_timeout: Duration::from_millis(50),
+            max_retries: 0,
+            ..ClientConfig::default()
+                .with_socket_path(socket)
+                .without_auto_spawn()
+        });
+
+        // Hold the accepted socket open without draining it. This frame is
+        // within the protocol limit but much larger than a Unix socket buffer.
+        let request = Request::CancelEmbeddingJob {
+            db_path: "x".repeat(4 * 1024 * 1024),
+            model_id: None,
+        };
+        let (accepted, result) = tokio::join!(
+            listener.accept(),
+            tokio::time::timeout(Duration::from_secs(5), client.send(request)),
+        );
+        let error = result?.expect_err("blocked frame write must time out");
+        assert!(error.to_string().contains("daemon request timeout"));
+        assert!(!error.is::<UnconfirmedDaemonRequest>());
+        let (mut stream, _) = accepted?;
+        let frame_len = stream.read_u32().await? as usize;
+        let received = stream.read_to_end(&mut Vec::new()).await?;
+        assert!(received < frame_len);
+
+        // A complete mutation with a stalled acknowledgement is ambiguous.
+        let (accepted, result) = tokio::join!(listener.accept(), client.shutdown());
+        let (mut stream, _) = accepted?;
+        let mut frame = vec![0; stream.read_u32().await? as usize];
+        stream.read_exact(&mut frame).await?;
+        let envelope: Envelope = rmp_serde::from_slice(&frame)?;
+        assert!(matches!(envelope.to_request()?, Request::Shutdown));
+        assert!(result.unwrap_err().is::<UnconfirmedDaemonRequest>());
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[tokio::test]
