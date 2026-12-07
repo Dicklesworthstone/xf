@@ -5,7 +5,7 @@
 
 use crate::model::{
     Account, ArchiveInfo, Block, Bookmark, DirectMessage, DmArchive, DmConversation,
-    DmGroupDetails, Follower, Following, GrokMessage, Like, Mute, Profile, Tweet, TweetArchive,
+    DmGroupDetails, Follower, Following, GrokMessage, Like, Mute, NoteTweet, Profile, Tweet, TweetArchive,
     TweetMedia, TweetUrl, UserMention, VideoVariant,
 };
 use anyhow::{Context, Result};
@@ -36,15 +36,6 @@ const DM_STEMS: &[&str] = &[
     "direct-message",
     "direct-message-group",
 ];
-
-/// Long-form bodies have their own identity, distinct from the status ID.
-/// Archive shape: https://github.com/syumai/x-archive-parser/blob/main/archive/notetweet.go
-#[derive(PartialEq, Eq)]
-struct NoteTweet {
-    id: String,
-    created_at: DateTime<Utc>,
-    text: String,
-}
 
 /// Parser for X archive data
 pub struct ArchiveParser {
@@ -287,8 +278,7 @@ impl ArchiveParser {
         tweets.retain(|tweet| seen_ids.insert(tweet.id.clone()));
         let mut archive = TweetArchive {
             tweets,
-            unresolved_previews: Vec::new(),
-            confirmed_notes: Vec::new(),
+            ..TweetArchive::default()
         };
         self.restore_note_tweet_text(&mut archive)?;
         if archive.tweets.iter().any(|tweet| !tweet.media.is_empty()) {
@@ -314,7 +304,6 @@ impl ArchiveParser {
     /// Both sides of the match must be unique. Ordinary posts and retweets keep
     /// their original text, and every other tweet field remains untouched.
     fn restore_note_tweet_text(&self, archive: &mut TweetArchive) -> Result<()> {
-        let tweets = &mut archive.tweets;
         let mut notes: HashMap<String, Vec<NoteTweet>> = HashMap::new();
         let mut invalid_records = 0;
         self.visit_parts(NOTE_TWEET_STEMS, |_, items| {
@@ -333,18 +322,34 @@ impl ArchiveParser {
             }
             Ok(())
         })?;
+        let note_count = notes.len();
+        let restored = Self::match_note_bodies(archive, &notes, &HashSet::new());
+        archive.notes = notes;
+        let unmatched = note_count - restored;
+        if unmatched > 0 || invalid_records > 0 {
+            warn!(restored, unmatched, invalid_records,
+                "Some long-form notes could not be uniquely matched within this archive");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn match_note_bodies(
+        archive: &mut TweetArchive,
+        notes: &HashMap<String, Vec<NoteTweet>>,
+        blocked: &HashSet<String>,
+    ) -> usize {
+        let tweets = &mut archive.tweets;
         archive.unresolved_previews = tweets
             .iter()
             .enumerate()
             .filter_map(|(index, tweet)| Self::status_note_preview(tweet).map(|_| index))
             .collect();
-        let note_count = notes.len();
-        if note_count == 0 && invalid_records == 0 {
-            return Ok(());
+        if notes.is_empty() {
+            return 0;
         }
         let notes: Vec<_> = notes
             .values()
-            .flat_map(|variants| variants.iter().map(move |note| (note, variants.len() == 1)))
+            .flat_map(|variants| variants.iter().map(move |note| (note, variants.len() == 1 && !blocked.contains(&note.id))))
             .collect();
         let mut matches = vec![Vec::new(); tweets.len()];
         let mut note_matches = vec![0; notes.len()];
@@ -379,24 +384,16 @@ impl ArchiveParser {
                 && note_matches[*note_index] == 1
                 && notes[*note_index].1
             {
-                tweet.full_text.clone_from(&notes[*note_index].0.text);
+                archive.original_previews.insert(index, std::mem::replace(
+                    &mut tweet.full_text, notes[*note_index].0.text.clone(),
+                ));
                 archive.confirmed_notes.push(index);
             }
         }
-        let restored = archive.confirmed_notes.len();
-        let unmatched = note_count - restored;
-        if unmatched > 0 || invalid_records > 0 {
-            warn!(
-                restored,
-                unmatched,
-                invalid_records,
-                "Some long-form note bodies could not be uniquely matched; existing tweet text was retained"
-            );
-        }
-        Ok(())
+        archive.confirmed_notes.len()
     }
 
-    fn status_note_preview(tweet: &Tweet) -> Option<&str> {
+    pub(crate) fn status_note_preview(tweet: &Tweet) -> Option<&str> {
         if tweet.is_retweet || tweet.full_text.starts_with("RT @") {
             return None;
         }

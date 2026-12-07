@@ -2,6 +2,7 @@
 //!
 //! Provides persistent storage with optimized schema for fast queries.
 
+mod notes;
 mod records;
 pub use records::ArchiveRecord;
 
@@ -22,7 +23,7 @@ use std::path::Path;
 use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf};
 use tracing::info;
 
-const SCHEMA_VERSION: i32 = 11;
+const SCHEMA_VERSION: i32 = 12;
 
 /// Input preparation and vector geometry used by newly published embeddings.
 pub const EMBEDDING_PIPELINE_REVISION: &str = "retrieval-v2";
@@ -578,7 +579,9 @@ impl Storage {
                 self.migrate_v7_embedding_chunks()?;
             }
 
-            self.migrate_v11_grok_identities()?;
+            if current_version < 11 {
+                self.migrate_v11_grok_identities()?;
+            }
             self.set_schema_version(SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -659,6 +662,8 @@ impl Storage {
             "DELETE FROM direct_messages;
              DELETE FROM dm_group_metadata;
              DELETE FROM dm_conversations;
+             DELETE FROM archive_note_variants;
+             DELETE FROM archive_note_sources;
              DELETE FROM confirmed_note_tweets;
              DELETE FROM tweets;
              DELETE FROM likes;
@@ -1270,6 +1275,27 @@ impl Storage {
                 DELETE FROM confirmed_note_tweets WHERE tweet_id = OLD.id;
             END;
 
+            -- Long-form records may arrive in a different incremental export than their statuses.
+            CREATE TABLE IF NOT EXISTS archive_note_variants (
+                note_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                second INTEGER NOT NULL,
+                body TEXT NOT NULL,
+                PRIMARY KEY(note_id, created_at, body)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS idx_archive_note_second ON archive_note_variants(second);
+            CREATE TABLE IF NOT EXISTS archive_note_sources (
+                tweet_id TEXT PRIMARY KEY REFERENCES tweets(id) ON DELETE CASCADE,
+                preview TEXT NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS clear_changed_note_source
+            AFTER UPDATE OF created_at, full_text, is_retweet, urls_json ON tweets
+            WHEN OLD.created_at IS NOT NEW.created_at OR OLD.full_text IS NOT NEW.full_text
+                 OR OLD.is_retweet IS NOT NEW.is_retweet OR OLD.urls_json IS NOT NEW.urls_json
+            BEGIN
+                DELETE FROM archive_note_sources WHERE tweet_id = OLD.id;
+            END;
+
             -- Likes
             CREATE TABLE IF NOT EXISTS likes (
                 tweet_id TEXT PRIMARY KEY,
@@ -1570,18 +1596,63 @@ impl Storage {
     /// Merge stored Note bodies into unresolved previews and save the same text used for indexing.
     pub fn store_tweet_archive(&mut self, archive: &mut TweetArchive) -> Result<usize> {
         let tx = self.conn.savepoint()?;
-        let restored = Self::stored_note_bodies(&tx, archive)?;
-        let count =
-            Self::store_tweet_rows(&tx, &archive.tweets, &archive.confirmed_notes, &restored)?;
+        let mut restored = Self::stored_note_bodies(&tx, archive)?;
+        let plan = notes::reconcile(&tx, archive)?;
+        let mut confirmed: HashSet<_> = archive.confirmed_notes.iter().copied().collect();
+        for (index, (body, is_note)) in plan.incoming {
+            confirmed.remove(&index);
+            restored.insert(index, (body, is_note));
+        }
+        for (&index, (_, is_note)) in &restored {
+            if *is_note {
+                confirmed.insert(index);
+            }
+        }
+        let mut confirmed: Vec<_> = confirmed.into_iter().collect();
+        let count = Self::store_tweet_rows(&tx, &archive.tweets, &confirmed, &restored)?;
+        let extra = if plan.retained.is_empty() {
+            0
+        } else {
+            Self::store_tweet_rows(&tx, &plan.retained, &plan.retained_notes, &HashMap::new())?
+        };
+        {
+            // An explicitly supplied complete status can have exactly the same
+            // text as an older enriched row. Its old truncation is no longer
+            // evidence, even when no UPDATE trigger observes a body change.
+            let mut select = tx.prepare("SELECT tweet_id FROM archive_note_sources")?;
+            let previous: HashSet<String> = select.query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if !previous.is_empty() {
+                let mut remove = tx.prepare("DELETE FROM archive_note_sources WHERE tweet_id = ?")?;
+                for tweet in &archive.tweets {
+                    if previous.contains(&tweet.id) && !plan.sources.contains_key(&tweet.id) {
+                        remove.execute([&tweet.id])?;
+                    }
+                }
+            }
+            let mut insert = tx.prepare(
+                "INSERT INTO archive_note_sources (tweet_id, preview) VALUES (?1, ?2)
+                 ON CONFLICT(tweet_id) DO UPDATE SET preview = excluded.preview",
+            )?;
+            for (id, preview) in &plan.sources {
+                insert.execute(params![id, preview])?;
+            }
+        }
         tx.commit()?;
-        for (index, (body, confirmed)) in restored {
+        for (index, (body, _)) in restored {
             archive.tweets[index].full_text = body;
-            if confirmed {
-                archive.confirmed_notes.push(index);
+        }
+        let incoming_count = archive.tweets.len();
+        confirmed.extend(plan.retained_notes.iter().map(|i| incoming_count + i));
+        archive.confirmed_notes = confirmed;
+        archive.tweets.extend(plan.retained);
+        for (i, tweet) in archive.tweets.iter().enumerate() {
+            if let Some(source) = plan.sources.get(&tweet.id) {
+                archive.original_previews.insert(i, source.clone());
             }
         }
         archive.unresolved_previews.clear();
-        Ok(count)
+        Ok(count + extra)
     }
 
     /// Store tweets in a transaction.
@@ -6656,6 +6727,36 @@ mod tests {
     }
 
     #[test]
+    fn failed_note_only_import_rolls_back_orphan_evidence_and_retries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data)?;
+        let parser = crate::parser::ArchiveParser::new(dir.path());
+        let file = data.join("tweets.js");
+        std::fs::write(&file, r#"window.YTD.tweets.part0 = [{"tweet":{"id_str":"status","created_at":"Fri Jan 09 15:12:21 +0000 2026","full_text":"A preview…"}}];"#)?;
+        let mut storage = Storage::open_memory()?;
+        storage.store_tweet_archive(&mut parser.parse_tweet_archive()?)?;
+        std::fs::remove_file(file)?;
+        std::fs::write(data.join("note-tweet.js"), r#"window.YTD.note_tweet.part0 = [{"noteTweet":{"noteTweetId":"note","createdAt":"2026-01-09T15:12:21.123Z","core":{"text":"A preview with a tail"}}}];"#)?;
+        let mut later = parser.parse_tweet_archive()?;
+        assert!(later.tweets.is_empty());
+        storage.conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_note BEFORE UPDATE ON tweets
+             BEGIN SELECT RAISE(ABORT, 'reject replacement'); END;"
+        )?;
+        assert!(storage.store_tweet_archive(&mut later).is_err());
+        assert!(later.tweets.is_empty());
+        assert_eq!(storage.conn.query_row("SELECT COUNT(*) FROM archive_note_variants", [], |row| row.get::<_, i64>(0))?, 0);
+        assert_eq!(storage.get_tweet("status")?.unwrap().full_text, "A preview…");
+        storage.conn.execute("DROP TRIGGER reject_note", [])?;
+        assert_eq!(storage.store_tweet_archive(&mut later)?, 1);
+        assert_eq!(later.tweets[0].id, "status");
+        assert_eq!(later.tweets[0].full_text, "A preview with a tail");
+        assert_eq!(storage.store_tweet_archive(&mut parser.parse_tweet_archive()?)?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn v9_note_text_survives_upgrade_and_replacing_a_status_clears_its_provenance() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("archive.db");
@@ -6675,6 +6776,7 @@ mod tests {
             tweets: vec![tweet.clone()],
             unresolved_previews: vec![0],
             confirmed_notes: vec![],
+            ..TweetArchive::default()
         };
         let mut partial = preview();
         storage.store_tweet_archive(&mut partial)?;

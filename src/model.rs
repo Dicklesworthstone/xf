@@ -27,11 +27,22 @@ pub struct Tweet {
 }
 
 /// Status records and the unresolved truncation markers in this archive.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct TweetArchive {
     pub tweets: Vec<Tweet>,
     pub(crate) unresolved_previews: Vec<usize>,
     pub(crate) confirmed_notes: Vec<usize>,
+    #[serde(default)]
+    pub(crate) original_previews: std::collections::HashMap<usize, String>,
+    #[serde(default)]
+    pub(crate) notes: std::collections::HashMap<String, Vec<NoteTweet>>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NoteTweet {
+    pub(crate) id: String,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) text: String,
 }
 
 /// A user mention in a tweet

@@ -377,6 +377,77 @@ fn partial_import_keeps_note_tails_searchable_across_index_rebuilds() -> anyhow:
 }
 
 #[test]
+fn note_only_and_status_only_imports_reconcile_and_retract_across_restarts() -> anyhow::Result<()> {
+    let root = TempDir::new()?;
+    let archive = root.path().join("archive");
+    let data = archive.join("data");
+    std::fs::create_dir_all(&data)?;
+    std::fs::write(data.join("manifest.js"), r#"window.YTD.manifest = {"userInfo":{"accountId":"1","userName":"test"}};"#)?;
+    let db = root.path().join("archive.db");
+    let index = root.path().join("index");
+    let date = "Fri Jan 09 15:12:21 +0000 2026";
+    let post = |id: &str, text: &str| serde_json::json!({"tweet":{
+        "id_str":id,"created_at":date,"full_text":text,"favorite_count":"17"
+    }});
+    let note = |id: &str, ts: &str, text: &str| serde_json::json!({"noteTweet":{
+        "noteTweetId":id,"createdAt":ts,"core":{"text":text}
+    }});
+    let second = "2026-01-09T15:12:21.123Z";
+    let run = |posts: &[serde_json::Value], notes: &[serde_json::Value], args: &[&str]| -> anyhow::Result<()> {
+        for (file, rows) in [("tweets", posts), ("note-tweet", notes)] {
+            let path = data.join(format!("{file}.js"));
+            if rows.is_empty() {
+                if path.exists() { std::fs::remove_file(path)?; }
+            } else {
+                std::fs::write(path, format!("window.YTD.test.part0 = {};", serde_json::to_string(rows)?))?;
+            }
+        }
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_xf"))
+            .env("XF_DAEMON", "0")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env_remove("XF_DIMS")
+            .arg("--db").arg(&db).arg("--index").arg(&index)
+            .arg("index").arg(&archive).args(["--only", "tweet", "--quiet"]).args(args)
+            .output()?;
+        anyhow::ensure!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        Ok(())
+    };
+    let alpha = "Alpha journal with firsttail";
+    let beta = "Beta journal with secondtail";
+    run(&[post("B", "Beta journal…")], &[note("note-A", second, alpha)], &["--sync-embeddings", "--model", "hash"])?;
+    assert!(Storage::open(&db)?.get_embedding("B", "tweet")?.is_some());
+    run(&[], &[note("note-B", second, beta)], &["--no-embeddings"])?;
+    {
+        let storage = Storage::open(&db)?;
+        let tweet = storage.get_tweet("B")?.unwrap();
+        assert_eq!(tweet.full_text, beta);
+        assert_eq!(tweet.favorite_count, 17);
+        assert!(storage.get_embedding("B", "tweet")?.is_none());
+        assert_eq!(storage.search_tweets("secondtail", 3)?[0].id, "B");
+        assert!(storage.get_tweet("note-B")?.is_none());
+        assert_eq!(SearchEngine::open(&index)?.search("secondtail", None, 3)?[0].id, "B");
+    }
+    run(&[post("A", "Alpha journal…")], &[], &["--no-embeddings"])?;
+    assert_eq!(SearchEngine::open(&index)?.search("firsttail", None, 3)?[0].id, "A");
+
+    // A second status competes for the previously unique note; a conflicting
+    // variant of a different Note ID arrives in another creation second.
+    run(&[post("A2", "Alpha journal…")], &[note("note-B", "2026-01-10T12:00:00Z", "Unrelated revision")], &["--no-embeddings"])?;
+    let storage = Storage::open(&db)?;
+    for (id, preview) in [("A", "Alpha journal…"), ("A2", "Alpha journal…"), ("B", "Beta journal…")] {
+        assert_eq!(storage.get_tweet(id)?.unwrap().full_text, preview);
+    }
+    for token in ["firsttail", "secondtail"] {
+        assert!(storage.search_tweets(token, 5)?.is_empty());
+        assert!(SearchEngine::open(&index)?.search(token, None, 5)?.is_empty());
+    }
+    drop(storage);
+    run(&[post("fresh", "Alpha journal…")], &[], &["--force", "--no-embeddings"])?;
+    assert_eq!(Storage::open(&db)?.get_tweet("fresh")?.unwrap().full_text, "Alpha journal…");
+    Ok(())
+}
+
+#[test]
 fn group_conversations_keep_names_and_observed_members_across_imports_and_repair()
 -> anyhow::Result<()> {
     let dir = TempDir::new()?;
