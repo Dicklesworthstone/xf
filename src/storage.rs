@@ -22,7 +22,7 @@ use std::path::Path;
 use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf};
 use tracing::info;
 
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 11;
 
 /// Input preparation and vector geometry used by newly published embeddings.
 pub const EMBEDDING_PIPELINE_REVISION: &str = "retrieval-v2";
@@ -578,6 +578,7 @@ impl Storage {
                 self.migrate_v7_embedding_chunks()?;
             }
 
+            self.migrate_v11_grok_identities()?;
             self.set_schema_version(SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -1163,6 +1164,57 @@ impl Storage {
         Ok(())
     }
 
+    /// Early importers appended messages on each import. Retain MAX(id), the
+    /// row subsequently updated by the incremental importer. Identical copies
+    /// share valid embeddings, but conflicting bodies do not.
+    fn migrate_v11_grok_identities(&self) -> Result<()> {
+        let mut invalidated_slots = HashSet::new();
+        {
+            let mut conflicts = self.conn.prepare(
+                "SELECT chat_id, created_at, sender FROM grok_messages
+                 GROUP BY chat_id, created_at, sender
+                 HAVING COUNT(*) > 1 AND (MIN(message) != MAX(message) OR MAX(message) = '')",
+            )?;
+            let mut invalidate = self.conn.prepare(
+                "DELETE FROM embeddings WHERE doc_id = ? AND doc_type = 'grok' RETURNING model_id",
+            )?;
+            let mut rows = conflicts.query([])?;
+            while let Some(row) = rows.next()? {
+                let chat: String = row.get(0)?;
+                let time = parse_rfc3339_or_epoch(row.get(1)?);
+                let sender: String = row.get(2)?;
+                let id = format!(
+                    "{chat}_{}_{}_{sender}",
+                    time.timestamp(),
+                    time.timestamp_subsec_nanos()
+                );
+                Self::invalidate_changed_embeddings(&mut invalidate, [&id], &mut invalidated_slots)?;
+            }
+        }
+        let removed = self.conn.execute(
+            "DELETE FROM grok_messages WHERE id NOT IN (
+                 SELECT MAX(id) FROM grok_messages GROUP BY chat_id, created_at, sender
+             )",
+            [],
+        )?;
+        if removed != 0 {
+            // Older FTS rowids can differ from the stored integer IDs. Rebuild
+            // from the surviving rows and invalidate the corresponding Tantivy snapshot.
+            self.conn.execute_batch(
+                "DELETE FROM fts_grok;
+                 INSERT INTO fts_grok (grok_id, message)
+                 SELECT CAST(id AS TEXT), message FROM grok_messages;",
+            )?;
+            Self::invalidate_embedding_slots(&self.conn, &invalidated_slots)?;
+            Self::invalidate_lexical_generation(&self.conn, removed)?;
+        }
+        self.conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_grok_identity;
+             CREATE UNIQUE INDEX idx_grok_identity ON grok_messages(chat_id, created_at, sender);",
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn create_schema(&self) -> Result<()> {
         self.conn.execute_batch(
@@ -1252,6 +1304,7 @@ impl Storage {
                 FOREIGN KEY (conversation_id) REFERENCES dm_conversations(conversation_id)
             );
             CREATE INDEX IF NOT EXISTS idx_dm_conversation ON direct_messages(conversation_id);
+            CREATE INDEX IF NOT EXISTS idx_dm_sender_conversation ON direct_messages(sender_id, conversation_id);
             CREATE INDEX IF NOT EXISTS idx_dm_created_at ON direct_messages(created_at);
 
             -- Followers
@@ -1293,7 +1346,6 @@ impl Storage {
                 created_at TEXT NOT NULL,
                 grok_mode TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_grok_identity ON grok_messages(chat_id, created_at, sender);
             CREATE INDEX IF NOT EXISTS idx_grok_created_at ON grok_messages(created_at);
 
             -- Full-text search virtual tables (standalone, not content-synced)
@@ -1973,10 +2025,10 @@ impl Storage {
             // and the embedding worker. Preserve the integer ID used by FTS5,
             // including on databases that predate incremental Grok indexing.
             let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO grok_messages (id, chat_id, created_at, sender, message, grok_mode)
-                 VALUES ((SELECT MAX(id) FROM grok_messages
-                          WHERE chat_id = ?1 AND created_at = ?2 AND sender = ?3),
-                         ?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO grok_messages (chat_id, created_at, sender, message, grok_mode)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(chat_id, created_at, sender) DO UPDATE SET
+                     message = excluded.message, grok_mode = excluded.grok_mode
                  RETURNING id",
             )?;
             // grok_id is indexed by FTS5. Its value can differ from the FTS
@@ -1987,8 +2039,7 @@ impl Storage {
             let mut invalidate = tx.prepare(
                 "DELETE FROM embeddings WHERE doc_id = ?1 AND doc_type = 'grok'
                  AND NOT EXISTS (SELECT 1 FROM grok_messages
-                     WHERE id = (SELECT MAX(id) FROM grok_messages
-                         WHERE chat_id = ?2 AND created_at = ?3 AND sender = ?4)
+                     WHERE chat_id = ?2 AND created_at = ?3 AND sender = ?4
                          AND message = ?5 AND message != '')
                  RETURNING model_id",
             )?;
@@ -7525,30 +7576,91 @@ mod tests {
     }
 
     #[test]
-    fn grok_reimports_invalidate_the_same_legacy_record_that_they_replace() -> Result<()> {
+    fn v10_grok_duplicates_reconcile_search_and_vectors_atomically() -> Result<()> {
         let mut storage = Storage::open_memory()?;
-        let message = GrokMessage {
+        let mut message = GrokMessage {
             created_at: epoch_utc(),
-            ..create_test_grok_message("legacy_chat", "original")
+            ..create_test_grok_message("legacy_chat", "obsolete wording")
         };
-        storage.store_grok_messages(std::slice::from_ref(&message))?;
-        // Early versions appended duplicates; the current upsert replaces
-        // MAX(id), even when an older row already contains the incoming text.
-        storage.connection().execute(
-            "INSERT INTO grok_messages (chat_id, created_at, sender, message)
-             VALUES (?, ?, ?, 'edited')",
-            params![
-                message.chat_id,
-                message.created_at.to_rfc3339(),
-                message.sender
-            ],
+        let same = GrokMessage {
+            created_at: epoch_utc(),
+            ..create_test_grok_message("other", "unchanged")
+        };
+        storage.store_grok_messages(&[message.clone(), same])?;
+        storage.set_schema_version(10)?;
+        storage.conn.execute_batch(
+            "DROP INDEX idx_grok_identity;
+             DROP INDEX idx_dm_sender_conversation;
+             CREATE INDEX idx_grok_identity ON grok_messages(chat_id, created_at, sender);
+             INSERT INTO grok_messages (chat_id, created_at, sender, message, grok_mode)
+             SELECT chat_id, created_at, sender,
+                    CASE chat_id WHEN 'legacy_chat' THEN 'corrected wording' ELSE message END,
+                    'winner' FROM grok_messages;
+             INSERT INTO fts_grok (rowid, grok_id, message)
+             SELECT id + 100, CAST(id AS TEXT), message FROM grok_messages WHERE grok_mode = 'winner';",
         )?;
-        storage.store_embedding("legacy_chat_0_0_user", "grok", &[1.0, 0.0], None)?;
-        let generation = storage.get_embedding_generation("default")?;
+        let doc_id = "legacy_chat_0_0_user";
+        let mut generations = Vec::new();
+        for slot in ["default", "fast", "quality"] {
+            storage.store_embedding_with_model(doc_id, "grok", &[1.0], None, slot)?;
+            generations.push((slot, storage.get_embedding_generation(slot)?));
+        }
+        storage.store_embedding_with_model("other_0_0_user", "grok", &[0.5], None, "stable")?;
+        storage.store_embedding_with_model(doc_id, "tweet", &[0.25], None, "stable")?;
+        let stable = storage.get_embedding_generation("stable")?;
+        let before = storage.lexical_generation()?;
+        let current_id = |db: &Storage| -> rusqlite::Result<i64> {
+            db.conn.query_row(
+                "SELECT MAX(id) FROM grok_messages WHERE chat_id = 'legacy_chat'",
+                [],
+                |row| row.get(0),
+            )
+        };
+        let winner = current_id(&storage)?;
 
+        storage.conn.execute_batch(
+            "CREATE TEMP TRIGGER stop_upgrade BEFORE INSERT ON meta
+             WHEN NEW.key = 'schema_version' BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+        )?;
+        assert!(storage.migrate().is_err());
+        assert_eq!(storage.get_schema_version()?, 10);
+        assert_eq!(storage.get_all_grok_messages(None)?.len(), 4);
+        assert_eq!(storage.search_grok("obsolete", 10)?.len(), 1);
+        assert_eq!(storage.lexical_generation()?, before);
+        for (slot, generation) in &generations {
+            assert_eq!(storage.embedding_count_for_model(slot)?, 1);
+            assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+        }
+
+        storage.conn.execute_batch("DROP TRIGGER stop_upgrade;")?;
+        storage.migrate()?;
+        storage.conn.prepare(
+            "SELECT id FROM direct_messages INDEXED BY idx_dm_sender_conversation
+             WHERE sender_id = ? AND conversation_id = ?",
+        )?;
+        assert_eq!(storage.get_all_grok_messages(None)?.len(), 2);
+        assert_eq!(current_id(&storage)?, winner);
+        assert!(storage.search_grok("obsolete", 10)?.is_empty());
+        assert_eq!(
+            storage.search_grok("corrected", 10)?[0].grok_mode.as_deref(),
+            Some("winner")
+        );
+        assert_eq!(storage.search_grok("unchanged", 10)?.len(), 1);
+        assert_ne!(storage.lexical_generation()?, before);
+        for (slot, generation) in generations {
+            assert_eq!(storage.embedding_count_for_model(slot)?, 0);
+            assert_ne!(storage.get_embedding_generation(slot)?, generation);
+        }
+        assert_eq!(storage.embedding_count_for_model("stable")?, 2);
+        assert_eq!(storage.get_embedding_generation("stable")?, stable);
+
+        message.message = "newest revision".into();
+        storage.store_grok_messages(std::slice::from_ref(&message))?;
         storage.store_grok_messages(&[message])?;
-        assert_eq!(storage.embedding_count_for_model("default")?, 0);
-        assert_ne!(storage.get_embedding_generation("default")?, generation);
+        assert!(storage.search_grok("corrected", 10)?.is_empty());
+        assert_eq!(storage.search_grok("newest", 10)?.len(), 1);
+        assert_eq!(storage.get_all_grok_messages(None)?.len(), 2);
+        assert_eq!(current_id(&storage)?, winner);
         Ok(())
     }
 
