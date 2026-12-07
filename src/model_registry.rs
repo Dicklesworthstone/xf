@@ -344,6 +344,11 @@ impl ModelRegistry {
         let mut embedder: Box<dyn Embedder> = match name {
             EMBEDDER_HASH_FNV1A_384 => {
                 let dim = config.dimensions.unwrap_or(HASH_DEFAULT_DIM);
+                if dim == 0 {
+                    return Err(EmbedderError::InvalidInput(
+                        "hash embedding dimension must be positive".to_string(),
+                    ));
+                }
                 Box::new(HashEmbedder::new(dim))
             }
             EMBEDDER_MINILM_L6_V2 => {

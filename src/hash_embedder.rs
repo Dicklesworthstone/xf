@@ -113,6 +113,10 @@ impl Embedder for HashEmbedder {
         &self.id
     }
 
+    fn model_name(&self) -> &str {
+        crate::model_registry::EMBEDDER_HASH_FNV1A_384
+    }
+
     fn is_semantic(&self) -> bool {
         false // Hash embedder is lexical, not semantic
     }
