@@ -338,7 +338,7 @@ impl ArchiveParser {
 
     /// Retain overlapping records so archive diagnostics can detect duplicate IDs.
     pub(crate) fn parse_tweet_records(&self) -> Result<Vec<Tweet>> {
-        self.parse_searchable_records(TWEET_STEMS, |item| {
+        self.parse_records(TWEET_STEMS, |item| {
             let tweet = item
                 .get("tweet")
                 .or_else(|| item.get("communityTweet"))
@@ -481,7 +481,7 @@ impl ArchiveParser {
     pub fn parse_likes(&self) -> Result<Vec<Like>> {
         info!("Parsing likes...");
 
-        let records = self.parse_searchable_records(&["like", "likes"], |item| {
+        let records = self.parse_records(&["like", "likes"], |item| {
             let like = &item["like"];
             Ok(Like {
                 tweet_id: Self::required_id(like, "tweetId")?.to_string(),
@@ -710,9 +710,9 @@ impl ArchiveParser {
         info!("Parsing follower.js...");
         let mut followers = self.parse_records(&["follower"], |item| {
             let f = &item["follower"];
-            Some(Follower {
-                account_id: f["accountId"].as_str()?.to_string(),
-                user_link: f["userLink"].as_str().map(String::from),
+            Ok(Follower {
+                account_id: Self::required_id(f, "accountId")?.to_string(),
+                user_link: Self::optional_string(f, "userLink")?.map(String::from),
             })
         })?;
         let mut seen = HashSet::new();
@@ -731,9 +731,9 @@ impl ArchiveParser {
         info!("Parsing following.js...");
         let mut following = self.parse_records(&["following"], |item| {
             let f = &item["following"];
-            Some(Following {
-                account_id: f["accountId"].as_str()?.to_string(),
-                user_link: f["userLink"].as_str().map(String::from),
+            Ok(Following {
+                account_id: Self::required_id(f, "accountId")?.to_string(),
+                user_link: Self::optional_string(f, "userLink")?.map(String::from),
             })
         })?;
         let mut seen = HashSet::new();
@@ -752,9 +752,9 @@ impl ArchiveParser {
         info!("Parsing block.js...");
         let mut blocks = self.parse_records(&["block"], |item| {
             let b = &item["blocking"];
-            Some(Block {
-                account_id: b["accountId"].as_str()?.to_string(),
-                user_link: b["userLink"].as_str().map(String::from),
+            Ok(Block {
+                account_id: Self::required_id(b, "accountId")?.to_string(),
+                user_link: Self::optional_string(b, "userLink")?.map(String::from),
             })
         })?;
         let mut seen = HashSet::new();
@@ -773,9 +773,9 @@ impl ArchiveParser {
         info!("Parsing mute.js...");
         let mut mutes = self.parse_records(&["mute"], |item| {
             let m = &item["muting"];
-            Some(Mute {
-                account_id: m["accountId"].as_str()?.to_string(),
-                user_link: m["userLink"].as_str().map(String::from),
+            Ok(Mute {
+                account_id: Self::required_id(m, "accountId")?.to_string(),
+                user_link: Self::optional_string(m, "userLink")?.map(String::from),
             })
         })?;
         let mut seen = HashSet::new();
@@ -840,7 +840,7 @@ impl ArchiveParser {
     /// Returns an error if the Grok messages file cannot be read or parsed.
     pub fn parse_grok_messages(&self) -> Result<Vec<GrokMessage>> {
         info!("Parsing grok-chat-item.js...");
-        let mut messages = self.parse_searchable_records(&["grok-chat-item"], |item| {
+        let mut messages = self.parse_records(&["grok-chat-item"], |item| {
             let g = &item["grokChatItem"];
             Ok(GrokMessage {
                 chat_id: Self::required_id(g, "chatId")?.to_string(),
@@ -878,7 +878,7 @@ impl ArchiveParser {
     /// Returns an error if the bookmarks file cannot be read or parsed.
     pub fn parse_bookmarks(&self, tweet_texts: &HashMap<String, String>) -> Result<Vec<Bookmark>> {
         info!("Parsing bookmarks...");
-        let mut bookmarks = self.parse_searchable_records(&["bookmarks", "bookmark"], |item| {
+        let mut bookmarks = self.parse_records(&["bookmarks", "bookmark"], |item| {
             let tweet_id = Self::required_id(&item["bookmark"], "tweetId")?.to_string();
             let full_text = tweet_texts.get(&tweet_id).cloned();
             Ok(Bookmark {
@@ -1007,23 +1007,10 @@ impl ArchiveParser {
         Ok(())
     }
 
-    fn parse_records<T: Send>(
-        &self,
-        stems: &[&str],
-        parse: impl Fn(&Value) -> Option<T> + Sync,
-    ) -> Result<Vec<T>> {
-        let mut records = Vec::new();
-        self.visit_parts(stems, |_, items| {
-            records.par_extend(items.par_iter().filter_map(&parse));
-            Ok(())
-        })?;
-        Ok(records)
-    }
-
-    /// A recognized searchable record must either be preserved or reject the
+    /// A recognized record must either be preserved or reject the
     /// import. Filtering parse errors out would make preflight report success
     /// while silently omitting archived content.
-    fn parse_searchable_records<T: Send>(
+    fn parse_records<T: Send>(
         &self,
         stems: &[&str],
         parse: impl Fn(&Value) -> Result<T> + Sync,

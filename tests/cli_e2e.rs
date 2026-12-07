@@ -3488,7 +3488,7 @@ fn test_index_preflights_later_parts_before_updating_existing_data() {
 }
 
 #[test]
-fn test_index_rejects_malformed_searchable_records_before_reimport_or_force() {
+fn test_index_rejects_malformed_records_before_reimport_or_force() {
     for (kind, filename, invalid, field) in [
         (
             "tweet",
@@ -3523,6 +3523,30 @@ fn test_index_rejects_malformed_searchable_records_before_reimport_or_force() {
             "bookmarks-part12.js",
             serde_json::json!([{"bookmark":{"tweetId":""}}]),
             "tweetId",
+        ),
+        (
+            "follower",
+            "follower-part12.js",
+            serde_json::json!([{"follower":{"accountId":42}}]),
+            "accountId",
+        ),
+        (
+            "following",
+            "following-part12.js",
+            serde_json::json!([{"following":{"accountId":"   "}}]),
+            "accountId",
+        ),
+        (
+            "block",
+            "block-part12.js",
+            serde_json::json!([{"blocking":{"userLink":"https://x.com/i/user/42"}}]),
+            "accountId",
+        ),
+        (
+            "mute",
+            "mute-part12.js",
+            serde_json::json!([{"muting":{"accountId":"42","userLink":false}}]),
+            "userLink",
         ),
     ] {
         let started = Instant::now();
