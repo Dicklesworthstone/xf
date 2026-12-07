@@ -301,7 +301,8 @@ Your extracted archive contains:
 x-archive/
 ├── Your archive.html      # Browser viewer (open this to explore manually)
 ├── data/
-│   ├── tweets.js          # All your tweets
+│   ├── tweets.js          # Timeline posts
+│   ├── twitter-circle-tweet.js  # Posts shared with your Twitter Circle (if any)
 │   ├── deleted-tweets.js  # Deleted posts retained in the export (if any)
 │   ├── like.js            # Tweets you've liked
 │   ├── direct-messages.js # DM conversations
@@ -1628,7 +1629,7 @@ Yes! All data stays on your local machine. `xf` never sends data anywhere. The s
 
 ### Can I search old tweets?
 
-Yes, if they're in your archive. X includes all your tweets in the data export.
+Yes. `xf` also reads posts from the separate `twitter-circle-tweet.js` collection and its numbered parts. Search, view, and export these using the `tweet` type.
 
 ### What about deleted tweets?
 

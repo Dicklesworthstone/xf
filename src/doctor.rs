@@ -201,7 +201,7 @@ fn check_required_files_with_parts(
             category: CheckCategory::Archive,
             name: "Tweets data".into(),
             status: CheckStatus::Error,
-            message: "No timeline, Community, or deleted tweet files found".into(),
+            message: "No timeline, Community, Circle, or deleted tweet files found".into(),
             suggestion: Some(
                 "Archive must contain tweet data. Check if archive was fully extracted.".into(),
             ),

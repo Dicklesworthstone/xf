@@ -17,13 +17,14 @@ use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 use walkdir::WalkDir;
 
-// Prefer a live timeline or Community copy when an export also includes an
+// Prefer a live timeline, Community, or Circle copy when an export also includes an
 // overlapping deleted record. The same discovery list drives archive checks.
 const TWEET_STEMS: &[&str] = &[
     "tweets",
     "tweet",
     "community-tweet",
     "community_tweet",
+    "twitter-circle-tweet",
     "deleted-tweets",
     "deleted-tweet",
 ];
@@ -148,7 +149,7 @@ impl ArchiveParser {
         })
     }
 
-    /// Parse timeline, Community, and deleted posts, including numbered parts.
+    /// Parse timeline, Community, Circle, and deleted posts, including numbered parts.
     ///
     /// # Errors
     ///
@@ -345,7 +346,9 @@ impl ArchiveParser {
                 .filter(|value| value.is_object())
                 .context("Expected a tweet or communityTweet object")?;
             Ok(Tweet {
-                id: Self::required_id(tweet, "id_str")?.to_string(),
+                id: Self::status_id(tweet, "id_str", "id")
+                    .filter(|id| !id.trim().is_empty())
+                    .context("Missing or invalid tweet identifier in 'id_str' or 'id'")?,
                 created_at: Self::parse_x_date(Self::required_string(tweet, "created_at")?)
                     .context("Invalid X timestamp in 'created_at'")?,
                 full_text: Self::required_string(tweet, "full_text")?.to_string(),
@@ -360,10 +363,16 @@ impl ArchiveParser {
                 favorite_count: Self::parse_i64(&tweet["favorite_count"]).unwrap_or(0),
                 retweet_count: Self::parse_i64(&tweet["retweet_count"]).unwrap_or(0),
                 lang: tweet["lang"].as_str().map(String::from),
-                in_reply_to_status_id: tweet["in_reply_to_status_id_str"]
-                    .as_str()
-                    .map(String::from),
-                in_reply_to_user_id: tweet["in_reply_to_user_id_str"].as_str().map(String::from),
+                in_reply_to_status_id: Self::status_id(
+                    tweet,
+                    "in_reply_to_status_id_str",
+                    "in_reply_to_status_id",
+                ),
+                in_reply_to_user_id: Self::status_id(
+                    tweet,
+                    "in_reply_to_user_id_str",
+                    "in_reply_to_user_id",
+                ),
                 in_reply_to_screen_name: tweet["in_reply_to_screen_name"]
                     .as_str()
                     .map(String::from),
@@ -374,6 +383,21 @@ impl ArchiveParser {
                 media: Self::parse_tweet_media(tweet),
             })
         })
+    }
+
+    // Prefer the exported string ID. Some records carry only the unsuffixed
+    // field, either a string or a JSON integer larger than 2^53.
+    fn status_id(tweet: &Value, string_key: &str, alternate_key: &str) -> Option<String> {
+        match tweet.get(string_key) {
+            None | Some(Value::Null) => {
+                let value = tweet.get(alternate_key)?;
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| value.as_u64().map(|id| id.to_string()))
+            }
+            Some(value) => value.as_str().map(str::to_owned),
+        }
     }
 
     fn parse_hashtags(value: &Value) -> Vec<String> {
@@ -1551,6 +1575,64 @@ mod tests {
         assert_eq!(actual.len(), 1);
         assert_eq!(actual[0].id, "original-status");
         assert_eq!(actual[0].full_text, preview);
+    }
+
+    #[test]
+    fn circle_parts_preserve_status_identity_and_reply_links() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let post = |id: &str, text: &str| {
+            serde_json::json!({"tweet":{
+                "id":id, "full_text":text, "created_at":"Fri Jan 09 15:12:21 +0000 2026"
+            }})
+        };
+        let mut reply = post("unused", "a Circle reply");
+        reply["tweet"]["id"] = serde_json::json!(9_007_199_254_740_993_u64);
+        reply["tweet"]["in_reply_to_status_id"] = serde_json::json!("9007199254740992");
+        reply["tweet"]["in_reply_to_user_id"] = serde_json::json!(9_007_199_254_740_995_u64);
+        write_part(
+            &data,
+            "twitter-circle-tweet.js",
+            &serde_json::json!([post("9007199254740992", "original Circle post")]),
+        );
+        write_part(
+            &data,
+            "twitter-circle-tweet-part2.js",
+            &serde_json::json!([reply]),
+        );
+        write_part(
+            &data,
+            "deleted-tweets.js",
+            &serde_json::json!([post("9007199254740992", "deleted copy")]),
+        );
+        // Membership and similarly named files contain no status bodies.
+        std::fs::write(data.join("twitter-circle-member.js"), "unrelated").unwrap();
+        let parser = ArchiveParser::new(archive.path());
+        let tweets = parser.parse_tweets().unwrap();
+        assert_eq!(tweets.len(), 2);
+        assert_eq!(tweets[0].full_text, "original Circle post");
+        assert_eq!(tweets[1].id, "9007199254740993");
+        assert_eq!(
+            tweets[1].in_reply_to_status_id.as_deref(),
+            Some("9007199254740992")
+        );
+        assert_eq!(
+            tweets[1].in_reply_to_user_id.as_deref(),
+            Some("9007199254740995")
+        );
+
+        // Reject fractional IDs; never round an identifier into a different record.
+        let mut invalid = post("invalid", "invalid id");
+        invalid["tweet"]["id"] = serde_json::json!(1.5);
+        write_part(
+            &data,
+            "twitter-circle-tweet-part10.js",
+            &serde_json::json!([invalid]),
+        );
+        let error = format!("{:#}", parser.parse_tweets().unwrap_err());
+        assert!(error.contains("twitter-circle-tweet-part10.js"), "{error}");
+        assert!(error.contains("id_str"), "{error}");
     }
 
     #[test]

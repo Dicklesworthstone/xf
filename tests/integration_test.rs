@@ -109,6 +109,41 @@ fn test_full_indexing_pipeline() {
 }
 
 #[test]
+fn circle_only_archive_passes_doctor_and_indexes_a_numbered_part() -> anyhow::Result<()> {
+    use xf::doctor::{CheckStatus, validate_archive};
+
+    let dir = TempDir::new()?;
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data)?;
+    std::fs::write(
+        data.join("twitter-circle-tweet-part3.js"),
+        r#"window.YTD.twitter_circle_tweet.part3 = [{"tweet":{
+            "id":"9007199254740993","created_at":"Fri Jan 09 15:12:21 +0000 2026",
+            "full_text":"Only the Circle collection contains phosphorescence."
+        }}]"#,
+    )?;
+    let checks = validate_archive(dir.path())?;
+    assert!(checks.iter().all(|check| check.status != CheckStatus::Error));
+
+    let tweets = ArchiveParser::new(dir.path()).parse_tweets()?;
+    let mut storage = Storage::open_memory()?;
+    storage.store_tweets(&tweets)?;
+    let fts = storage.search_tweets("phosphorescence", 10)?;
+    assert_eq!(fts.len(), 1);
+    assert_eq!(fts[0].id, "9007199254740993");
+
+    let search = SearchEngine::open_memory()?;
+    let mut writer = search.writer(15_000_000)?;
+    search.index_tweets(&mut writer, &tweets)?;
+    writer.commit()?;
+    search.reload()?;
+    let lexical = search.search("phosphorescence", None, 10)?;
+    assert_eq!(lexical.len(), 1);
+    assert_eq!(lexical[0].id, fts[0].id);
+    Ok(())
+}
+
+#[test]
 fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Result<()> {
     use xf::canonicalize::canonicalize_for_embedding;
     use xf::embedder::{Embedder, dot_product};
