@@ -3322,10 +3322,11 @@ impl Storage {
         let mut stmt = self.conn.prepare(
             "WITH resolved AS (
                 SELECT b.tweet_id, b.full_text AS previous,
-                       coalesce(nullif(t.full_text, ''), nullif(l.full_text, ''), b.full_text) AS current
+                       coalesce(nullif(t.full_text, ''), nullif(l.full_text, '')) AS current
                 FROM bookmarks b
                 LEFT JOIN tweets t ON t.id = b.tweet_id
                 LEFT JOIN likes l ON l.tweet_id = b.tweet_id
+                WHERE t.id IS NOT NULL OR l.tweet_id IS NOT NULL
              )
              SELECT tweet_id, current FROM resolved WHERE previous IS NOT current",
         )?;
@@ -3353,11 +3354,14 @@ impl Storage {
             .transpose()?;
         {
             let mut lookup = self.conn.prepare_cached(
-                "SELECT coalesce(
-                    (SELECT nullif(full_text, '') FROM tweets WHERE id = ?1),
-                    (SELECT nullif(full_text, '') FROM likes WHERE tweet_id = ?1),
-                    (SELECT nullif(full_text, '') FROM bookmarks WHERE tweet_id = ?1)
-                )",
+                "SELECT CASE WHEN t.id IS NULL AND l.tweet_id IS NULL
+                        THEN nullif(b.full_text, '')
+                        ELSE coalesce(nullif(t.full_text, ''), nullif(l.full_text, ''))
+                    END
+                 FROM (SELECT ?1 AS id) input
+                 LEFT JOIN tweets t ON t.id = input.id
+                 LEFT JOIN likes l ON l.tweet_id = input.id
+                 LEFT JOIN bookmarks b ON b.tweet_id = input.id",
             )?;
             for bookmark in bookmarks {
                 if bookmark.full_text.is_none() {

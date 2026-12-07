@@ -2554,6 +2554,50 @@ fn partial_like_import_updates_retained_bookmark_search_and_vectors() {
             .unwrap();
         assert_eq!(parse_search_results(&found).len(), expected);
     }
+
+    // Reimporting a now textless source leaves the saved ID browsable, while
+    // removing the old copy from both search engines and every vector slot.
+    for slot in ["default", "fast", "quality"] {
+        storage
+            .store_embedding_with_model(&bookmark_id, "bookmark", &[1.0, 0.0], None, slot)
+            .unwrap();
+    }
+    drop(storage);
+    let textless = format!(r#"window.YTD.like.part0 = [{{"like":{{"tweetId":"{id}"}}}}]"#);
+    let (_delta, delta_path) = create_test_archive(None, Some(&textless), None, None, None);
+    command()
+        .args(["index", "--no-embeddings", "--only", "like"])
+        .arg(delta_path)
+        .assert()
+        .success();
+    let storage = Storage::open(&db).unwrap();
+    let bookmarks = storage.get_all_bookmarks(None).unwrap();
+    assert_eq!(bookmarks.len(), 1);
+    assert_eq!(bookmarks[0].tweet_id, id);
+    assert!(bookmarks[0].full_text.is_none());
+    assert!(
+        storage
+            .search_bookmarks("bookmarkrevision", 10)
+            .unwrap()
+            .is_empty()
+    );
+    for slot in ["default", "fast", "quality"] {
+        assert_eq!(storage.embedding_count_for_model(slot).unwrap(), 0);
+    }
+    let found = command()
+        .args([
+            "search",
+            "bookmarkrevision",
+            "--mode",
+            "lexical",
+            "--types",
+            "bookmark",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(parse_search_results(&found).is_empty());
 }
 
 // XDG_CONFIG_HOME isolates the persisted score threshold for this CLI run.
