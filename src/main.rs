@@ -5218,62 +5218,14 @@ fn cmd_doctor(cli: &Cli, args: &cli::DoctorArgs, output: &Output) -> Result<()> 
                         }
                     }
 
-                    let vector_repair = (|| -> Result<Option<String>> {
-                        if lexical_issue {
-                            // A mismatched or inaccessible index must not have
-                            // its vector files replaced using another archive.
-                            return Ok(None);
-                        }
-                        let model_id = storage.primary_embedding_model_id()?;
-                        let filename = vector_index_filename(&model_id)?;
-                        let count = usize::try_from(storage.embedding_count_for_model(&model_id)?)
-                            .context("convert primary embedding count")?;
-                        if count == 0 {
-                            return Ok(None);
-                        }
-                        let needs_rebuild = match VectorIndex::load_current_named(
-                            &index_path,
-                            &storage,
-                            filename,
-                            &model_id,
-                        ) {
-                            Ok(Some(index)) => index.len() != count,
-                            Ok(None) | Err(_) => true,
-                        };
-                        if !needs_rebuild {
-                            return Ok(None);
-                        }
-                        std::fs::create_dir_all(&index_path)?;
-                        let stats = xf::vector::write_vector_index(&index_path, &storage)?;
-                        Ok(Some(format!(
-                            "Rebuilt {filename} from {model_id} SQLite embeddings ({} records)",
-                            format_number_usize(stats.record_count)
-                        )))
-                    })();
-                    let vector_issue = vector_repair.is_err();
-                    match vector_repair {
-                        Ok(Some(message)) => {
-                            applied_any = true;
-                            fix_checks.push(HealthCheck {
-                                category: CheckCategory::Index,
-                                name: "Auto-fix (Vector index)".into(),
-                                status: CheckStatus::Pass,
-                                message,
-                                suggestion: None,
-                            });
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            fix_checks.push(HealthCheck {
-                                category: CheckCategory::Index,
-                                name: "Auto-fix (Vector index)".into(),
-                                status: CheckStatus::Error,
-                                message: format!("Failed to repair the primary vector index: {err}"),
-                                suggestion: Some(
-                                    "Reindex with a selected model or --two-tier; check index permissions."
-                                        .into(),
-                                ),
-                            });
+                    // Keep all vector files intact if ownership of the lexical index
+                    // could not be established against this database.
+                    let mut vector_issue = false;
+                    if !lexical_issue {
+                        for check in repair_vector_indexes(&index_path, &storage) {
+                            applied_any |= check.status.is_ok();
+                            vector_issue |= !check.status.is_ok();
+                            fix_checks.push(check);
                         }
                     }
 
@@ -6251,6 +6203,59 @@ fn show_embedding_job_status(jobs: &[xf::daemon::EmbeddingJobInfo], output: &Out
 // Vector Index Health Checks
 // ============================================================================
 
+/// Restore each populated slot independently from its own SQLite embeddings.
+fn repair_vector_indexes(index_path: &Path, storage: &Storage) -> Vec<HealthCheck> {
+    let mut checks = Vec::new();
+    // Refuse an unidentified primary, as search would. Repairing caches must
+    // never implicitly choose a different model for this archive.
+    if let Err(err) = storage.primary_embedding_model_id() {
+        return vec![HealthCheck {
+            category: CheckCategory::Index,
+            name: "Auto-fix (Vector index)".into(),
+            status: CheckStatus::Error,
+            message: format!("Cannot resolve primary embedding slot: {err}"),
+            suggestion: Some("Reindex with a selected model or --two-tier.".into()),
+        }];
+    }
+    for slot in ["default", "fast", "quality"] {
+        let repair = (|| -> Result<Option<String>> {
+            let count = usize::try_from(storage.embedding_count_for_model(slot)?)?;
+            if count == 0 {
+                return Ok(None);
+            }
+            let filename = vector_index_filename(slot)?;
+            if let Ok(Some(index)) = VectorIndex::load_current_named(index_path, storage, filename, slot)
+                && index.len() == count
+            {
+                return Ok(None);
+            }
+            fs::create_dir_all(index_path)?;
+            let stats = write_vector_index_named(index_path, storage, filename, Some(slot))?;
+            Ok(Some(format!(
+                "Rebuilt {filename} from {slot} SQLite embeddings ({} records)",
+                format_number_usize(stats.record_count)
+            )))
+        })();
+        let (status, message, suggestion) = match repair {
+            Ok(None) => continue,
+            Ok(Some(message)) => (CheckStatus::Pass, message, None),
+            Err(err) => (
+                CheckStatus::Error,
+                format!("Failed to repair the {slot} vector index: {err}"),
+                Some("Check index permissions and the stored embeddings for this slot.".into()),
+            ),
+        };
+        checks.push(HealthCheck {
+            category: CheckCategory::Index,
+            name: "Auto-fix (Vector index)".into(),
+            status,
+            message,
+            suggestion,
+        });
+    }
+    checks
+}
+
 /// Validate the selected slot's canonical vector file and stored record count.
 ///
 /// Empty selected slots ignore old files. Other available tier files are checked
@@ -6326,6 +6331,7 @@ fn check_vector_index_health(index_path: &Path, storage: &Storage) -> Vec<Health
     }];
 
     for (tier_filename, tier, label) in [
+        (xf::vector::VECTOR_INDEX_FILENAME, "default", "Vector Index (default slot)"),
         (
             VECTOR_INDEX_FAST_FILENAME,
             "fast",
@@ -6341,13 +6347,14 @@ fn check_vector_index_health(index_path: &Path, storage: &Storage) -> Vec<Health
             continue;
         }
         let current = (|| -> Result<_> {
-            let count = storage.embedding_count_for_model(tier)?;
+            let count = usize::try_from(storage.embedding_count_for_model(tier)?)?;
+            if count == 0 { return Ok((0, None)); }
             let index = VectorIndex::load_current_named(index_path, storage, tier_filename, tier)?;
             Ok((count, index))
         })();
         let (status, message, suggestion) = match current {
             Ok((0, _)) => continue,
-            Ok((_, Some(index))) => (
+            Ok((count, Some(index))) if index.len() == count => (
                 CheckStatus::Pass,
                 format!(
                     "Found {tier_filename} ({} records)",
@@ -6355,15 +6362,15 @@ fn check_vector_index_health(index_path: &Path, storage: &Storage) -> Vec<Health
                 ),
                 None,
             ),
-            Ok((_, None)) => (
+            Ok((_, _)) => (
                 CheckStatus::Warning,
                 format!("Missing or stale {tier_filename} for '{tier}'"),
-                Some("Run 'xf index --two-tier' to rebuild tier indexes.".into()),
+                Some("Run 'xf doctor --fix' to rebuild tier indexes from SQLite.".into()),
             ),
             Err(err) => (
                 CheckStatus::Error,
                 format!("Invalid {tier_filename}: {err}"),
-                Some("Run 'xf index --two-tier' to rebuild tier indexes.".into()),
+                Some("Run 'xf doctor --fix' to rebuild tier indexes from SQLite.".into()),
             ),
         };
         checks.push(HealthCheck {
@@ -6605,6 +6612,36 @@ mod cache_tests {
         assert!(checks.iter().any(|check| {
             check.name == "Vector Index (fast tier)" && check.status == CheckStatus::Warning
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_repairs_other_slots_without_switching_the_primary_or_reembedding() -> Result<()> {
+        use xf::doctor::CheckStatus;
+        use xf::vector::{VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_QUALITY_FILENAME, VectorIndex};
+
+        let (_dir, _db_path, index_path, storage) = create_storage()?;
+        for slot in ["default", "fast", "quality"] {
+            storage.store_embedding_with_model(slot, "tweet", &[1.0, 0.0], None, slot)?;
+        }
+        storage.set_primary_embedding_model_id("quality")?;
+        std::fs::write(index_path.join(VECTOR_INDEX_FAST_FILENAME), b"truncated")?;
+        let repairs = super::repair_vector_indexes(&index_path, &storage);
+        assert_eq!(repairs.len(), 3);
+        assert!(repairs.iter().all(|c| c.status == CheckStatus::Pass));
+        assert_eq!(storage.primary_embedding_model_id()?, "quality");
+        assert!(super::repair_vector_indexes(&index_path, &storage).is_empty());
+
+        // An equal-sized update requires rebuilding only its own generation.
+        storage.store_embedding_with_model("fast", "tweet", &[0.0, 1.0], None, "fast")?;
+        let repairs = super::repair_vector_indexes(&index_path, &storage);
+        assert_eq!(repairs.len(), 1);
+        assert!(repairs[0].message.contains(VECTOR_INDEX_FAST_FILENAME));
+        for (slot, filename) in [("fast", VECTOR_INDEX_FAST_FILENAME), ("quality", VECTOR_INDEX_QUALITY_FILENAME)] {
+            let index = VectorIndex::load_current_named(&index_path, &storage, filename, slot)?
+                .context("repaired file must match the stored generation")?;
+            assert_eq!(index.search_top_k(&[0.0, 1.0], 1, None)[0].doc_id, slot);
+        }
         Ok(())
     }
 
