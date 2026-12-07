@@ -20,7 +20,7 @@ use xf::embedder::{Embedder, EmbedderResult, ModelCategory};
 use xf::hash_embedder::HashEmbedder;
 use xf::model_registry::{
     EMBEDDER_HASH_FNV1A_384, EMBEDDER_POTION_MULTI_128M, EMBEDDER_POTION_RETRIEVAL_32M,
-    EMBEDDER_STATIC_MRL_EN_V1, EmbedderConfig, ModelRegistry,
+    EMBEDDER_STATIC_MRL_EN_V1, EmbedderConfig, ModelInfoCategory, ModelRegistry,
 };
 use xf::model2vec_embedder::{MODEL_POTION_32M, MODEL_POTION_MULTI_128M, Model2VecEmbedder};
 use xf::static_mrl_embedder::StaticMrlEmbedder;
@@ -108,7 +108,7 @@ mod constants {
             .unwrap();
         assert_eq!(static_mrl.native_dims, 1024);
         assert!(static_mrl.supports_mrl);
-        assert_eq!(static_mrl.category, ModelCategory::StaticEmbedder);
+        assert_eq!(static_mrl.category, ModelInfoCategory::StaticEmbedder);
         assert_eq!(static_mrl.backend, "onnx");
 
         // Model2Vec potion info
@@ -116,9 +116,9 @@ mod constants {
             .iter()
             .find(|m| m.name == EMBEDDER_POTION_RETRIEVAL_32M)
             .unwrap();
-        assert_eq!(potion.native_dims, 256);
+        assert_eq!(potion.native_dims, 512);
         assert!(!potion.supports_mrl);
-        assert_eq!(potion.category, ModelCategory::StaticEmbedder);
+        assert_eq!(potion.category, ModelInfoCategory::StaticEmbedder);
         assert_eq!(potion.backend, "model2vec");
     }
 
@@ -329,8 +329,9 @@ mod loading {
     #[test]
     #[ignore = "requires model files"]
     fn test_model2vec_loads() {
-        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_32M).expect("model should load");
-        assert_eq!(embedder.model_name(), MODEL_POTION_32M);
+        let embedder =
+            Model2VecEmbedder::try_load(MODEL_POTION_MULTI_128M).expect("model should load");
+        assert_eq!(embedder.model_name(), MODEL_POTION_MULTI_128M);
         assert_eq!(embedder.dimension(), 256);
         assert!(!embedder.supports_mrl());
         assert!(embedder.is_semantic()); // Model2Vec uses distilled semantics
@@ -380,7 +381,7 @@ mod quality {
     #[test]
     #[ignore = "requires model files"]
     fn test_model2vec_semantic_similarity() {
-        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_32M).unwrap();
+        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_MULTI_128M).unwrap();
 
         let q = embedder.embed("programming languages").unwrap();
         let d_good = embedder.embed("software development coding").unwrap();
@@ -399,7 +400,7 @@ mod quality {
     #[ignore = "requires model files"]
     fn test_embeddings_are_normalized() {
         let mrl = StaticMrlEmbedder::try_load().unwrap();
-        let m2v = Model2VecEmbedder::try_load(MODEL_POTION_32M).unwrap();
+        let m2v = Model2VecEmbedder::try_load(MODEL_POTION_MULTI_128M).unwrap();
 
         for embedder in [&mrl as &dyn Embedder, &m2v as &dyn Embedder] {
             let embedding = embedder.embed("test text for normalization").unwrap();
@@ -516,7 +517,7 @@ mod mrl {
     #[test]
     #[ignore = "requires model files"]
     fn test_model2vec_does_not_support_mrl() {
-        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_32M).unwrap();
+        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_MULTI_128M).unwrap();
         assert!(!embedder.supports_mrl());
 
         let full = embedder.embed("test").unwrap();
@@ -557,7 +558,7 @@ mod batch {
     #[test]
     #[ignore = "requires model files"]
     fn test_model2vec_batch_matches_individual() {
-        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_32M).unwrap();
+        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_MULTI_128M).unwrap();
         let texts = ["hello world", "foo bar", "test three"];
         let text_refs: Vec<&str> = texts.to_vec();
 
@@ -649,7 +650,7 @@ mod edge_cases {
     #[test]
     #[ignore = "requires model files"]
     fn test_model2vec_unknown_tokens() {
-        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_32M).unwrap();
+        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_MULTI_128M).unwrap();
         // Made-up words should still produce valid embeddings
         let result = embedder.embed("xyzzy plugh zork");
         assert!(result.is_ok(), "Unknown tokens should be handled");
@@ -679,7 +680,7 @@ mod determinism {
     #[test]
     #[ignore = "requires model files"]
     fn test_model2vec_deterministic() {
-        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_32M).unwrap();
+        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_MULTI_128M).unwrap();
         let text = "determinism for model2vec";
         let e1 = embedder.embed(text).unwrap();
         let e2 = embedder.embed(text).unwrap();
@@ -699,7 +700,7 @@ mod performance {
     #[ignore = "requires model files"]
     #[allow(clippy::cast_precision_loss)]
     fn test_model2vec_is_fast() {
-        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_32M).unwrap();
+        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_MULTI_128M).unwrap();
 
         // Warmup
         for _ in 0..5 {
@@ -797,7 +798,7 @@ mod registry {
         }
 
         // If model2vec is available
-        if let Ok(m2v) = registry.embedder_by_name(EMBEDDER_POTION_RETRIEVAL_32M) {
+        if let Ok(m2v) = registry.embedder_by_name(EMBEDDER_POTION_MULTI_128M) {
             assert_eq!(m2v.category(), ModelCategory::StaticEmbedder);
             assert!(!m2v.supports_mrl());
         }
@@ -814,7 +815,7 @@ mod model2vec_specific {
     #[test]
     #[ignore = "requires model files"]
     fn test_model2vec_mean_pooling_order_invariance() {
-        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_32M).unwrap();
+        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_MULTI_128M).unwrap();
 
         // Same words in different order should produce similar embeddings
         // (mean pooling is order-invariant for bag-of-words)

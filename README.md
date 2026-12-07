@@ -684,13 +684,29 @@ Use `context 3` to read the full archived DM conversation or tweet thread for re
 
 ### `xf models`
 
-List, inspect, download, or benchmark embedding and reranker models.
+List and inspect models, or download an embedder or reranker before working offline.
 
 ```bash
 xf models list
+xf models list --available
+xf models list --type reranker
 xf models info hash-fnv1a-384
-xf models benchmark --count 100
+xf models info flashrank
+xf models download potion-multilingual-128M
+xf models download static-retrieval-mrl-en-v1
+xf models download nomic-embed-text-v1.5
+xf models download flashrank-nano
+xf models download mxbai-rerank-xsmall-v1
+xf models download google/embeddinggemma-300m --format json
 ```
+
+`download` accepts the same model aliases as indexing and search. It checks every artifact's size and content checksum, validates the tokenizer, and publishes the complete staged files into the cache used by that backend. Failed downloads leave the previous installation usable. Running it again verifies and reuses an intact installation without network access. The command prints the installed path; `--format json` also reports the repository revision, file count, and byte count.
+
+`list --available` shows supported models with complete local files, together with built-in models that need no download. `info` accepts the same aliases as `download`. Rerankers appear in both commands with their own category.
+
+`potion-retrieval-32M` remains inspectable, but this build's pinned Model2Vec backend supports only `potion-multilingual-128M`. Downloading or loading Potion32M returns an actionable error before accessing model files or the network. Use `potion-multilingual-128M` or `static-retrieval-mrl-en-v1` instead.
+
+FastEmbed downloads respect `FASTEMBED_CACHE_DIR` and `HF_HOME`, matching indexing and offline search. For a gated repository, accept its model license on Hugging Face and set `HF_TOKEN` or use your saved Hugging Face login. Search, shell queries, and daemon inference continue to use local files only. Run `xf models download --help` for supported names, and use `xf benchmark` for retrieval benchmarks.
 
 ### `xf daemon`
 

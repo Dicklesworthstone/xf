@@ -50,12 +50,30 @@ pub struct Model2VecEmbedder {
 }
 
 impl Model2VecEmbedder {
+    /// Explain models that the pinned native backend cannot admit.
+    #[must_use]
+    pub fn unsupported_model_reason(model_name: &str) -> Option<&'static str> {
+        if model_name.eq_ignore_ascii_case(MODEL_POTION_32M)
+            || model_name.eq_ignore_ascii_case("minishlab/potion-retrieval-32M")
+        {
+            Some(
+                "potion-retrieval-32M is not supported by this build's pinned Model2Vec backend; \
+                 use potion-multilingual-128M or static-retrieval-mrl-en-v1 instead",
+            )
+        } else {
+            None
+        }
+    }
+
     /// Check whether a directory contains all required Model2Vec files.
     #[must_use]
     fn has_required_files(model_dir: &Path) -> bool {
-        REQUIRED_FILES
-            .iter()
-            .all(|file| model_dir.join(file).is_file())
+        REQUIRED_FILES.iter().all(|file| {
+            model_dir
+                .join(file)
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+        })
     }
 
     /// Load the model from a directory containing model files.
@@ -64,6 +82,9 @@ impl Model2VecEmbedder {
     ///
     /// Returns an error if the model files are missing or invalid.
     pub fn load_from_dir(model_dir: &Path, model_name: &str) -> EmbedderResult<Self> {
+        if let Some(reason) = Self::unsupported_model_reason(model_name) {
+            return Err(EmbedderError::Unavailable(reason.to_string()));
+        }
         // Validate required files
         for file in REQUIRED_FILES {
             let file_path = model_dir.join(file);
@@ -192,6 +213,9 @@ impl Model2VecEmbedder {
     ///
     /// Returns an error if the model cannot be found.
     pub fn try_load(model_name: &str) -> EmbedderResult<Self> {
+        if let Some(reason) = Self::unsupported_model_reason(model_name) {
+            return Err(EmbedderError::Unavailable(reason.to_string()));
+        }
         let candidates = Self::model_search_paths(model_name);
 
         for candidate in &candidates {
@@ -267,9 +291,15 @@ impl Model2VecEmbedder {
         paths
     }
 
-    /// Check if a specific model is available on disk without loading weights into memory.
+    /// Check backend support and complete local files without loading weights.
     #[must_use]
     pub fn is_available(model_name: &str) -> bool {
+        Self::unsupported_model_reason(model_name).is_none() && Self::is_downloaded(model_name)
+    }
+
+    /// Check local file completeness without claiming backend support.
+    #[must_use]
+    pub fn is_downloaded(model_name: &str) -> bool {
         for candidate in Self::model_search_paths(model_name) {
             if !candidate.exists() {
                 continue;
@@ -379,6 +409,43 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_model_is_rejected_before_looking_for_files() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("not-installed");
+        for name in [
+            MODEL_POTION_32M,
+            "minishlab/potion-retrieval-32M",
+            "MINISHLAB/POTION-RETRIEVAL-32M",
+        ] {
+            let reason = Model2VecEmbedder::unsupported_model_reason(name).unwrap();
+            assert!(reason.contains("potion-multilingual-128M"));
+            for result in [
+                Model2VecEmbedder::load_from_dir(&missing, name),
+                Model2VecEmbedder::try_load(name),
+            ] {
+                let error = result.unwrap_err();
+                assert!(matches!(error, EmbedderError::Unavailable(_)));
+                assert!(error.to_string().contains(reason));
+            }
+            assert!(!Model2VecEmbedder::is_available(name));
+        }
+        assert!(!missing.exists());
+        assert!(Model2VecEmbedder::unsupported_model_reason(MODEL_POTION_MULTI_128M).is_none());
+        assert!(Model2VecEmbedder::unsupported_model_reason("custom-model").is_none());
+    }
+
+    #[test]
+    fn availability_requires_nonempty_regular_files() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("model.safetensors"), b"weights").unwrap();
+        assert!(!Model2VecEmbedder::has_required_files(root.path()));
+        std::fs::write(root.path().join("tokenizer.json"), b"").unwrap();
+        assert!(!Model2VecEmbedder::has_required_files(root.path()));
+        std::fs::write(root.path().join("tokenizer.json"), b"{}").unwrap();
+        assert!(Model2VecEmbedder::has_required_files(root.path()));
+    }
+
+    #[test]
     fn test_model_search_paths() {
         let paths = Model2VecEmbedder::model_search_paths(MODEL_POTION_32M);
         assert_ne!(paths, Vec::<PathBuf>::new());
@@ -429,7 +496,8 @@ mod tests {
     #[test]
     #[ignore = "requires model files"]
     fn test_embed_produces_correct_dimension() {
-        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_32M).expect("model not available");
+        let embedder =
+            Model2VecEmbedder::try_load(MODEL_POTION_MULTI_128M).expect("model not available");
 
         let embedding = embedder.embed("hello world").unwrap();
         assert_eq!(embedding.len(), embedder.dimension());
@@ -445,7 +513,8 @@ mod tests {
     #[test]
     #[ignore = "requires model files"]
     fn test_deterministic_output() {
-        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_32M).expect("model not available");
+        let embedder =
+            Model2VecEmbedder::try_load(MODEL_POTION_MULTI_128M).expect("model not available");
 
         let text = "determinism test";
         let emb1 = embedder.embed(text).unwrap();
@@ -457,7 +526,8 @@ mod tests {
     #[test]
     #[ignore = "requires model files"]
     fn test_batch_embedding() {
-        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_32M).expect("model not available");
+        let embedder =
+            Model2VecEmbedder::try_load(MODEL_POTION_MULTI_128M).expect("model not available");
 
         let texts = vec!["hello", "world", "rust programming"];
         let embeddings = embedder.embed_batch(&texts).unwrap();
@@ -476,7 +546,8 @@ mod tests {
     fn test_similarity_ordering() {
         use crate::embedder::dot_product;
 
-        let embedder = Model2VecEmbedder::try_load(MODEL_POTION_32M).expect("model not available");
+        let embedder =
+            Model2VecEmbedder::try_load(MODEL_POTION_MULTI_128M).expect("model not available");
 
         let query = "programming languages";
         let doc1 = "rust is a systems programming language";

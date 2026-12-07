@@ -103,6 +103,16 @@ impl FlashRankReranker {
     ///
     /// Returns an error if the model is not found in any location.
     pub fn load() -> RerankerResult<Self> {
+        Self::load_from_dir(&Self::find_model_dir()?)
+    }
+
+    /// Check for complete local files without initializing native inference.
+    #[must_use]
+    pub fn is_available() -> bool {
+        Self::find_model_dir().is_ok()
+    }
+
+    fn find_model_dir() -> RerankerResult<PathBuf> {
         let home = dirs::home_dir()
             .ok_or_else(|| RerankerError::Unavailable("cannot determine home directory".into()))?;
 
@@ -122,7 +132,7 @@ impl FlashRankReranker {
                 };
 
                 if has_required_files(&model_dir) {
-                    return Self::load_from_dir(&model_dir);
+                    return Ok(model_dir);
                 }
             }
         }
@@ -314,7 +324,11 @@ fn find_latest_snapshot(snapshots_dir: &Path) -> RerankerResult<PathBuf> {
 
 /// Check if a directory has all required model files.
 fn has_required_files(dir: &Path) -> bool {
-    REQUIRED_FILES.iter().all(|f| dir.join(f).exists())
+    REQUIRED_FILES.iter().all(|file| {
+        dir.join(file)
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+    })
 }
 
 #[cfg(test)]
@@ -334,6 +348,22 @@ mod tests {
         let _ = std::fs::create_dir_all(&temp);
         assert!(!has_required_files(&temp));
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn availability_requires_nonempty_regular_files() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("model.onnx"), b"weights").unwrap();
+        assert!(!has_required_files(root.path()));
+        std::fs::write(root.path().join("tokenizer.json"), b"").unwrap();
+        assert!(!has_required_files(root.path()));
+        std::fs::write(root.path().join("tokenizer.json"), b"{}").unwrap();
+        assert!(has_required_files(root.path()));
+
+        let directory = root.path().join("directory");
+        std::fs::create_dir_all(directory.join("model.onnx")).unwrap();
+        std::fs::write(directory.join("tokenizer.json"), b"{}").unwrap();
+        assert!(!has_required_files(&directory));
     }
 
     #[test]

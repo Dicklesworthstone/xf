@@ -147,10 +147,7 @@ mod constants {
             .unwrap();
         assert_eq!(gemma.native_dims, 768);
         assert!(gemma.supports_mrl);
-        assert!(
-            gemma.available,
-            "the backend supports installing this model"
-        );
+        assert_eq!(gemma.available, gemma.downloaded);
         assert_eq!(gemma.backend, "fastembed");
     }
 }
@@ -187,7 +184,10 @@ mod offline_loading {
                 .into_iter()
                 .find(|m| m.name == EMBEDDER_EMBEDDINGGEMMA_300M)
                 .expect("registered model");
-            assert!(gemma.available);
+            assert!(
+                !gemma.available,
+                "empty caches are unavailable for offline use"
+            );
             assert!(!gemma.downloaded, "the isolated cache has no weights");
             for model in [
                 EMBEDDER_MINILM_L6_V2,
@@ -196,6 +196,8 @@ mod offline_loading {
                 EMBEDDER_EMBEDDINGGEMMA_300M,
                 xf::model_registry::EMBEDDER_E5_SMALL,
             ] {
+                let metadata = registry.model_info(model).expect("registered model");
+                assert!(!metadata.available && !metadata.downloaded);
                 let mut config = EmbedderConfig::new(model);
                 config.cache_dir = Some(explicit.clone());
                 let err = registry

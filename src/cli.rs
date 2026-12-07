@@ -515,6 +515,9 @@ pub enum ModelsCommand {
 
     /// Show detailed information about a specific model
     Info(ModelsInfoArgs),
+
+    /// Download and verify a model for offline indexing and search
+    Download(ModelsDownloadArgs),
 }
 
 #[derive(Args, Debug)]
@@ -531,6 +534,28 @@ pub struct ModelsListArgs {
 #[derive(Args, Debug)]
 pub struct ModelsInfoArgs {
     /// Model name to show info for
+    pub name: String,
+}
+
+#[derive(Args, Debug)]
+#[command(after_help = r#"Examples:
+  xf models download potion-multilingual-128M
+  xf models download static-retrieval-mrl-en-v1
+  xf models download nomic-embed-text-v1.5
+  xf models download flashrank-nano
+
+Embedders: all-MiniLM-L6-v2, bge-small-en-v1.5, nomic-embed-text-v1.5,
+  multilingual-e5-small, static-retrieval-mrl-en-v1, potion-multilingual-128M,
+  embeddinggemma-300m.
+Rerankers: flashrank-nano, mxbai-rerank-xsmall-v1.
+Aliases are accepted. Built-in hash models need no download.
+Potion32M is inspectable with 'xf models info potion-retrieval-32M', but
+this build's pinned Model2Vec backend does not support loading it.
+Gated repositories may require license acceptance and HF_TOKEN.
+Search and daemon inference use only already installed files.
+"#)]
+pub struct ModelsDownloadArgs {
+    /// Embedding or reranker model name (aliases are accepted)
     pub name: String,
 }
 
@@ -841,6 +866,30 @@ mod tests {
     #[test]
     fn cli_definition_passes_clap_debug_asserts() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn models_download_accepts_embedder_and_reranker_names() {
+        for name in [
+            "hash",
+            "minishlab/potion-retrieval-32M",
+            "nomic-embed-text-v1.5",
+            "google/embeddinggemma-300m",
+            "flashrank-nano",
+            "mixedbread-ai/mxbai-rerank-xsmall-v1",
+        ] {
+            let cli = Cli::try_parse_from(["xf", "models", "download", name, "--format", "json"])
+                .expect("model download arguments should parse");
+            let Some(Commands::Models(args)) = cli.command else {
+                panic!("expected models command");
+            };
+            let ModelsCommand::Download(download) = args.command else {
+                panic!("expected download command");
+            };
+            assert_eq!(download.name, name);
+            assert_eq!(cli.format, OutputFormat::Json);
+        }
+        assert!(Cli::try_parse_from(["xf", "models", "download"]).is_err());
     }
 
     #[test]

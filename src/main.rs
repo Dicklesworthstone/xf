@@ -829,7 +829,10 @@ fn check_import_destination(output: &Path, args: &cli::ImportArgs, cli: &Cli) ->
         );
     }
     let root = output.canonicalize()?;
-    for (kind, path) in [("database", get_db_path(cli)), ("index", get_index_path(cli))] {
+    for (kind, path) in [
+        ("database", get_db_path(cli)),
+        ("index", get_index_path(cli)),
+    ] {
         if path.try_exists()? && path.canonicalize()?.starts_with(&root) {
             anyhow::bail!(
                 "Replacing '{}' would remove the configured {kind} at '{}'. Choose another extraction directory.",
@@ -1891,9 +1894,16 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         }
     }
     if (args.context || args.conversation.is_some())
-        && args.types.as_ref().is_some_and(|types| types.as_slice() != [SearchType::Dm])
+        && args
+            .types
+            .as_ref()
+            .is_some_and(|types| types.as_slice() != [SearchType::Dm])
     {
-        let flag = if args.context { "--context" } else { "--conversation" };
+        let flag = if args.context {
+            "--context"
+        } else {
+            "--conversation"
+        };
         anyhow::bail!("{flag} only supports --types dm.");
     }
 
@@ -1938,7 +1948,9 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
 
     // Use the same archive membership for both ranking phases. The final
     // source-generation check also covers this SQLite read.
-    let conversation_ids = args.conversation.as_deref()
+    let conversation_ids = args
+        .conversation
+        .as_deref()
         .map(|id| storage.conversation_message_ids(id).map(Arc::new))
         .transpose()?;
     if let Some(ids) = &conversation_ids {
@@ -2215,7 +2227,8 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     .as_ref()
                     .map(|types| types.iter().map(|t| t.as_str()).collect());
 
-                let max_vec_docs = conversation_ids.as_ref()
+                let max_vec_docs = conversation_ids
+                    .as_ref()
                     .map_or(vector_index.len(), |ids| ids.len().min(vector_index.len()))
                     .max(retrieval_target);
                 let mut fetch_limit = if needs_full_sort {
@@ -5654,10 +5667,48 @@ fn cmd_robot_docs(args: &cli::RobotDocsArgs, output: &Output) -> Result<()> {
 #[allow(clippy::too_many_lines)]
 fn cmd_models(cli: &Cli, args: &cli::ModelsArgs, output: &Output) -> Result<()> {
     use cli::{ModelType, ModelsCommand};
+    use xf::model_registry::ModelInfoCategory;
 
     let registry = ModelRegistry::new();
 
     match &args.command {
+        ModelsCommand::Download(download_args) => {
+            let show_progress = !cli.quiet
+                && matches!(cli.format, OutputFormat::Text | OutputFormat::Compact)
+                && io::stderr().is_terminal();
+            let result = registry.download_model(&download_args.name, show_progress)?;
+            match cli.format {
+                OutputFormat::Json | OutputFormat::Jsonl => output.print_json(&result)?,
+                OutputFormat::JsonPretty => output.print_json_pretty(&result)?,
+                OutputFormat::Toon => {
+                    output.print_data(&toon_rust::encode(serde_json::to_value(&result)?, None));
+                }
+                OutputFormat::Csv => {
+                    let csv = format_csv(std::slice::from_ref(&result))?;
+                    output.print_data(csv.trim_end_matches('\n'));
+                }
+                OutputFormat::Text | OutputFormat::Compact => {
+                    if let Some(path) = &result.path {
+                        let action = if result.status == "already_installed" {
+                            "Verified existing installation of"
+                        } else {
+                            "Installed"
+                        };
+                        output.print(&format!("{action} {} for offline use.", result.name));
+                        output.print(&format!("  Path: {}", path.display()));
+                        output.print(&format!(
+                            "  Verified: {} files, {} bytes",
+                            result.files, result.size_bytes
+                        ));
+                    } else {
+                        output.print(&format!(
+                            "{} is built in and ready for offline use; no download is needed.",
+                            result.name
+                        ));
+                    }
+                }
+            }
+        }
         ModelsCommand::List(list_args) => {
             let models = registry.list_models();
 
@@ -5669,12 +5720,8 @@ fn cmd_models(cli: &Cli, args: &cli::ModelsArgs, output: &Output) -> Result<()> 
                         .model_type
                         .as_ref()
                         .is_none_or(|model_type| match model_type {
-                            ModelType::Embedder => {
-                                registry.embedder_names().contains(&m.name.as_str())
-                            }
-                            ModelType::Reranker => {
-                                registry.reranker_names().contains(&m.name.as_str())
-                            }
+                            ModelType::Embedder => m.category != ModelInfoCategory::Reranker,
+                            ModelType::Reranker => m.category == ModelInfoCategory::Reranker,
                         })
                 })
                 .filter(|m| !list_args.available || m.available)
@@ -5690,7 +5737,7 @@ fn cmd_models(cli: &Cli, args: &cli::ModelsArgs, output: &Output) -> Result<()> 
 
             let embedders: Vec<_> = filtered
                 .iter()
-                .filter(|m| registry.embedder_names().contains(&m.name.as_str()))
+                .filter(|m| m.category != ModelInfoCategory::Reranker)
                 .collect();
 
             if embedders.is_empty() {
@@ -5707,6 +5754,13 @@ fn cmd_models(cli: &Cli, args: &cli::ModelsArgs, output: &Output) -> Result<()> 
                         "  {} {} ({}, {}d){mrl}",
                         status, model.name, model.backend, model.native_dims
                     ));
+                    if let Some(reason) =
+                        xf::model2vec_embedder::Model2VecEmbedder::unsupported_model_reason(
+                            &model.name,
+                        )
+                    {
+                        output.print(&format!("    {reason}"));
+                    }
                 }
             }
 
@@ -5716,7 +5770,7 @@ fn cmd_models(cli: &Cli, args: &cli::ModelsArgs, output: &Output) -> Result<()> 
 
             let rerankers: Vec<_> = filtered
                 .iter()
-                .filter(|m| registry.reranker_names().contains(&m.name.as_str()))
+                .filter(|m| m.category == ModelInfoCategory::Reranker)
                 .collect();
 
             if rerankers.is_empty() {
@@ -5734,10 +5788,9 @@ fn cmd_models(cli: &Cli, args: &cli::ModelsArgs, output: &Output) -> Result<()> 
             output.print("");
         }
         ModelsCommand::Info(info_args) => {
-            let models = registry.list_models();
-            let model = models.iter().find(|m| m.name == info_args.name);
+            let model = registry.model_info(&info_args.name);
 
-            if let Some(m) = model {
+            if let Some(m) = model.as_ref() {
                 match cli.format {
                     OutputFormat::Json | OutputFormat::Jsonl => {
                         output.print_json(m)?;
@@ -5758,11 +5811,13 @@ fn cmd_models(cli: &Cli, args: &cli::ModelsArgs, output: &Output) -> Result<()> 
                         output.print("");
                         output.print(&format!("  Backend:     {}", m.backend));
                         output.print(&format!("  Category:    {}", m.category));
-                        output.print(&format!("  Dimensions:  {}", m.native_dims));
-                        output.print(&format!(
-                            "  MRL Support: {}",
-                            if m.supports_mrl { "yes" } else { "no" }
-                        ));
+                        if m.category != ModelInfoCategory::Reranker {
+                            output.print(&format!("  Dimensions:  {}", m.native_dims));
+                            output.print(&format!(
+                                "  MRL Support: {}",
+                                if m.supports_mrl { "yes" } else { "no" }
+                            ));
+                        }
                         output.print(&format!(
                             "  Size:        {}",
                             m.size_mb
@@ -5776,11 +5831,19 @@ fn cmd_models(cli: &Cli, args: &cli::ModelsArgs, output: &Output) -> Result<()> 
                             "  Downloaded:  {}",
                             if m.downloaded { "yes" } else { "no" }
                         ));
+                        if let Some(reason) =
+                            xf::model2vec_embedder::Model2VecEmbedder::unsupported_model_reason(
+                                &m.name,
+                            )
+                        {
+                            output.print(&format!("  Backend limit: {reason}"));
+                        }
                         output.print("");
                     }
                 }
             } else {
                 // Try to suggest a close match
+                let models = registry.list_models();
                 let all_names: Vec<_> = models.iter().map(|m| m.name.as_str()).collect();
                 if let Some(suggestion) = find_closest_match(&info_args.name, &all_names, None) {
                     output.eprint(&format!(

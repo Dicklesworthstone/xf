@@ -89,6 +89,7 @@ fastembed = { version = "5", default-features = false, features = [
     "ort-download-binaries-rustls-tls",
     "hf-hub-rustls-tls",
 ] }
+hf-hub = { version = "=0.5.0", default-features = false, features = ["ureq", "rustls-tls"] }
 ort = { version = "2.0.0-rc.12", default-features = false, features = ["download-binaries", "tls-rustls"] }
 tokenizers = "0.23"     # HuggingFace tokenizers
 ndarray = "0.17"        # N-dimensional arrays for ONNX tensors — kept in lockstep with ort's own ndarray version (ort 2.0.0-rc.12 uses ndarray 0.17) so array views pass directly into `TensorRef::from_array_view` without the "multiple different versions of crate ndarray" trait-bound mismatch.

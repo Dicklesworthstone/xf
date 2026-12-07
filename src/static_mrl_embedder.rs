@@ -185,15 +185,20 @@ impl StaticMrlEmbedder {
     #[must_use]
     pub fn is_available() -> bool {
         for candidate in Self::model_search_paths() {
-            if candidate.is_dir()
-                && REQUIRED_FILES
-                    .iter()
-                    .all(|file| candidate.join(file).is_file())
-            {
+            if candidate.is_dir() && Self::has_required_files(&candidate) {
                 return true;
             }
         }
         false
+    }
+
+    fn has_required_files(model_dir: &Path) -> bool {
+        REQUIRED_FILES.iter().all(|file| {
+            model_dir
+                .join(file)
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+        })
     }
 
     /// Get the native embedding dimension (before truncation).
@@ -484,6 +489,17 @@ mod tests {
     fn test_required_files() {
         assert!(REQUIRED_FILES.contains(&"model.onnx"));
         assert!(REQUIRED_FILES.contains(&"tokenizer.json"));
+    }
+
+    #[test]
+    fn availability_requires_nonempty_regular_files() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("model.onnx"), b"weights").unwrap();
+        assert!(!StaticMrlEmbedder::has_required_files(root.path()));
+        std::fs::write(root.path().join("tokenizer.json"), b"").unwrap();
+        assert!(!StaticMrlEmbedder::has_required_files(root.path()));
+        std::fs::write(root.path().join("tokenizer.json"), b"{}").unwrap();
+        assert!(StaticMrlEmbedder::has_required_files(root.path()));
     }
 
     #[test]
