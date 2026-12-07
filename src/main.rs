@@ -1128,10 +1128,10 @@ fn unpack_index_data(
 
 /// Check every destination before clearing either one. A force rebuild may be
 /// pointed at arbitrary user paths through the CLI or configuration.
-fn validate_force_database(path: &Path) -> Result<bool> {
+fn validate_force_database(path: &Path) -> Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
     anyhow::ensure!(
@@ -1141,7 +1141,7 @@ fn validate_force_database(path: &Path) -> Result<bool> {
     );
     if metadata.len() == 0 {
         // SQLite can initialize a pre-created empty file in place.
-        return Ok(false);
+        return Ok(());
     }
     let check = || -> Result<()> {
         let conn = rusqlite::Connection::open_with_flags(
@@ -1164,31 +1164,6 @@ fn validate_force_database(path: &Path) -> Result<bool> {
             path.display()
         )
     })?;
-    Ok(true)
-}
-
-fn remove_force_database(path: &Path) -> Result<()> {
-    let check = || -> Result<()> {
-        let conn = rusqlite::Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )?;
-        conn.busy_timeout(Duration::ZERO)?;
-        // Checkpoint committed WAL frames and require exclusive access before
-        // removing a database that a background embedding worker may be using.
-        conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE")?;
-        let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
-        anyhow::ensure!(mode == "delete", "Could not leave WAL journal mode");
-        conn.execute_batch("BEGIN EXCLUSIVE; COMMIT;")?;
-        Ok(())
-    };
-    check().with_context(|| {
-        format!(
-            "Cannot exclusively access database {} for rebuilding",
-            path.display()
-        )
-    })?;
-    fs::remove_file(path)?;
     Ok(())
 }
 
@@ -1214,14 +1189,14 @@ fn is_vector_cache_filename(name: &Path) -> bool {
     })
 }
 
-fn force_index_files(path: &Path) -> Result<Vec<PathBuf>> {
+fn validate_force_index(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => anyhow::ensure!(
             metadata.is_dir(),
             "Refusing to clear non-directory index {}",
             path.display()
         ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     }
     let mut entries = Vec::new();
@@ -1240,7 +1215,7 @@ fn force_index_files(path: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     if entries.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let meta_path = path.join("meta.json");
     let managed_path = path.join(".managed.json");
@@ -1262,7 +1237,6 @@ fn force_index_files(path: &Path) -> Result<Vec<PathBuf>> {
             path.display()
         )
     })?;
-    let mut files = Vec::with_capacity(entries.len());
     for entry in entries {
         let name = entry.file_name();
         let name_path = Path::new(&name);
@@ -1274,9 +1248,8 @@ fn force_index_files(path: &Path) -> Result<Vec<PathBuf>> {
             "Refusing to clear index directory containing unrelated entry {}",
             entry.path().display()
         );
-        files.push(entry.path());
     }
-    Ok(files)
+    Ok(())
 }
 
 fn index_stored_batches<R: xf::storage::ArchiveRecord>(
@@ -1492,24 +1465,9 @@ fn index_archive(
     std::fs::create_dir_all(&index_path)?;
 
     if args.force {
-        use tantivy::directory::{Directory, INDEX_WRITER_LOCK, META_LOCK, MmapDirectory};
-        let remove_db = validate_force_database(&db_path)?;
-        // Validate ownership before Tantivy creates any lock files in this directory.
-        force_index_files(&index_path)?;
-        let directory = MmapDirectory::open(&index_path)?;
-        let _writer_lock = directory
-            .acquire_lock(&INDEX_WRITER_LOCK)
-            .context("Cannot rebuild while another index writer is active")?;
-        let _meta_lock = directory.acquire_lock(&META_LOCK)?;
-        // Re-read the file list under the same locks used by writers and readers.
-        let files = force_index_files(&index_path)?;
-        if remove_db {
-            remove_force_database(&db_path)?;
-        }
-        for file in files {
-            fs::remove_file(&file)
-                .with_context(|| format!("Failed to remove index file {}", file.display()))?;
-        }
+        validate_force_database(&db_path)?;
+        // Verify ownership before Tantivy creates lock files in this directory.
+        validate_force_index(&index_path)?;
     }
 
     let index_timer = xf::perf::Timer::start(xf::perf::INDEX_FULL);
@@ -1535,11 +1493,14 @@ fn index_archive(
     // this lock. Decide whether to restore records using the committed index.
     search_engine.reload()?;
     storage.with_archive_transaction(|storage| {
-    let rebuild_lexical_index = !search_engine.is_current_for_storage(storage)?;
+    let rebuild_lexical_index = args.force || !search_engine.is_current_for_storage(storage)?;
 
     // Parse and store manifest, account, and profile metadata
     // Hold the writer lock while checking ownership. Both paths are independently configurable.
-    if let Some(owner) = search_engine.account_id()? {
+    if args.force {
+        validate_force_index(&index_path)?;
+        storage.clear_archive_for_rebuild()?;
+    } else if let Some(owner) = search_engine.account_id()? {
         anyhow::ensure!(
             owner == manifest.account_id,
             "The search index belongs to a different or unidentified X account. Use separate --db and --index paths."
@@ -1737,6 +1698,23 @@ fn index_archive(
     })?;
     // SQLite and Tantivy now contain this import even if embedding work fails.
     on_archive_commit();
+
+    if args.force {
+        // Retain the old caches until SQLite commits. If removal fails,
+        // the generation check still prevents reuse against the new archive.
+        for filename in [
+            xf::vector::VECTOR_INDEX_FILENAME,
+            VECTOR_INDEX_FAST_FILENAME,
+            VECTOR_INDEX_QUALITY_FILENAME,
+        ] {
+            let path = index_path.join(filename);
+            if let Err(err) = fs::remove_file(&path)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                warn!(path = %path.display(), %err, "Could not remove obsolete vector cache");
+            }
+        }
+    }
 
     // Handle embeddings based on flags
     let effective_dims = config.semantic.effective_dimensions(args.dimensions);

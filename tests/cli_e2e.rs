@@ -3838,6 +3838,47 @@ fn force_checks_filters_and_later_parts_before_replacing_existing_data() {
 }
 
 #[test]
+fn force_rebuild_rolls_back_failed_writes_and_keeps_existing_readers() {
+    let (_archive, path) = create_minimal_archive();
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let run = |args: &[&str]| {
+        xf_cmd()
+            .arg("--db").arg(&db)
+            .arg("--index").arg(&index)
+            .arg("index").arg(&path)
+            .arg("--no-embeddings").args(args).assert()
+    };
+    run(&[]).success();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let count = || {
+        conn.query_row("SELECT count(*) FROM tweets", [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    let generation = || {
+        conn.query_row("SELECT value FROM meta WHERE key='lexical_generation'", [], |r| r.get::<_, String>(0)).unwrap()
+    };
+    let previous = generation();
+    conn.execute_batch("CREATE TRIGGER reject_like BEFORE INSERT ON likes
+                        BEGIN SELECT RAISE(ABORT, 'failed after clearing archive'); END;").unwrap();
+    run(&["--force", "--only", "like"])
+        .failure()
+        .stderr(predicate::str::contains("failed after clearing archive"));
+    assert_eq!(count(), 3);
+    assert_eq!(generation(), previous);
+    assert_eq!(SearchEngine::open(&index).unwrap().doc_count(), 5);
+
+    conn.execute_batch("DROP TRIGGER reject_like; BEGIN").unwrap();
+    assert_eq!(count(), 3);
+    run(&["--force", "--only", "like"]).success();
+    assert_eq!(count(), 3, "existing WAL reader keeps the previous snapshot");
+    conn.execute_batch("COMMIT").unwrap();
+    assert_eq!(count(), 0);
+    assert_ne!(generation(), previous);
+    assert_eq!(SearchEngine::open(&index).unwrap().doc_count(), 2);
+}
+
+#[test]
 fn force_refuses_unrelated_databases_and_nonempty_index_directories() {
     let (_archive, archive_path) = create_minimal_archive();
     let output = TempDir::new().unwrap();

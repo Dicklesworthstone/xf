@@ -643,6 +643,47 @@ impl Storage {
         Ok(result)
     }
 
+    /// Clear the previous archive inside a forced import. Existing readers
+    /// finish their snapshot. A failed import rolls back the reset with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error outside a transaction or when a table cannot be reset.
+    pub fn clear_archive_for_rebuild(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.conn.is_autocommit(),
+            "Force rebuild requires an archive transaction"
+        );
+        self.conn.execute_batch(
+            "DELETE FROM direct_messages;
+             DELETE FROM dm_group_metadata;
+             DELETE FROM dm_conversations;
+             DELETE FROM confirmed_note_tweets;
+             DELETE FROM tweets;
+             DELETE FROM likes;
+             DELETE FROM bookmarks;
+             DELETE FROM grok_messages;
+             DELETE FROM followers;
+             DELETE FROM following;
+             DELETE FROM blocks;
+             DELETE FROM mutes;
+             DELETE FROM fts_tweets;
+             DELETE FROM fts_likes;
+             DELETE FROM fts_dms;
+             DELETE FROM fts_grok;
+             DELETE FROM fts_bookmarks;
+             DELETE FROM embeddings;
+             DELETE FROM embedding_jobs;
+             DELETE FROM archive_info;
+             DELETE FROM meta WHERE key != 'schema_version';",
+        )?;
+        self.ensure_lexical_generation()?;
+        for slot in ["default", "fast", "quality"] {
+            Self::invalidate_embedding_generation_on(&self.conn, slot)?;
+        }
+        Ok(())
+    }
+
     /// Identity of the searchable source records, independent of vector slots.
     ///
     /// # Errors
