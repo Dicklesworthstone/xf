@@ -2,6 +2,7 @@
 //!
 //! Main entry point for the xf command-line tool.
 
+mod export;
 mod index_input;
 mod quality_deadline;
 
@@ -44,10 +45,10 @@ use xf::vector::{
 };
 use xf::{
     ArchiveParser, ArchiveStats, CONTENT_DIVIDER_WIDTH, Cli, Commands, DataType, ExportFormat,
-    ExportTarget, HEADER_DIVIDER_WIDTH, ListTarget, OutputFormat, SearchEngine, SearchResult,
-    SearchResultType, SearchType, SortOrder, Storage, TweetUrl, VALID_CONFIG_KEYS,
-    VALID_OUTPUT_FIELDS, csv_escape_text, find_closest_match, format_bytes, format_duration,
-    format_error, format_number, format_number_u64, format_number_usize, format_optional_date,
+    HEADER_DIVIDER_WIDTH, ListTarget, OutputFormat, SearchEngine, SearchResult, SearchResultType,
+    SearchType, SortOrder, Storage, TweetUrl, VALID_CONFIG_KEYS, VALID_OUTPUT_FIELDS,
+    csv_escape_text, find_closest_match, format_bytes, format_duration, format_error,
+    format_number, format_number_u64, format_number_usize, format_optional_date,
     format_relative_date, format_short_id,
 };
 
@@ -4026,7 +4027,7 @@ fn print_list_machine_output<T: Serialize>(
             Ok(true)
         }
         OutputFormat::Csv => {
-            let csv = format_export(items, &ExportFormat::Csv)?;
+            let csv = format_csv(items)?;
             output.print_data(csv.trim_end_matches('\n'));
             Ok(true)
         }
@@ -4417,7 +4418,6 @@ fn truncate_text(text: &str, max_len: usize) -> String {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn cmd_export(cli: &Cli, args: &cli::ExportArgs, output: &Output) -> Result<()> {
     let db_path = get_db_path(cli);
 
@@ -4435,208 +4435,44 @@ fn cmd_export(cli: &Cli, args: &cli::ExportArgs, output: &Output) -> Result<()> 
     let storage = Storage::open(&db_path)?;
     let format = ExportFormat::from_output(&cli.format);
 
-    // Build export data based on target
-    let export_data = match args.what {
-        ExportTarget::Tweets => {
-            let tweets = storage.get_all_tweets(args.limit)?;
-            format_export(&tweets, &format)?
-        }
-        ExportTarget::Likes => {
-            let likes = storage.get_all_likes(args.limit)?;
-            format_export(&likes, &format)?
-        }
-        ExportTarget::Dms => {
-            let dms = storage.get_all_dms(args.limit)?;
-            format_export(&dms, &format)?
-        }
-        ExportTarget::Bookmarks => {
-            let bookmarks = storage.get_all_bookmarks(args.limit)?;
-            format_export(&bookmarks, &format)?
-        }
-        ExportTarget::Grok => {
-            let grok = storage.get_all_grok_messages(args.limit)?;
-            format_export(&grok, &format)?
-        }
-        ExportTarget::Followers => {
-            let followers = storage.get_all_followers(args.limit)?;
-            format_export(&followers, &format)?
-        }
-        ExportTarget::Following => {
-            let following = storage.get_all_following(args.limit)?;
-            format_export(&following, &format)?
-        }
-        ExportTarget::Blocks => {
-            let blocks = storage.get_all_blocks(args.limit)?;
-            format_export(&blocks, &format)?
-        }
-        ExportTarget::Mutes => {
-            let mutes = storage.get_all_mutes(args.limit)?;
-            format_export(&mutes, &format)?
-        }
-        ExportTarget::All => {
-            // For "all", we create a combined structure
-            let tweets = storage.get_all_tweets(args.limit)?;
-            let likes = storage.get_all_likes(args.limit)?;
-            let dms = storage.get_all_dms(args.limit)?;
-            let bookmarks = storage.get_all_bookmarks(args.limit)?;
-            let grok = storage.get_all_grok_messages(args.limit)?;
-            let followers = storage.get_all_followers(args.limit)?;
-            let following = storage.get_all_following(args.limit)?;
-            let blocks = storage.get_all_blocks(args.limit)?;
-            let mutes = storage.get_all_mutes(args.limit)?;
-
-            match format {
-                ExportFormat::Json => {
-                    let combined = serde_json::json!({
-                        "tweets": tweets,
-                        "likes": likes,
-                        "dms": dms,
-                        "bookmarks": bookmarks,
-                        "grok": grok,
-                        "followers": followers,
-                        "following": following,
-                        "blocks": blocks,
-                        "mutes": mutes
-                    });
-                    serde_json::to_string_pretty(&combined)?
-                }
-                ExportFormat::Toon => {
-                    let combined = serde_json::json!({
-                        "tweets": tweets,
-                        "likes": likes,
-                        "dms": dms,
-                        "bookmarks": bookmarks,
-                        "grok": grok,
-                        "followers": followers,
-                        "following": following,
-                        "blocks": blocks,
-                        "mutes": mutes
-                    });
-                    toon_rust::encode(combined, None)
-                }
-                ExportFormat::Jsonl => {
-                    let mut jsonl_lines = Vec::new();
-                    for t in &tweets {
-                        jsonl_lines.push(format!(
-                            r#"{{"type":"tweet","data":{}}}"#,
-                            serde_json::to_string(t)?
-                        ));
-                    }
-                    for l in &likes {
-                        jsonl_lines.push(format!(
-                            r#"{{"type":"like","data":{}}}"#,
-                            serde_json::to_string(l)?
-                        ));
-                    }
-                    for d in &dms {
-                        jsonl_lines.push(format!(
-                            r#"{{"type":"dm","data":{}}}"#,
-                            serde_json::to_string(d)?
-                        ));
-                    }
-                    for bm in &bookmarks {
-                        jsonl_lines.push(format!(
-                            r#"{{"type":"bookmark","data":{}}}"#,
-                            serde_json::to_string(bm)?
-                        ));
-                    }
-                    for g in &grok {
-                        jsonl_lines.push(format!(
-                            r#"{{"type":"grok","data":{}}}"#,
-                            serde_json::to_string(g)?
-                        ));
-                    }
-                    for f in &followers {
-                        jsonl_lines.push(format!(
-                            r#"{{"type":"follower","data":{}}}"#,
-                            serde_json::to_string(f)?
-                        ));
-                    }
-                    for f in &following {
-                        jsonl_lines.push(format!(
-                            r#"{{"type":"following","data":{}}}"#,
-                            serde_json::to_string(f)?
-                        ));
-                    }
-                    for b in &blocks {
-                        jsonl_lines.push(format!(
-                            r#"{{"type":"block","data":{}}}"#,
-                            serde_json::to_string(b)?
-                        ));
-                    }
-                    for m in &mutes {
-                        jsonl_lines.push(format!(
-                            r#"{{"type":"mute","data":{}}}"#,
-                            serde_json::to_string(m)?
-                        ));
-                    }
-                    jsonl_lines.join("\n")
-                }
-                ExportFormat::Csv => {
-                    anyhow::bail!(
-                        "CSV export not supported for 'all' target. Export individual types instead."
-                    );
-                }
-            }
-        }
-    };
-
-    // Write to file or stdout
     if let Some(path) = &args.output {
-        std::fs::write(path, &export_data)?;
+        export::to_file(path, &db_path, &storage, &args.what, &format, args.limit)?;
         output.print(&format!(
             "[green]✓[/] Exported to [bold]{}[/]",
             path.display()
         ));
     } else {
-        output.print_data(&export_data);
+        export::to_stdout(&storage, &args.what, &format, args.limit)?;
     }
-
     Ok(())
 }
 
-/// Format data for export based on the specified format
-fn format_export<T: serde::Serialize>(data: &[T], format: &ExportFormat) -> Result<String> {
-    match format {
-        ExportFormat::Json => Ok(serde_json::to_string_pretty(data)?),
-        ExportFormat::Toon => {
-            let json = serde_json::to_value(data)?;
-            Ok(toon_rust::encode(json, None))
-        }
-        ExportFormat::Jsonl => {
-            let lines: Vec<String> = data
-                .iter()
-                .map(|item| serde_json::to_string(item))
-                .collect::<std::result::Result<_, _>>()?;
-            Ok(lines.join("\n"))
-        }
-        ExportFormat::Csv => {
-            if data.is_empty() {
-                return Ok(String::new());
-            }
-            // Use serde_json to get a consistent field representation
-            let first = serde_json::to_value(&data[0])?;
-            if let serde_json::Value::Object(map) = first {
-                let headers: Vec<&str> = map.keys().map(String::as_str).collect();
-                let mut output = headers.join(",");
-                output.push('\n');
+/// Format a small list of command results as a CSV table.
+fn format_csv<T: serde::Serialize>(data: &[T]) -> Result<String> {
+    if data.is_empty() {
+        return Ok(String::new());
+    }
+    // Use serde_json to get a consistent field representation
+    let first = serde_json::to_value(&data[0])?;
+    if let serde_json::Value::Object(map) = first {
+        let headers: Vec<&str> = map.keys().map(String::as_str).collect();
+        let mut output = headers.join(",");
+        output.push('\n');
 
-                for item in data {
-                    let val = serde_json::to_value(item)?;
-                    if let serde_json::Value::Object(obj) = val {
-                        let row: Vec<String> = headers
-                            .iter()
-                            .map(|&h| obj.get(h).map(csv_escape).unwrap_or_default())
-                            .collect();
-                        output.push_str(&row.join(","));
-                        output.push('\n');
-                    }
-                }
-                Ok(output)
-            } else {
-                anyhow::bail!("Data structure not suitable for CSV export");
+        for item in data {
+            let val = serde_json::to_value(item)?;
+            if let serde_json::Value::Object(obj) = val {
+                let row: Vec<String> = headers
+                    .iter()
+                    .map(|&h| obj.get(h).map(csv_escape).unwrap_or_default())
+                    .collect();
+                output.push_str(&row.join(","));
+                output.push('\n');
             }
         }
+        Ok(output)
+    } else {
+        anyhow::bail!("Data structure not suitable for CSV export");
     }
 }
 
@@ -5758,7 +5594,7 @@ fn cmd_models(cli: &Cli, args: &cli::ModelsArgs, output: &Output) -> Result<()> 
                         output.print_data(&toon_rust::encode(json, None));
                     }
                     OutputFormat::Csv => {
-                        let csv = format_export(std::slice::from_ref(m), &ExportFormat::Csv)?;
+                        let csv = format_csv(std::slice::from_ref(m))?;
                         output.print_data(csv.trim_end_matches('\n'));
                     }
                     OutputFormat::Text | OutputFormat::Compact => {

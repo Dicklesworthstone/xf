@@ -3220,21 +3220,7 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_all_followers(&self, limit: Option<usize>) -> Result<Vec<Follower>> {
-        const QUERY: &str = "SELECT account_id, user_link FROM followers LIMIT ?";
-        let limit_param: i64 = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
-
-        let mut stmt = self.conn.prepare_cached(QUERY)?;
-        let followers = stmt
-            .query_map([limit_param], |row| {
-                Ok(Follower {
-                    account_id: row.get(0)?,
-                    user_link: row.get(1)?,
-                })
-            })?
-            .filter_map(std::result::Result::ok)
-            .collect();
-
-        Ok(followers)
+        self.collect_records(Follower::LIST_QUERY, limit)
     }
 
     /// Get all following, optionally limited.
@@ -3243,21 +3229,7 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_all_following(&self, limit: Option<usize>) -> Result<Vec<Following>> {
-        const QUERY: &str = "SELECT account_id, user_link FROM following LIMIT ?";
-        let limit_param: i64 = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
-
-        let mut stmt = self.conn.prepare_cached(QUERY)?;
-        let following = stmt
-            .query_map([limit_param], |row| {
-                Ok(Following {
-                    account_id: row.get(0)?,
-                    user_link: row.get(1)?,
-                })
-            })?
-            .filter_map(std::result::Result::ok)
-            .collect();
-
-        Ok(following)
+        self.collect_records(Following::LIST_QUERY, limit)
     }
 
     /// Get all blocks, optionally limited.
@@ -3266,21 +3238,7 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_all_blocks(&self, limit: Option<usize>) -> Result<Vec<Block>> {
-        const QUERY: &str = "SELECT account_id, user_link FROM blocks LIMIT ?";
-        let limit_param: i64 = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
-
-        let mut stmt = self.conn.prepare_cached(QUERY)?;
-        let blocks = stmt
-            .query_map([limit_param], |row| {
-                Ok(Block {
-                    account_id: row.get(0)?,
-                    user_link: row.get(1)?,
-                })
-            })?
-            .filter_map(std::result::Result::ok)
-            .collect();
-
-        Ok(blocks)
+        self.collect_records(Block::LIST_QUERY, limit)
     }
 
     /// Get all mutes, optionally limited.
@@ -3289,21 +3247,7 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_all_mutes(&self, limit: Option<usize>) -> Result<Vec<Mute>> {
-        const QUERY: &str = "SELECT account_id, user_link FROM mutes LIMIT ?";
-        let limit_param: i64 = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
-
-        let mut stmt = self.conn.prepare_cached(QUERY)?;
-        let mutes = stmt
-            .query_map([limit_param], |row| {
-                Ok(Mute {
-                    account_id: row.get(0)?,
-                    user_link: row.get(1)?,
-                })
-            })?
-            .filter_map(std::result::Result::ok)
-            .collect();
-
-        Ok(mutes)
+        self.collect_records(Mute::LIST_QUERY, limit)
     }
 
     /// Get all Grok messages, optionally limited.

@@ -624,7 +624,7 @@ xf list account --format json
 
 ### `xf export <target>`
 
-Export indexed records (`tweets`, `likes`, `dms`, `bookmarks`, `grok`, `followers`, `following`, `blocks`, `mutes`) in `json`, `jsonl`, `csv`, `toon`, or `markdown`.
+Export indexed records (`tweets`, `likes`, `dms`, `bookmarks`, `grok`, `followers`, `following`, `blocks`, `mutes`) in `json`, `jsonl`, `csv`, or `toon`. JSON, JSONL and CSV stream from a single SQLite snapshot. Use `xf export all --format jsonl` for a combined stream with a type on each record. File output replaces an existing export after the complete archive has been written.
 
 ```bash
 xf export tweets --format jsonl -o tweets.jsonl

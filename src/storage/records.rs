@@ -1,7 +1,9 @@
 //! Typed cursors for scanning archived records without collecting an entire table.
 
 use super::{Storage, parse_rfc3339_or_epoch};
-use crate::model::{Bookmark, DirectMessage, GrokMessage, Like, Tweet};
+use crate::model::{
+    Block, Bookmark, DirectMessage, Follower, Following, GrokMessage, Like, Mute, Tweet,
+};
 use anyhow::Result;
 use rusqlite::Row;
 
@@ -122,6 +124,50 @@ impl ArchiveRecord for Bookmark {
         Ok(Self {
             tweet_id: row.get(0)?,
             full_text: row.get(1)?,
+        })
+    }
+}
+
+impl ArchiveRecord for Follower {
+    const LIST_QUERY: &'static str = "SELECT account_id, user_link FROM followers LIMIT ?";
+
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            account_id: row.get(0)?,
+            user_link: row.get(1)?,
+        })
+    }
+}
+
+impl ArchiveRecord for Following {
+    const LIST_QUERY: &'static str = "SELECT account_id, user_link FROM following LIMIT ?";
+
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            account_id: row.get(0)?,
+            user_link: row.get(1)?,
+        })
+    }
+}
+
+impl ArchiveRecord for Block {
+    const LIST_QUERY: &'static str = "SELECT account_id, user_link FROM blocks LIMIT ?";
+
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            account_id: row.get(0)?,
+            user_link: row.get(1)?,
+        })
+    }
+}
+
+impl ArchiveRecord for Mute {
+    const LIST_QUERY: &'static str = "SELECT account_id, user_link FROM mutes LIMIT ?";
+
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            account_id: row.get(0)?,
+            user_link: row.get(1)?,
         })
     }
 }
