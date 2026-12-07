@@ -1389,9 +1389,16 @@ mod tests {
 
     #[test]
     fn test_validate_archive_healthy() {
-        let tweets = r#"[{"tweet": {"id": "123", "full_text": "Hello", "created_at": "2023-01-01T12:00:00.000Z"}}]"#;
+        let tweets = r#"[{"tweet": {"id_str": "123", "full_text": "Hello", "created_at": "Sun Jan 01 12:00:00 +0000 2023"}}]"#;
         let archive = create_test_archive(tweets);
 
+        assert_eq!(
+            ArchiveParser::new(archive.path())
+                .parse_tweets()
+                .unwrap()
+                .len(),
+            1
+        );
         let checks = validate_archive(archive.path()).unwrap();
 
         // Should have multiple checks

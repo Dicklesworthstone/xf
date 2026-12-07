@@ -3437,6 +3437,117 @@ fn test_index_preflights_later_parts_before_updating_existing_data() {
 }
 
 #[test]
+fn test_index_rejects_malformed_searchable_records_before_reimport_or_force() {
+    for (kind, filename, invalid, field) in [
+        (
+            "tweet",
+            "tweets-part12.js",
+            serde_json::json!([{"tweet":{
+                "id_str":"invalid", "created_at":"Fri Jan 09 15:12:21 +0000 2026", "full_text":null
+            }}]),
+            "full_text",
+        ),
+        (
+            "like",
+            "like-part12.js",
+            serde_json::json!([{"like":{"tweetId":"invalid", "fullText":false}}]),
+            "fullText",
+        ),
+        (
+            "dm",
+            "direct-messages-part12.js",
+            serde_json::json!([{"dmConversation":{"conversationId":"conversation", "messages":[
+                {"messageCreate":{"id":"invalid", "senderId":"sender", "text":"lost body", "createdAt":"invalid"}}
+            ]}}]),
+            "createdAt",
+        ),
+        (
+            "grok",
+            "grok-chat-item-part12.js",
+            serde_json::json!([{"grokChatItem":{"chatId":"invalid", "createdAt":"2026-01-09T15:12:21Z"}}]),
+            "message",
+        ),
+        (
+            "bookmark",
+            "bookmarks-part12.js",
+            serde_json::json!([{"bookmark":{"tweetId":""}}]),
+            "tweetId",
+        ),
+    ] {
+        let started = Instant::now();
+        test_log!("Checking malformed {kind} records before archive mutation");
+        let (_archive, archive_path) = create_minimal_archive();
+        let output = TempDir::new().unwrap();
+        let db = output.path().join("archive.db");
+        let index = output.path().join("index");
+        xf_cmd_with_isolated_models(&db, &index)
+            .arg("index")
+            .arg(&archive_path)
+            .arg("--sync-embeddings")
+            .arg("--model")
+            .arg("hash")
+            .assert()
+            .success();
+
+        let previous_database = fs::read(&db).unwrap();
+        let previous_index = fs::read(index.join("meta.json")).unwrap();
+        let vector_path = index.join(xf::vector::VECTOR_INDEX_FILENAME);
+        let previous_vectors = fs::read(&vector_path).unwrap();
+        fs::write(
+            archive_path.join("data/manifest.js"),
+            SAMPLE_MANIFEST.replace("test_user", "uncommitted_user"),
+        )
+        .unwrap();
+        fs::write(
+            archive_path.join("data/tweets.js"),
+            SAMPLE_TWEETS.replace("Hello world!", "uncommittedmarker"),
+        )
+        .unwrap();
+        fs::write(
+            archive_path.join("data").join(filename),
+            format!("window.YTD.fixture.part12 = {invalid};"),
+        )
+        .unwrap();
+
+        for force in [false, true] {
+            let mut command = xf_cmd_with_isolated_models(&db, &index);
+            command
+                .arg("index")
+                .arg(&archive_path)
+                .arg("--no-embeddings");
+            if force {
+                command.arg("--force");
+            }
+            command
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(filename))
+                .stderr(predicate::str::contains("record 1"))
+                .stderr(predicate::str::contains(field));
+            assert_eq!(fs::read(&db).unwrap(), previous_database);
+            assert_eq!(fs::read(index.join("meta.json")).unwrap(), previous_index);
+            assert_eq!(fs::read(&vector_path).unwrap(), previous_vectors);
+        }
+
+        // Selection is still meaningful: an invalid unselected dataset does
+        // not block a valid import of unrelated data.
+        let selected = if kind == "tweet" { "like" } else { "tweet" };
+        xf_cmd_with_isolated_models(&db, &index)
+            .arg("index")
+            .arg(&archive_path)
+            .arg("--only")
+            .arg(selected)
+            .arg("--no-embeddings")
+            .assert()
+            .success();
+        test_log!(
+            "Malformed {kind} import checks passed in {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
 fn test_index_preflight_failure_does_not_create_storage_destinations() {
     let (_archive, archive_path) = create_minimal_archive();
     fs::write(

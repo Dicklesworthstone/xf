@@ -165,7 +165,7 @@ impl ArchiveParser {
     fn restore_note_tweet_text(&self, tweets: &mut [Tweet]) -> Result<()> {
         let mut notes: HashMap<String, Vec<NoteTweet>> = HashMap::new();
         let mut invalid_records = 0;
-        self.visit_parts(NOTE_TWEET_STEMS, |items| {
+        self.visit_parts(NOTE_TWEET_STEMS, |_, items| {
             for item in items {
                 let Some(note) = Self::parse_note_tweet(item) else {
                     invalid_records += 1;
@@ -179,6 +179,7 @@ impl ArchiveParser {
                     variants.push(note);
                 }
             }
+            Ok(())
         })?;
         let note_count = notes.len();
         if note_count == 0 && invalid_records == 0 {
@@ -330,12 +331,17 @@ impl ArchiveParser {
 
     /// Retain overlapping records so archive diagnostics can detect duplicate IDs.
     pub(crate) fn parse_tweet_records(&self) -> Result<Vec<Tweet>> {
-        self.parse_records(TWEET_STEMS, |item| {
-            let tweet = item.get("tweet").or_else(|| item.get("communityTweet"))?;
-            Some(Tweet {
-                id: tweet["id_str"].as_str()?.to_string(),
-                created_at: tweet["created_at"].as_str().and_then(Self::parse_x_date)?,
-                full_text: tweet["full_text"].as_str()?.to_string(),
+        self.parse_searchable_records(TWEET_STEMS, |item| {
+            let tweet = item
+                .get("tweet")
+                .or_else(|| item.get("communityTweet"))
+                .filter(|value| value.is_object())
+                .context("Expected a tweet or communityTweet object")?;
+            Ok(Tweet {
+                id: Self::required_id(tweet, "id_str")?.to_string(),
+                created_at: Self::parse_x_date(Self::required_string(tweet, "created_at")?)
+                    .context("Invalid X timestamp in 'created_at'")?,
+                full_text: Self::required_string(tweet, "full_text")?.to_string(),
                 source: tweet["source"].as_str().map(|s| {
                     // Extract text from HTML anchor tag
                     s.split('>')
@@ -440,6 +446,26 @@ impl ArchiveParser {
         value.as_str().and_then(|s| s.parse().ok())
     }
 
+    fn required_string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
+        value[field]
+            .as_str()
+            .with_context(|| format!("Missing or invalid string field '{field}'"))
+    }
+
+    fn required_id<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
+        let id = Self::required_string(value, field)?;
+        anyhow::ensure!(!id.trim().is_empty(), "Empty identifier in '{field}'");
+        Ok(id)
+    }
+
+    fn optional_string<'a>(value: &'a Value, field: &str) -> Result<Option<&'a str>> {
+        match value.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            _ => anyhow::bail!("Invalid string field '{field}'"),
+        }
+    }
+
     /// Parse all likes from like.js or likes.js.
     ///
     /// # Errors
@@ -448,11 +474,11 @@ impl ArchiveParser {
     pub fn parse_likes(&self) -> Result<Vec<Like>> {
         info!("Parsing likes...");
 
-        let mut likes = self.parse_records(&["like", "likes"], |item| {
+        let mut likes = self.parse_searchable_records(&["like", "likes"], |item| {
             let like = &item["like"];
-            Some(Like {
-                tweet_id: like["tweetId"].as_str()?.to_string(),
-                full_text: like["fullText"].as_str().map(String::from),
+            Ok(Like {
+                tweet_id: Self::required_id(like, "tweetId")?.to_string(),
+                full_text: Self::optional_string(like, "fullText")?.map(String::from),
                 expanded_url: like["expandedUrl"].as_str().map(String::from),
             })
         })?;
@@ -473,67 +499,69 @@ impl ArchiveParser {
 
         let mut conversations: HashMap<String, Vec<DirectMessage>> = HashMap::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut invalid_messages = Vec::new();
 
-        self.visit_parts(&["direct-messages", "direct-messages-group"], |items| {
-            for item in items {
-                let conv = &item["dmConversation"];
-                let Some(conversation_id) = conv["conversationId"].as_str().map(String::from)
-                else {
-                    continue;
-                };
-
-                if let Some(messages) = conv["messages"].as_array() {
-                    for msg in messages {
-                        let mc = &msg["messageCreate"];
-                        let Some(id) = mc["id"].as_str().map(String::from) else {
+        self.visit_parts(
+            &["direct-messages", "direct-messages-group"],
+            |path, items| {
+                for (record_index, item) in items.iter().enumerate() {
+                    let conv = &item["dmConversation"];
+                    let conversation_id =
+                        Self::required_id(conv, "conversationId").with_context(|| {
+                            format!("Invalid DM conversation at record {}", record_index + 1)
+                        })?;
+                    let messages = conv["messages"].as_array().with_context(|| {
+                        format!(
+                            "Expected messages array in DM conversation at record {}",
+                            record_index + 1
+                        )
+                    })?;
+                    for (message_index, message) in messages.iter().enumerate() {
+                        let context = || {
+                            format!(
+                                "Invalid DM message {} at record {} in {}",
+                                message_index + 1,
+                                record_index + 1,
+                                path.display()
+                            )
+                        };
+                        anyhow::ensure!(
+                            message.is_object(),
+                            "{}: expected an event object",
+                            context()
+                        );
+                        let Some(mc) = message.get("messageCreate") else {
+                            // Joining, leaving, reactions, and other conversation
+                            // events have no searchable body of their own.
                             continue;
                         };
-                        let Some(sender_id) = mc["senderId"].as_str().map(String::from) else {
-                            continue;
-                        };
-                        let recipient_id =
-                            mc["recipientId"].as_str().unwrap_or("group").to_string();
-                        let Some(text) = mc["text"].as_str().map(String::from) else {
-                            continue;
-                        };
-                        let Some(created_at) =
-                            mc["createdAt"].as_str().and_then(Self::parse_iso_date)
-                        else {
-                            continue;
-                        };
-
-                        if !seen_ids.insert(id.clone()) {
-                            continue;
+                        let id = Self::required_id(mc, "id")
+                            .with_context(context)?
+                            .to_string();
+                        match Self::parse_direct_message(mc, &id, conversation_id) {
+                            Ok(dm) => {
+                                if seen_ids.insert(id) {
+                                    conversations
+                                        .entry(conversation_id.to_string())
+                                        .or_default()
+                                        .push(dm);
+                                }
+                            }
+                            Err(error) => invalid_messages.push((id, error.context(context()))),
                         }
-
-                        let media_urls = mc["mediaUrls"]
-                            .as_array()
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|u| u.as_str().map(String::from))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-
-                        let dm = DirectMessage {
-                            id,
-                            conversation_id: conversation_id.clone(),
-                            sender_id,
-                            recipient_id,
-                            text,
-                            created_at,
-                            urls: Self::parse_dm_urls(&mc["urls"]),
-                            media_urls,
-                        };
-
-                        conversations
-                            .entry(conversation_id.clone())
-                            .or_default()
-                            .push(dm);
                     }
                 }
+                Ok(())
+            },
+        )?;
+
+        // Overlapping export parts can contain an incomplete copy followed by
+        // a complete record. Only that exact, recoverable identity may be skipped.
+        for (id, error) in invalid_messages {
+            if !seen_ids.contains(&id) {
+                return Err(error);
             }
-        })?;
+        }
 
         let mut output: Vec<DmConversation> = conversations
             .into_iter()
@@ -555,6 +583,29 @@ impl ArchiveParser {
             total_messages
         );
         Ok(output)
+    }
+
+    fn parse_direct_message(
+        message: &Value,
+        id: &str,
+        conversation_id: &str,
+    ) -> Result<DirectMessage> {
+        Ok(DirectMessage {
+            id: id.to_string(),
+            conversation_id: conversation_id.to_string(),
+            sender_id: Self::required_id(message, "senderId")?.to_string(),
+            recipient_id: Self::optional_string(message, "recipientId")?
+                .unwrap_or("group")
+                .to_string(),
+            text: Self::required_string(message, "text")?.to_string(),
+            created_at: Self::parse_iso_date(Self::required_string(message, "createdAt")?)
+                .context("Invalid ISO timestamp in 'createdAt'")?,
+            urls: Self::parse_dm_urls(&message["urls"]),
+            media_urls: Self::as_array_or_empty(&message["mediaUrls"])
+                .iter()
+                .filter_map(|url| url.as_str().map(String::from))
+                .collect(),
+        })
     }
 
     fn parse_dm_urls(value: &Value) -> Vec<TweetUrl> {
@@ -709,13 +760,16 @@ impl ArchiveParser {
     /// Returns an error if the Grok messages file cannot be read or parsed.
     pub fn parse_grok_messages(&self) -> Result<Vec<GrokMessage>> {
         info!("Parsing grok-chat-item.js...");
-        let mut messages = self.parse_records(&["grok-chat-item"], |item| {
+        let mut messages = self.parse_searchable_records(&["grok-chat-item"], |item| {
             let g = &item["grokChatItem"];
-            Some(GrokMessage {
-                chat_id: g["chatId"].as_str()?.to_string(),
-                message: g["message"].as_str()?.to_string(),
-                sender: g["sender"].as_str().unwrap_or("unknown").to_string(),
-                created_at: g["createdAt"].as_str().and_then(Self::parse_iso_date)?,
+            Ok(GrokMessage {
+                chat_id: Self::required_id(g, "chatId")?.to_string(),
+                message: Self::required_string(g, "message")?.to_string(),
+                sender: Self::optional_string(g, "sender")?
+                    .unwrap_or("unknown")
+                    .to_string(),
+                created_at: Self::parse_iso_date(Self::required_string(g, "createdAt")?)
+                    .context("Invalid ISO timestamp in 'createdAt'")?,
                 grok_mode: g["grokMode"].as_str().map(String::from),
             })
         })?;
@@ -744,10 +798,10 @@ impl ArchiveParser {
     /// Returns an error if the bookmarks file cannot be read or parsed.
     pub fn parse_bookmarks(&self, tweet_texts: &HashMap<String, String>) -> Result<Vec<Bookmark>> {
         info!("Parsing bookmarks...");
-        let mut bookmarks = self.parse_records(&["bookmarks", "bookmark"], |item| {
-            let tweet_id = item["bookmark"]["tweetId"].as_str()?.to_string();
+        let mut bookmarks = self.parse_searchable_records(&["bookmarks", "bookmark"], |item| {
+            let tweet_id = Self::required_id(&item["bookmark"], "tweetId")?.to_string();
             let full_text = tweet_texts.get(&tweet_id).cloned();
-            Some(Bookmark {
+            Ok(Bookmark {
                 tweet_id,
                 full_text,
             })
@@ -849,7 +903,11 @@ impl ArchiveParser {
     }
 
     /// Process one JSON array at a time, in base-file then numeric part order.
-    fn visit_parts(&self, stems: &[&str], mut visit: impl FnMut(&[Value])) -> Result<()> {
+    fn visit_parts(
+        &self,
+        stems: &[&str],
+        mut visit: impl FnMut(&Path, &[Value]) -> Result<()>,
+    ) -> Result<()> {
         for path in self.data_parts(stems)? {
             let content = std::fs::read_to_string(&path)
                 .with_context(|| format!("Failed to read {}", path.display()))?;
@@ -859,7 +917,8 @@ impl ArchiveParser {
             let items = data
                 .as_array()
                 .with_context(|| format!("Expected JSON array in {}", path.display()))?;
-            visit(items);
+            visit(&path, items)
+                .with_context(|| format!("Failed to parse records in {}", path.display()))?;
         }
         Ok(())
     }
@@ -870,8 +929,36 @@ impl ArchiveParser {
         parse: impl Fn(&Value) -> Option<T> + Sync,
     ) -> Result<Vec<T>> {
         let mut records = Vec::new();
-        self.visit_parts(stems, |items| {
+        self.visit_parts(stems, |_, items| {
             records.par_extend(items.par_iter().filter_map(&parse));
+            Ok(())
+        })?;
+        Ok(records)
+    }
+
+    /// A recognized searchable record must either be preserved or reject the
+    /// import. Filtering parse errors out would make preflight report success
+    /// while silently omitting archived content.
+    fn parse_searchable_records<T: Send>(
+        &self,
+        stems: &[&str],
+        parse: impl Fn(&Value) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        let mut records = Vec::new();
+        self.visit_parts(stems, |_, items| {
+            // Keep indexed order so the first invalid record is deterministic,
+            // regardless of which Rayon worker finishes parsing first.
+            let parsed: Vec<_> = items
+                .par_iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    parse(item).with_context(|| format!("Invalid record {}", index + 1))
+                })
+                .collect();
+            for record in parsed {
+                records.push(record?);
+            }
+            Ok(())
         })?;
         Ok(records)
     }
@@ -885,6 +972,233 @@ mod tests {
 
     fn write_part(dir: &Path, name: &str, data: &Value) {
         std::fs::write(dir.join(name), format!("window.YTD.test.part0 = {data};")).unwrap();
+    }
+
+    #[test]
+    fn malformed_searchable_records_report_file_position_and_required_field() {
+        let tweet = serde_json::json!({"tweet":{
+            "id_str":"9007199254740993123", "full_text":"retained text",
+            "created_at":"Fri Jan 09 15:12:21 +0000 2026"
+        }});
+        let like = serde_json::json!({"like":{"tweetId":"like", "fullText":"liked text"}});
+        let grok = serde_json::json!({"grokChatItem":{
+            "chatId":"chat", "message":"question", "createdAt":"2026-01-09T15:12:21Z"
+        }});
+        let bookmark = serde_json::json!({"bookmark":{"tweetId":"saved"}});
+        for (stem, valid, invalid, field) in [
+            ("tweets", &tweet, serde_json::json!({"tweet":{}}), "id_str"),
+            (
+                "tweets",
+                &tweet,
+                serde_json::json!({"tweet":{"id_str":"bad", "created_at":"not a timestamp", "full_text":"body"}}),
+                "created_at",
+            ),
+            (
+                "tweets",
+                &tweet,
+                serde_json::json!({"tweet":{"id_str":"bad", "created_at":"Fri Jan 09 15:12:21 +0000 2026", "full_text":12}}),
+                "full_text",
+            ),
+            (
+                "like",
+                &like,
+                serde_json::json!({"like":{"fullText":"lost body"}}),
+                "tweetId",
+            ),
+            (
+                "like",
+                &like,
+                serde_json::json!({"like":{"tweetId":"bad", "fullText":12}}),
+                "fullText",
+            ),
+            (
+                "grok-chat-item",
+                &grok,
+                serde_json::json!({"grokChatItem":{"chatId":"bad", "message":"body", "createdAt":"bad date"}}),
+                "createdAt",
+            ),
+            (
+                "grok-chat-item",
+                &grok,
+                serde_json::json!({"grokChatItem":{"chatId":"bad", "createdAt":"2026-01-09T15:12:21Z"}}),
+                "message",
+            ),
+            (
+                "bookmarks",
+                &bookmark,
+                serde_json::json!({"bookmark":{"tweetId":" "}}),
+                "tweetId",
+            ),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let data = dir.path().join("data");
+            std::fs::create_dir(&data).unwrap();
+            let filename = format!("{stem}-part12.js");
+            // A second invalid row ensures that parallel parsing still reports
+            // the first failure in archive order, not the fastest worker.
+            write_part(&data, &filename, &serde_json::json!([valid, invalid, {}]));
+            let parser = ArchiveParser::new(dir.path());
+            let result = match stem {
+                "tweets" => parser.parse_tweets().map(|_| ()),
+                "like" => parser.parse_likes().map(|_| ()),
+                "grok-chat-item" => parser.parse_grok_messages().map(|_| ()),
+                "bookmarks" => parser.parse_bookmarks(&HashMap::new()).map(|_| ()),
+                _ => unreachable!(),
+            };
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains(&filename), "{error}");
+            assert!(error.contains("Invalid record 2"), "{error}");
+            assert!(error.contains(field), "{error}");
+        }
+    }
+
+    #[test]
+    fn searchable_record_validation_preserves_empty_bodies_and_non_message_events() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        write_part(
+            &data,
+            "tweets.js",
+            &serde_json::json!([{"tweet":{
+                "id_str":"empty-tweet", "full_text":"", "created_at":"Fri Jan 09 15:12:21 +0000 2026"
+            }}]),
+        );
+        write_part(
+            &data,
+            "like.js",
+            &serde_json::json!([
+                {"like":{"tweetId":"absent"}},
+                {"like":{"tweetId":"null", "fullText":null}},
+                {"like":{"tweetId":"empty", "fullText":""}}
+            ]),
+        );
+        write_part(
+            &data,
+            "grok-chat-item.js",
+            &serde_json::json!([{"grokChatItem":{
+                "chatId":"empty-grok", "message":"", "createdAt":"2026-01-09T15:12:21Z"
+            }}]),
+        );
+        write_part(
+            &data,
+            "bookmarks.js",
+            &serde_json::json!([{"bookmark":{"tweetId":"saved"}}]),
+        );
+        write_part(
+            &data,
+            "direct-messages-group.js",
+            &serde_json::json!([
+                {"dmConversation":{"conversationId":"empty-conversation", "messages":[]}},
+                {"dmConversation":{"conversationId":"group", "messages":[
+                    {"joinConversation":{"initiatingUserId":"sender"}},
+                    {"participantsJoin":{"userIds":["sender"]}},
+                    {"reactionCreate":{"eventId":"reaction"}},
+                    {"messageCreate":{"id":"empty-dm", "senderId":"sender", "text":"", "createdAt":"2026-01-09T15:12:21Z"}}
+                ]}}
+            ]),
+        );
+        // Header-only exports are not body collections and remain out of scope.
+        write_part(
+            &data,
+            "deleted-tweet-headers.js",
+            &serde_json::json!([{"tweet":{"id_str":"header"}}]),
+        );
+
+        let parser = ArchiveParser::new(dir.path());
+        assert_eq!(parser.parse_tweets().unwrap()[0].full_text, "");
+        let likes = parser.parse_likes().unwrap();
+        assert_eq!(likes.len(), 3);
+        assert_eq!(likes[0].full_text, None);
+        assert_eq!(likes[1].full_text, None);
+        assert_eq!(likes[2].full_text.as_deref(), Some(""));
+        let grok = parser.parse_grok_messages().unwrap();
+        assert_eq!(grok[0].message, "");
+        assert_eq!(grok[0].sender, "unknown");
+        assert_eq!(
+            parser.parse_bookmarks(&HashMap::new()).unwrap()[0].full_text,
+            None
+        );
+        let dms = parser.parse_direct_messages().unwrap();
+        assert_eq!(dms.len(), 1);
+        assert_eq!(dms[0].messages.len(), 1);
+        assert_eq!(dms[0].messages[0].text, "");
+        assert_eq!(dms[0].messages[0].recipient_id, "group");
+    }
+
+    #[test]
+    fn unrecoverable_dm_messages_report_the_source_record_and_message() {
+        for (invalid, field) in [
+            (serde_json::json!({"id":"lost"}), "senderId"),
+            (
+                serde_json::json!({"id":"lost", "senderId":"sender"}),
+                "text",
+            ),
+            (
+                serde_json::json!({"id":"lost", "senderId":"sender", "text":"body", "createdAt":"invalid"}),
+                "createdAt",
+            ),
+            (
+                serde_json::json!({"senderId":"sender", "text":"body"}),
+                "id",
+            ),
+            (
+                serde_json::json!({"id":" ", "senderId":"sender", "text":"body"}),
+                "id",
+            ),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let data = dir.path().join("data");
+            std::fs::create_dir(&data).unwrap();
+            write_part(
+                &data,
+                "direct-messages-part12.js",
+                &serde_json::json!([
+                    {"dmConversation":{"conversationId":"empty", "messages":[]}},
+                    {"dmConversation":{"conversationId":"conversation", "messages":[
+                        {"messageCreate":{"id":"valid", "senderId":"sender", "text":"retained", "createdAt":"2026-01-09T15:12:21Z"}},
+                        {"messageCreate":invalid}
+                    ]}}
+                ]),
+            );
+            let error = ArchiveParser::new(dir.path())
+                .parse_direct_messages()
+                .unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("direct-messages-part12.js"), "{error}");
+            assert!(error.contains("message 2 at record 2"), "{error}");
+            assert!(error.contains(field), "{error}");
+        }
+    }
+
+    #[test]
+    fn malformed_dm_conversations_do_not_become_empty_imports() {
+        for (invalid, expected) in [
+            (
+                serde_json::json!({"dmConversation":{"messages":[]}}),
+                "conversationId",
+            ),
+            (
+                serde_json::json!({"dmConversation":{"conversationId":"c"}}),
+                "messages array",
+            ),
+            (
+                serde_json::json!({"dmConversation":{"conversationId":"c", "messages":{}}}),
+                "messages array",
+            ),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let data = dir.path().join("data");
+            std::fs::create_dir(&data).unwrap();
+            write_part(&data, "direct-messages.js", &serde_json::json!([invalid]));
+            let error = ArchiveParser::new(dir.path())
+                .parse_direct_messages()
+                .unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("direct-messages.js"), "{error}");
+            assert!(error.contains("record 1"), "{error}");
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]
@@ -1478,8 +1792,9 @@ mod tests {
         let parser = ArchiveParser::new(&archive_path);
         let mut names = Vec::new();
         parser
-            .visit_parts(&["tweets", "tweet"], |items| {
+            .visit_parts(&["tweets", "tweet"], |_, items| {
                 names.extend(items.iter().map(|item| item.as_str().unwrap().to_string()));
+                Ok(())
             })
             .unwrap();
         assert_eq!(
@@ -1494,8 +1809,9 @@ mod tests {
         );
         let mut group_records = 0;
         parser
-            .visit_parts(&["direct-messages", "direct-messages-group"], |items| {
+            .visit_parts(&["direct-messages", "direct-messages-group"], |_, items| {
                 group_records += items.len();
+                Ok(())
             })
             .unwrap();
         assert_eq!(group_records, 0);
