@@ -1248,6 +1248,8 @@ mod tests {
                     media_type: "photo".to_string(),
                     url: "https://example.com".to_string(),
                     local_path: None,
+                    alt_text: None,
+                    video_variants: vec![],
                 }];
             }
             tweets.push(tweet);

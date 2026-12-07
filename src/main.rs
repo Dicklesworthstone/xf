@@ -1071,7 +1071,10 @@ fn zip_data_directory(zip: &zip::ZipArchive<BufReader<File>>, zip_path: &Path) -
 }
 
 /// Stage the parser's JS inputs in a private directory for this invocation.
-fn unpack_index_data(zip_path: &Path) -> Result<tempfile::TempDir> {
+fn unpack_index_data(
+    zip_path: &Path,
+    index_tweet_media: bool,
+) -> Result<(tempfile::TempDir, xf::parser::TweetMediaFiles)> {
     let file = File::open(zip_path)
         .with_context(|| format!("Failed to open ZIP '{}'", zip_path.display()))?;
     let mut zip = zip::ZipArchive::new(BufReader::new(file))
@@ -1080,13 +1083,19 @@ fn unpack_index_data(zip_path: &Path) -> Result<tempfile::TempDir> {
     let staging = tempfile::Builder::new().prefix("xf-index-").tempdir()?;
     let dest = staging.path().join("data");
     fs::create_dir(&dest)?;
+    let mut media_files = xf::parser::TweetMediaFiles::default();
     for i in 0..zip.len() {
         let entry = zip.by_index_data(i)?;
         let Some(path) = entry.enclosed_name() else {
             continue;
         };
-        if entry.is_file()
-            && path.parent() == Some(data_dir.as_path())
+        if !entry.is_file() {
+            continue;
+        }
+        if index_tweet_media && let Ok(relative) = path.strip_prefix(&data_dir) {
+            media_files.register(relative);
+        }
+        if path.parent() == Some(data_dir.as_path())
             && path.extension().is_some_and(|ext| ext == "js")
         {
             let filename = path.file_name().context("Missing archive filename")?;
@@ -1096,7 +1105,7 @@ fn unpack_index_data(zip_path: &Path) -> Result<tempfile::TempDir> {
                 .with_context(|| format!("Failed to extract '{}'", path.display()))?;
         }
     }
-    Ok(staging)
+    Ok((staging, media_files))
 }
 
 /// Check every destination before clearing either one. A force rebuild may be
@@ -1325,14 +1334,20 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
         );
     }
 
-    let staging = if raw_archive_path.is_file()
+    let (staging, zip_media) = if raw_archive_path.is_file()
         && raw_archive_path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
     {
-        Some(unpack_index_data(raw_archive_path)?)
+        let index_tweet_media = args.only.as_deref().is_none_or(|types| {
+            types
+                .iter()
+                .any(|kind| matches!(kind, DataType::Tweet | DataType::All))
+        });
+        let (dir, files) = unpack_index_data(raw_archive_path, index_tweet_media)?;
+        (Some(dir), Some(files))
     } else {
-        None
+        (None, None)
     };
     let archive_path = staging
         .as_ref()
@@ -1356,7 +1371,10 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
         );
     }
 
-    let parser = ArchiveParser::new(archive_path);
+    let mut parser = ArchiveParser::new(archive_path);
+    if let Some(files) = zip_media {
+        parser = parser.with_zip_media(files);
+    }
     let (manifest, account) = archive_identity(&parser)?;
     let profile = parser.parse_profile().context("Reading profile.js")?;
 
@@ -4057,6 +4075,19 @@ fn cmd_tweet(cli: &Cli, args: &cli::TweetArgs, output: &Output) -> Result<()> {
                 } else {
                     output.print(&format!("[dim]{}[/]", "─".repeat(CONTENT_DIVIDER_WIDTH)));
                     output.print(&t.full_text);
+                }
+                if !output.is_quiet() {
+                    for attachment in &t.media {
+                        let location = attachment
+                            .local_path
+                            .as_deref()
+                            .or_else(|| attachment.playback_url())
+                            .unwrap_or(&attachment.url);
+                        output.print_data(&format!("  Media: {location:?}"));
+                        if let Some(alt) = &attachment.alt_text {
+                            output.print_data(&format!("    Alt: {alt:?}"));
+                        }
+                    }
                 }
                 output.print(&format!("[dim]{}[/]", "─".repeat(CONTENT_DIVIDER_WIDTH)));
                 output.print(&format!(

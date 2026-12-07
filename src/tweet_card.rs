@@ -441,6 +441,8 @@ mod tests {
             media_type: "photo".into(),
             url: "https://example.com/photo.jpg".into(),
             local_path: None,
+            alt_text: None,
+            video_variants: vec![],
         });
         let card = TweetCard::new(&tweet);
         assert!(card.has_media());

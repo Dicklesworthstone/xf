@@ -392,7 +392,13 @@ fn deleted_posts_survive_folder_and_zip_indexing_with_search_and_bookmarks() {
         data.join("deleted-tweets-part1.js"),
         r#"window.YTD.deleted_tweets.part1 = [
             {"tweet":{"id_str":"1234567892","created_at":"Fri Jan 10 12:00:00 +0000 2025",
-                      "full_text":"deletedmarker retained in my local archive 🦀","favorite_count":"17"}},
+                      "full_text":"deletedmarker retained in my local archive 🦀","favorite_count":"17",
+                      "extended_entities":{"media":[{"id_str":"m1","type":"video",
+                        "media_url_https":"https://pbs.twimg.com/preview.jpg","ext_alt_text":"A red crab",
+                        "video_info":{"variants":[
+                          {"content_type":"video/mp4","bitrate":256,"url":"https://video.twimg.com/low.mp4?tag=1"},
+                          {"content_type":"video/mp4","bitrate":832,"url":"https://video.twimg.com/high.mp4?tag=2"}
+                        ]}}]}}},
             {"tweet":{"id_str":"1234567890","created_at":"Wed Jan 08 12:00:00 +0000 2025",
                       "full_text":"obsoletecopy must not overwrite the live tweet"}}
         ];"#,
@@ -404,6 +410,12 @@ fn deleted_posts_survive_folder_and_zip_indexing_with_search_and_bookmarks() {
     )
     .unwrap();
 
+    std::fs::create_dir(data.join("deleted_tweets_media")).unwrap();
+    std::fs::write(
+        data.join("deleted_tweets_media/1234567892-high.mp4"),
+        b"video",
+    )
+    .unwrap();
     let output = TempDir::new().unwrap();
     let zip_path = output.path().join("archive.zip");
     let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
@@ -420,6 +432,12 @@ fn deleted_posts_survive_folder_and_zip_indexing_with_search_and_bookmarks() {
         zip.write_all(&std::fs::read(data.join(name)).unwrap())
             .unwrap();
     }
+    zip.start_file(
+        "export/data/deleted_tweets_media/1234567892-low.mp4",
+        options,
+    )
+    .unwrap();
+    zip.write_all(b"lower resolution video").unwrap();
     zip.finish().unwrap();
 
     let db = output.path().join("archive.db");
@@ -456,6 +474,26 @@ fn deleted_posts_survive_folder_and_zip_indexing_with_search_and_bookmarks() {
         assert_eq!(engine.doc_count(), 4);
         let deleted = storage.get_tweet("1234567892").unwrap().unwrap();
         assert_eq!(deleted.favorite_count, 17);
+        let media = &deleted.media[0];
+        let path = if source == &zip_path {
+            "data/deleted_tweets_media/1234567892-low.mp4"
+        } else {
+            "data/deleted_tweets_media/1234567892-high.mp4"
+        };
+        assert_eq!(media.local_path.as_deref(), Some(path));
+        assert_eq!(media.alt_text.as_deref(), Some("A red crab"));
+        assert_eq!(
+            media.playback_url(),
+            Some("https://video.twimg.com/high.mp4?tag=2")
+        );
+        let detail = Command::new(env!("CARGO_BIN_EXE_xf"))
+            .arg("--db")
+            .arg(&db)
+            .args(["tweet", "1234567892", "--no-color"])
+            .output()
+            .unwrap();
+        assert!(detail.status.success());
+        assert!(String::from_utf8(detail.stdout).unwrap().contains(path));
         assert_eq!(
             storage.search_tweets("deletedmarker", 10).unwrap()[0].id,
             deleted.id

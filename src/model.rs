@@ -47,8 +47,34 @@ pub struct TweetUrl {
 pub struct TweetMedia {
     pub id: String,
     pub media_type: String,
+    /// Original image, or the poster image for a video or animated GIF.
     pub url: String,
+    /// Path relative to the archive root, including the data directory.
     pub local_path: Option<String>,
+    #[serde(default)]
+    pub alt_text: Option<String>,
+    #[serde(default)]
+    pub video_variants: Vec<VideoVariant>,
+}
+
+/// An archived playback URL. HLS playlists and some animated GIFs omit the bitrate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoVariant {
+    pub url: String,
+    pub content_type: String,
+    pub bitrate: Option<u64>,
+}
+
+impl TweetMedia {
+    #[must_use]
+    pub fn playback_url(&self) -> Option<&str> {
+        self.video_variants
+            .iter()
+            .filter(|variant| variant.content_type == "video/mp4")
+            .max_by_key(|variant| variant.bitrate)
+            .or_else(|| self.video_variants.first())
+            .map(|variant| variant.url.as_str())
+    }
 }
 
 /// A liked tweet

@@ -6,7 +6,7 @@
 use crate::model::{
     Account, ArchiveInfo, Block, Bookmark, DirectMessage, DmArchive, DmConversation,
     DmGroupDetails, Follower, Following, GrokMessage, Like, Mute, Profile, Tweet, TweetMedia,
-    TweetUrl, UserMention,
+    TweetUrl, UserMention, VideoVariant,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -49,13 +49,132 @@ struct NoteTweet {
 /// Parser for X archive data
 pub struct ArchiveParser {
     archive_path: std::path::PathBuf,
+    zip_media: Option<TweetMediaFiles>,
+}
+
+const TWEET_MEDIA_DIRS: &[&str] = &[
+    "tweets_media",
+    "tweet_media",
+    "community_tweet_media",
+    "deleted_tweets_media",
+];
+
+/// Names of photo and video files actually present in the archive. ZIP indexing only
+/// needs its central directory to build this list, regardless of attachment size.
+#[derive(Default)]
+pub struct TweetMediaFiles {
+    by_tweet: HashMap<String, Vec<String>>,
+}
+
+impl TweetMediaFiles {
+    /// Register a regular file relative to the archive's data directory.
+    pub fn register(&mut self, relative: &Path) {
+        let Some(directory) = relative.parent().and_then(Path::to_str) else {
+            return;
+        };
+        if !TWEET_MEDIA_DIRS.contains(&directory) {
+            return;
+        }
+        let Some(filename) = relative.file_name().and_then(|s| s.to_str()) else {
+            return;
+        };
+        let Some((id, name)) = filename.split_once('-') else {
+            return;
+        };
+        if id.is_empty() || name.is_empty() {
+            return;
+        }
+        self.by_tweet
+            .entry(id.to_owned())
+            .or_default()
+            .push(format!("data/{directory}/{filename}"));
+    }
+
+    fn from_directory(archive: &Path) -> Result<Self> {
+        let mut files = Self::default();
+        for dir in TWEET_MEDIA_DIRS {
+            let folder = archive.join("data").join(dir);
+            let entries = match std::fs::read_dir(&folder) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("Reading {}", folder.display()));
+                }
+            };
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    files.register(&Path::new(dir).join(entry.file_name()));
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    fn resolve(&self, tweet: &mut Tweet) {
+        let Some(files) = self.by_tweet.get(&tweet.id) else {
+            return;
+        };
+        let match_url = |url: &str| {
+            let name = url.split(['?', '#']).next()?.rsplit('/').next()?;
+            let expected = format!("{}-{name}", tweet.id);
+            let mut matches = files
+                .iter()
+                .filter(|file| file.rsplit('/').next() == Some(&expected));
+            let path = matches.next()?;
+            matches.next().is_none().then_some(path)
+        };
+        for media in &mut tweet.media {
+            let path = if matches!(media.media_type.as_str(), "video" | "animated_gif") {
+                media
+                    .video_variants
+                    .iter()
+                    .filter(|v| v.content_type == "video/mp4")
+                    .filter_map(|v| Some((v.bitrate, match_url(&v.url)?)))
+                    .max_by_key(|(bitrate, _)| *bitrate)
+                    .map(|(_, path)| path)
+            } else {
+                match_url(&media.url)
+            };
+            media.local_path = path.cloned();
+        }
+        // Some archives use a different filename for the packaged MP4. Infer its
+        // association only when the tweet and its archived files each have one video.
+        let mut mp4s = files.iter().filter(|path| {
+            Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+        });
+        let Some(path) = mp4s.next() else { return };
+        if mp4s.next().is_some() {
+            return;
+        }
+        let mut videos = tweet
+            .media
+            .iter_mut()
+            .filter(|m| matches!(m.media_type.as_str(), "video" | "animated_gif"));
+        if let Some(media) = videos.next()
+            && media.local_path.is_none()
+            && videos.next().is_none()
+        {
+            media.local_path = Some(path.clone());
+        }
+    }
 }
 
 impl ArchiveParser {
     pub fn new(archive_path: impl AsRef<Path>) -> Self {
         Self {
             archive_path: archive_path.as_ref().to_path_buf(),
+            zip_media: None,
         }
+    }
+
+    /// Supply the media filenames from a ZIP whose JS records were staged separately.
+    #[must_use]
+    pub fn with_zip_media(mut self, files: TweetMediaFiles) -> Self {
+        self.zip_media = Some(files);
+        self
     }
 
     /// Parse the JavaScript file format and extract JSON
@@ -161,6 +280,19 @@ impl ArchiveParser {
         let mut seen_ids = HashSet::new();
         tweets.retain(|tweet| seen_ids.insert(tweet.id.clone()));
         self.restore_note_tweet_text(&mut tweets)?;
+        if tweets.iter().any(|tweet| !tweet.media.is_empty()) {
+            let directory_media;
+            let files = match &self.zip_media {
+                Some(files) => files,
+                None => {
+                    directory_media = TweetMediaFiles::from_directory(&self.archive_path)?;
+                    &directory_media
+                }
+            };
+            for tweet in &mut tweets {
+                files.resolve(tweet);
+            }
+        }
         info!("Parsed {} tweets", tweets.len());
         Ok(tweets)
     }
@@ -442,7 +574,14 @@ impl ArchiveParser {
         // The basic list often contains just a photo preview of the first video.
         // Keep the extended media type and ordering when the IDs overlap.
         for attachment in basic {
-            if !media.iter().any(|m| m.id == attachment.id) {
+            if let Some(existing) = media.iter_mut().find(|m| m.id == attachment.id) {
+                if existing.alt_text.is_none() {
+                    existing.alt_text = attachment.alt_text;
+                }
+                if existing.video_variants.is_empty() {
+                    existing.video_variants = attachment.video_variants;
+                }
+            } else {
                 media.push(attachment);
             }
         }
@@ -461,6 +600,24 @@ impl ArchiveParser {
                         .or_else(|| m["media_url"].as_str())?
                         .to_string(),
                     local_path: None,
+                    alt_text: m["ext_alt_text"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    video_variants: Self::as_array_or_empty(&m["video_info"]["variants"])
+                        .iter()
+                        .filter_map(|v| {
+                            Some(VideoVariant {
+                                url: v["url"].as_str().filter(|url| !url.is_empty())?.to_owned(),
+                                content_type: v["content_type"]
+                                    .as_str()
+                                    .filter(|kind| !kind.is_empty())?
+                                    .to_owned(),
+                                bitrate: Self::parse_i64(&v["bitrate"])
+                                    .and_then(|rate| u64::try_from(rate).ok()),
+                            })
+                        })
+                        .collect(),
                 })
             })
             .collect()
@@ -2506,6 +2663,83 @@ mod tests {
         assert_eq!(media[1].id, "media456");
         assert_eq!(media[1].media_type, "video");
         assert_eq!(media[1].url, "https://pbs.twimg.com/media/456.mp4");
+    }
+
+    #[test]
+    fn local_media_uses_the_archived_file_and_never_guesses_between_videos() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        let folder = data.join("community_tweet_media");
+        std::fs::create_dir_all(&folder).unwrap();
+        for file in [
+            "21-image.jpg",
+            "21-archived.mp4",
+            "22-other.mp4",
+            "23-first.mp4",
+            "23-second.mp4",
+        ] {
+            std::fs::write(folder.join(file), b"media").unwrap();
+        }
+        let video = serde_json::json!({
+            "id_str":"video", "type":"video", "media_url_https":"https://pbs.twimg.com/poster.jpg",
+            "video_info":{"variants":[
+                {"content_type":"application/x-mpegURL","url":"https://video.twimg.com/master.m3u8"},
+                {"content_type":"video/mp4","url":"https://video.twimg.com/online.mp4","bitrate":"832000"}
+            ]}
+        });
+        let photo = serde_json::json!({
+            "id_str":"photo", "type":"photo", "media_url_https":"https://pbs.twimg.com/image.jpg?name=large"
+        });
+        let make = |id: &str, attachments: Vec<Value>| {
+            serde_json::json!({"communityTweet":{
+                "id_str": id, "created_at":"Fri Jan 10 12:00:00 +0000 2025", "full_text":"post",
+                "entities":{"media":[{"id_str":"photo","type":"photo","media_url":"https://pbs.twimg.com/image.jpg","ext_alt_text":"Snow at night"}]},
+                "extended_entities":{"media":attachments}
+            }})
+        };
+        write_part(
+            &data,
+            "community-tweet.js",
+            &serde_json::json!([
+                make("21", vec![photo, video.clone()]),
+                make(
+                    "22",
+                    vec![
+                        video.clone(),
+                        serde_json::json!({"id_str":"second","type":"animated_gif","media_url_https":"https://pbs.twimg.com/poster.gif"})
+                    ]
+                ),
+                make("23", vec![video])
+            ]),
+        );
+        let tweets = ArchiveParser::new(archive.path()).parse_tweets().unwrap();
+        let media = &tweets[0].media;
+        assert_eq!(
+            media[0].local_path.as_deref(),
+            Some("data/community_tweet_media/21-image.jpg")
+        );
+        assert_eq!(media[0].alt_text.as_deref(), Some("Snow at night"));
+        assert_eq!(
+            media[1].local_path.as_deref(),
+            Some("data/community_tweet_media/21-archived.mp4")
+        );
+        assert_eq!(media[1].url, "https://pbs.twimg.com/poster.jpg");
+        assert_eq!(
+            media[1].playback_url(),
+            Some("https://video.twimg.com/online.mp4")
+        );
+        assert_eq!(media[1].video_variants[1].bitrate, Some(832000));
+        assert!(
+            tweets[1..]
+                .iter()
+                .flat_map(|tweet| &tweet.media)
+                .all(|media| media.local_path.is_none())
+        );
+        let legacy: TweetMedia = serde_json::from_value(serde_json::json!({
+            "id":"original", "media_type":"photo", "url":"https://pbs.twimg.com/image.jpg", "local_path":null
+        })).unwrap();
+        assert!(legacy.video_variants.is_empty());
+        assert!(legacy.alt_text.is_none());
     }
 
     #[test]

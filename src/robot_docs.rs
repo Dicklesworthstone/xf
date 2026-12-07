@@ -1162,9 +1162,18 @@ fn schemas() -> Vec<SchemaDoc> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "media_url": { "type": "string" },
+                                "id": { "type": "string" },
+                                "url": { "type": "string", "description": "Original image or video poster URL" },
                                 "media_type": { "type": "string" },
-                                "expanded_url": { "type": ["string", "null"] }
+                                "local_path": { "type": ["string", "null"], "description": "Attachment path relative to the archive root" },
+                                "alt_text": { "type": ["string", "null"] },
+                                "video_variants": {
+                                    "type": "array",
+                                    "items": { "type": "object", "properties": {
+                                        "url": { "type": "string" }, "content_type": { "type": "string" },
+                                        "bitrate": { "type": ["integer", "null"] }
+                                    }}
+                                }
                             }
                         }
                     }
