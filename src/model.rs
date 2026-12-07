@@ -158,6 +158,53 @@ pub struct DirectMessage {
     pub media_urls: Vec<String>,
 }
 
+impl DirectMessage {
+    /// Recover optional fields from another copy of the same archived revision.
+    pub(crate) fn merge_duplicate_metadata(&mut self, other: Self) -> bool {
+        if self.id != other.id
+            || self.conversation_id != other.conversation_id
+            || self.sender_id != other.sender_id
+            || self.created_at != other.created_at
+            || self.text != other.text
+            || (self.recipient_id != "group"
+                && other.recipient_id != "group"
+                && self.recipient_id != other.recipient_id)
+        {
+            return false;
+        }
+        let mut changed = false;
+        if self.recipient_id == "group" && other.recipient_id != "group" {
+            self.recipient_id = other.recipient_id;
+            changed = true;
+        }
+        for url in other.urls {
+            if let Some(known) = self.urls.iter_mut().find(|known| known.url == url.url) {
+                for (field, value) in [
+                    (&mut known.expanded_url, url.expanded_url),
+                    (&mut known.display_url, url.display_url),
+                ] {
+                    if field.as_deref().is_none_or(str::is_empty)
+                        && value.as_deref().is_some_and(|s| !s.is_empty())
+                    {
+                        *field = value;
+                        changed = true;
+                    }
+                }
+            } else {
+                self.urls.push(url);
+                changed = true;
+            }
+        }
+        for url in other.media_urls {
+            if !self.media_urls.contains(&url) {
+                self.media_urls.push(url);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
 /// A follower
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Follower {

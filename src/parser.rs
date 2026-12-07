@@ -742,9 +742,9 @@ impl ArchiveParser {
     pub fn parse_dm_archive(&self) -> Result<DmArchive> {
         info!("Parsing direct messages...");
 
-        let mut conversations: HashMap<String, Vec<DirectMessage>> = HashMap::new();
+        let mut parsed: Vec<DirectMessage> = Vec::new();
         let mut groups = std::collections::BTreeMap::<String, DmGroupDetails>::new();
-        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut positions: HashMap<String, usize> = HashMap::new();
         let mut invalid_messages = Vec::new();
 
         self.visit_parts(
@@ -785,9 +785,6 @@ impl ArchiveParser {
                                     .entry(conversation_id.to_string())
                                     .or_default()
                                     .merge(details);
-                                conversations
-                                    .entry(conversation_id.to_string())
-                                    .or_default();
                             }
                             continue;
                         };
@@ -796,11 +793,11 @@ impl ArchiveParser {
                             .to_string();
                         match Self::parse_direct_message(mc, &id, conversation_id) {
                             Ok(dm) => {
-                                if seen_ids.insert(id) {
-                                    conversations
-                                        .entry(conversation_id.to_string())
-                                        .or_default()
-                                        .push(dm);
+                                if let Some(&index) = positions.get(&id) {
+                                    parsed[index].merge_duplicate_metadata(dm);
+                                } else {
+                                    positions.insert(id, parsed.len());
+                                    parsed.push(dm);
                                 }
                             }
                             Err(error) => invalid_messages.push((id, error.context(context()))),
@@ -814,11 +811,20 @@ impl ArchiveParser {
         // Overlapping export parts can contain an incomplete copy followed by
         // a complete record. Only that exact, recoverable identity may be skipped.
         for (id, error) in invalid_messages {
-            if !seen_ids.contains(&id) {
+            if !positions.contains_key(&id) {
                 return Err(error);
             }
         }
 
+        // Membership or rename events can be the only records for a room.
+        let mut conversations: HashMap<_, Vec<_>> =
+            groups.keys().cloned().map(|id| (id, Vec::new())).collect();
+        for message in parsed {
+            conversations
+                .entry(message.conversation_id.clone())
+                .or_default()
+                .push(message);
+        }
         let mut output: Vec<DmConversation> = conversations
             .into_iter()
             .map(|(conversation_id, mut messages)| {
@@ -2359,7 +2365,7 @@ mod tests {
             &serde_json::json!([
                 {"dmConversation": {"conversationId": "direct", "messages": [
                     {"messageCreate": {"id": "recovered", "text": "Incomplete copy"}},
-                    {"messageCreate": {"id": "late", "senderId": "a", "recipientId": "b", "text": "Second", "createdAt": "2025-01-10T13:00:00Z"}}
+                    {"messageCreate": {"id": "late", "senderId": "a", "text": "Second", "createdAt": "2025-01-10T13:00:00Z", "urls": [{"url":"short", "display":"label"}]}}
                 ]}}
             ]),
         );
@@ -2369,7 +2375,8 @@ mod tests {
             &serde_json::json!([
                 {"dmConversation": {"conversationId": "direct", "messages": [
                     {"welcomeMessageCreate": {"id": "recovered", "senderId": "b", "recipientId": "a", "text": "First 🦀", "createdAt": "2025-01-10T12:00:00Z"}},
-                    {"welcomeMessageCreate": {"id": "late", "senderId": "a", "recipientId": "b", "text": "Duplicate", "createdAt": "2025-01-10T13:00:00Z"}}
+                    {"welcomeMessageCreate": {"id": "late", "senderId": "a", "recipientId": "b", "text": "Duplicate", "createdAt": "2025-01-10T13:00:00Z", "mediaUrls":["unrelated"]}},
+                    {"messageCreate": {"id":"late", "senderId":"a", "recipientId":"b", "text":"Second", "createdAt":"2025-01-10T13:00:00Z", "urls":[{"url":"short", "expanded":"destination"}], "mediaUrls":["photo"]}}
                 ]}}
             ]),
         );
@@ -2391,7 +2398,13 @@ mod tests {
         assert_eq!(conversations[0].messages[0].id, "recovered");
         assert_eq!(conversations[0].messages[0].text, "First 🦀");
         assert_eq!(conversations[0].messages[0].recipient_id, "a");
-        assert_eq!(conversations[0].messages[1].text, "Second");
+        let overlap = &conversations[0].messages[1];
+        assert_eq!(overlap.text, "Second");
+        assert_eq!(overlap.recipient_id, "b");
+        assert_eq!(overlap.urls.len(), 1);
+        assert_eq!(overlap.urls[0].display_url.as_deref(), Some("label"));
+        assert_eq!(overlap.urls[0].expanded_url.as_deref(), Some("destination"));
+        assert_eq!(overlap.media_urls, ["photo"]);
         assert_eq!(conversations[1].messages[0].recipient_id, "group");
         assert_eq!(
             conversations[1].messages[0].media_urls,

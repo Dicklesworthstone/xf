@@ -1757,18 +1757,33 @@ impl Storage {
     ///
     /// Returns an error if any conversation or message insert fails.
     pub fn store_dm_conversations(&mut self, conversations: &[DmConversation]) -> Result<usize> {
-        self.store_dm_records(conversations, None)
+        self.store_dm_records(conversations, None, |_, _, _| {})
     }
 
     /// Store messages and group lifecycle metadata from the same archive snapshot.
     pub fn store_dm_archive(&mut self, archive: &DmArchive) -> Result<usize> {
-        self.store_dm_records(&archive.conversations, Some(&archive.groups))
+        self.store_dm_records(&archive.conversations, Some(&archive.groups), |_, _, _| {})
+    }
+
+    /// Store the archive and return any recovered metadata to the incremental indexer.
+    pub fn store_dm_archive_for_index(&mut self, archive: &mut DmArchive) -> Result<usize> {
+        let mut recovered = Vec::new();
+        let count = self.store_dm_records(
+            &archive.conversations,
+            Some(&archive.groups),
+            |room, index, message| recovered.push((room, index, message)),
+        )?;
+        for (room, index, message) in recovered {
+            archive.conversations[room].messages[index] = message;
+        }
+        Ok(count)
     }
 
     fn store_dm_records(
         &mut self,
         conversations: &[DmConversation],
         groups: Option<&std::collections::BTreeMap<String, DmGroupDetails>>,
+        mut on_recovered: impl FnMut(usize, usize, DirectMessage),
     ) -> Result<usize> {
         let tx = self.conn.savepoint()?;
         let mut message_count = 0;
@@ -1779,35 +1794,6 @@ impl Storage {
                 .iter()
                 .map(|conv| conv.conversation_id.clone())
                 .collect();
-
-            // Collect all message IDs for batch FTS delete
-            let all_msg_ids: Vec<&str> = conversations
-                .iter()
-                .flat_map(|c| c.messages.iter().map(|m| m.id.as_str()))
-                .collect();
-            if !all_msg_ids.is_empty() {
-                for chunk in all_msg_ids.chunks(SQLITE_BATCH_SIZE) {
-                    let placeholders: String =
-                        chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-                    // An upsert can move a message to a different conversation.
-                    // Its previous parent's summary must also be refreshed.
-                    let previous_sql = format!(
-                        "SELECT DISTINCT conversation_id FROM direct_messages WHERE id IN ({placeholders})"
-                    );
-                    let mut previous_stmt = tx.prepare_cached(&previous_sql)?;
-                    let previous_ids = previous_stmt
-                        .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
-                            row.get::<_, String>(0)
-                        })?;
-                    for previous_id in previous_ids {
-                        affected_conversations.insert(previous_id?);
-                    }
-
-                    let delete_sql = format!("DELETE FROM fts_dms WHERE dm_id IN ({placeholders})");
-                    let mut delete_stmt = tx.prepare_cached(&delete_sql)?;
-                    delete_stmt.execute(rusqlite::params_from_iter(chunk.iter()))?;
-                }
-            }
 
             let mut conv_stmt = tx.prepare(
                 r"
@@ -1847,7 +1833,12 @@ impl Storage {
                 ",
             )?;
 
-            let mut fts_stmt = tx.prepare("INSERT INTO fts_dms (dm_id, text) VALUES (?, ?)")?;
+            let mut previous_stmt = tx.prepare(
+                "SELECT id, conversation_id, sender_id, recipient_id, text, created_at,
+                        COALESCE(urls_json, '[]'), COALESCE(media_urls_json, '[]')
+                 FROM direct_messages WHERE id = ?",
+            )?;
+            let mut changed_ids = HashSet::new();
             let mut invalidate = tx.prepare(
                 "DELETE FROM embeddings WHERE doc_id = ?1 AND doc_type = 'dm'
                  AND NOT EXISTS (SELECT 1 FROM direct_messages
@@ -1855,11 +1846,28 @@ impl Storage {
                  RETURNING model_id",
             )?;
 
-            for conv in conversations {
+            for (room, conv) in conversations.iter().enumerate() {
                 // Ensure the parent exists before inserting messages without replacing it.
                 conv_stmt.execute(params![conv.conversation_id])?;
 
-                for msg in &conv.messages {
+                for (index, incoming) in conv.messages.iter().enumerate() {
+                    let previous = previous_stmt
+                        .query_row([&incoming.id], DirectMessage::read)
+                        .optional()?;
+                    let recovered = previous.and_then(|previous| {
+                        // Room moves must refresh both summaries and cannot carry
+                        // the old room's private metadata into the destination.
+                        if previous.conversation_id != conv.conversation_id {
+                            affected_conversations.insert(previous.conversation_id);
+                            return None;
+                        }
+                        let mut candidate = incoming.clone();
+                        candidate.conversation_id.clone_from(&conv.conversation_id);
+                        candidate
+                            .merge_duplicate_metadata(previous)
+                            .then_some(candidate)
+                    });
+                    let msg = recovered.as_ref().unwrap_or(incoming);
                     Self::invalidate_changed_embeddings(
                         &mut invalidate,
                         params![msg.id, msg.text],
@@ -1875,9 +1883,28 @@ impl Storage {
                         serde_json::to_string(&msg.urls)?,
                         serde_json::to_string(&msg.media_urls)?,
                     ])?;
-                    fts_stmt.execute(params![&msg.id, &msg.text])?;
+                    changed_ids.insert(incoming.id.as_str());
+                    if let Some(message) = recovered {
+                        on_recovered(room, index, message);
+                    }
                     message_count += 1;
                 }
+            }
+
+            // Read the final row once per ID, including when a caller supplies
+            // overlapping conversations in a single batch.
+            let changed_ids: Vec<_> = changed_ids.into_iter().collect();
+            let mut remove_fts = tx.prepare(
+                "DELETE FROM fts_dms WHERE dm_id IN (SELECT value FROM json_each(?))",
+            )?;
+            let mut replace_fts = tx.prepare(
+                "INSERT INTO fts_dms (dm_id, text)
+                 SELECT id, text FROM direct_messages WHERE id IN (SELECT value FROM json_each(?))",
+            )?;
+            for ids in changed_ids.chunks(SQLITE_BATCH_SIZE) {
+                let json_ids = serde_json::to_string(ids)?;
+                remove_fts.execute([&json_ids])?;
+                replace_fts.execute([&json_ids])?;
             }
 
             // A later archive can contain only part of an existing conversation.
@@ -5504,6 +5531,73 @@ mod tests {
         let stats = storage.get_stats().unwrap();
         assert_eq!(stats.dm_conversations_count, 2);
         assert_eq!(stats.dms_count, 3);
+    }
+
+    #[test]
+    fn dm_reimports_preserve_metadata_for_the_same_revision() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut rich = create_test_dm("overlap", "original");
+        rich.urls.push(TweetUrl {
+            url: "short".into(),
+            expanded_url: Some("destination".into()),
+            display_url: None,
+        });
+        rich.media_urls.push("photo".into());
+        let conversation = |message: DirectMessage| DmConversation {
+            conversation_id: message.conversation_id.clone(),
+            messages: vec![message],
+        };
+        storage.store_dm_conversations(&[conversation(rich.clone())])?;
+        storage.store_embedding("overlap", "dm", &[0.5])?;
+        let mut sparse = rich.clone();
+        sparse.recipient_id = "group".into();
+        sparse.urls[0].expanded_url = None;
+        sparse.urls[0].display_url = Some("label".into());
+        sparse.media_urls = vec!["clip".into()];
+        for _ in 0..2 {
+            let mut incoming = DmArchive {
+                conversations: vec![conversation(sparse.clone())],
+                groups: Default::default(),
+            };
+            storage.store_dm_archive_for_index(&mut incoming)?;
+            let indexed = &incoming.conversations[0].messages[0];
+            assert_eq!(indexed.recipient_id, "user2");
+            let hits = storage.search_dms("original", 10)?;
+            assert_eq!(hits.len(), 1);
+            let persisted = &storage.get_all_dms(None)?[0];
+            assert_eq!(persisted.recipient_id, indexed.recipient_id);
+            assert_eq!(persisted.media_urls, ["clip", "photo"]);
+            assert_eq!(persisted.urls.len(), 1);
+            assert_eq!(persisted.urls[0].display_url.as_deref(), Some("label"));
+            assert_eq!(
+                persisted.urls[0].expanded_url.as_deref(),
+                Some("destination")
+            );
+            assert_eq!(
+                storage.get_dm_conversation_summaries(None)?[0].participant_ids,
+                ["user1", "user2"]
+            );
+            assert_eq!(storage.get_embedding("overlap", "dm")?, Some(vec![0.5]));
+        }
+
+        // An ID moved to a different room cannot carry the previous recipient or attachments.
+        sparse.conversation_id = "other-room".into();
+        sparse.urls.clear();
+        sparse.media_urls.clear();
+        storage.store_dm_conversations(&[conversation(sparse.clone())])?;
+        let moved = &storage.get_all_dms(None)?[0];
+        assert_eq!(moved.recipient_id, "group");
+        assert!(moved.urls.is_empty() && moved.media_urls.is_empty());
+
+        // A later edit, including an empty body, still replaces both FTS and vectors.
+        let mut with_media = sparse.clone();
+        with_media.media_urls.push("attachment".into());
+        sparse.text.clear();
+        storage.store_dm_conversations(&[conversation(with_media), conversation(sparse)])?;
+        assert!(storage.get_all_dms(None)?[0].media_urls.is_empty());
+        assert!(storage.search_dms("original", 10)?.is_empty());
+        assert!(storage.get_embedding("overlap", "dm")?.is_none());
+        Ok(())
     }
 
     #[test]

@@ -1567,11 +1567,11 @@ fn index_archive(
                     output,
                 );
             }
-            Collection::Dms(archive) => {
+            Collection::Dms(mut archive) => {
                 pb.set_message("DMs");
+                storage.store_dm_archive_for_index(&mut archive)?;
                 let convos = &archive.conversations;
                 let msg_count: usize = convos.iter().map(|c| c.messages.len()).sum();
-                storage.store_dm_archive(&archive)?;
                 if !rebuild_lexical_index {
                     search_engine.index_dms(&mut writer, convos)?;
                 }
