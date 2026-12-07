@@ -255,8 +255,8 @@ pub(crate) struct EmbeddingStage<'a> {
     source: &'a Storage,
     storage: Storage,
     model_id: String,
-    source_data_version: i64,
-    source_generation: Option<String>,
+    archive_generation: String,
+    slot_generation: Option<String>,
 }
 
 impl EmbeddingStage<'_> {
@@ -803,12 +803,6 @@ impl Storage {
         Ok(())
     }
 
-    fn data_version(&self) -> Result<i64> {
-        Ok(self
-            .conn
-            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
-    }
-
     /// Start a private generation before reading the source documents.
     /// Existing vectors can be copied for reuse without exposing partial writes.
     pub(crate) fn stage_embedding_slot(
@@ -820,8 +814,10 @@ impl Storage {
             matches!(model_id, "default" | "fast" | "quality"),
             "Invalid embedding slot {model_id:?}"
         );
-        let source_data_version = self.data_version()?;
-        let source_generation = self.get_embedding_generation(model_id)?;
+        // Job progress and other model slots may change during long inference.
+        // Only the input records and the destination slot determine validity.
+        let archive_generation = self.ensure_lexical_generation()?;
+        let slot_generation = self.get_embedding_generation(model_id)?;
         // An empty SQLite filename creates a private temporary database that is
         // removed by SQLite on close. Its vectors need not all fit in memory.
         let storage = Self::open("")?;
@@ -834,16 +830,16 @@ impl Storage {
             tx.commit()?;
         }
         anyhow::ensure!(
-            self.data_version()? == source_data_version
-                && self.get_embedding_generation(model_id)? == source_generation,
+            self.lexical_generation()?.as_deref() == Some(archive_generation.as_str())
+                && self.get_embedding_generation(model_id)? == slot_generation,
             EmbeddingSourceChanged
         );
         Ok(EmbeddingStage {
             source: self,
             storage,
             model_id: model_id.to_string(),
-            source_data_version,
-            source_generation,
+            archive_generation,
+            slot_generation,
         })
     }
 
@@ -900,8 +896,8 @@ impl Storage {
             }
         }
         anyhow::ensure!(
-            self.data_version()? == stage.source_data_version
-                && self.get_embedding_generation(model_id)? == stage.source_generation,
+            self.lexical_generation()?.as_deref() == Some(stage.archive_generation.as_str())
+                && self.get_embedding_generation(model_id)? == stage.slot_generation,
             EmbeddingSourceChanged
         );
         tx.execute(
@@ -6996,6 +6992,39 @@ mod tests {
         );
         assert_eq!(storage.get_embedding_generation("default")?, generation);
         assert_eq!(storage.get_all_likes(None)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_embedding_stages_publish_independent_slots() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("archive.db");
+        let mut first = Storage::open(&path)?;
+        first.store_likes(&[Like {
+            tweet_id: "doc".into(),
+            full_text: Some("searchable".into()),
+            expanded_url: None,
+        }])?;
+        let second = Storage::open(&path)?;
+        let fast = first.stage_embedding_slot("fast", false)?;
+        let quality = second.stage_embedding_slot("quality", false)?;
+        let obsolete = second.stage_embedding_slot("fast", false)?;
+        for (stage, slot) in [(&fast, "fast"), (&quality, "quality")] {
+            stage
+                .storage()
+                .store_embedding_with_model("doc", "like", &[1.0, 0.0], None, slot)?;
+        }
+        let job = second.upsert_embedding_job("archive.db", "quality", 1)?;
+        second.start_embedding_job(job)?;
+        second.update_job_progress(job, 1)?;
+        first.publish_embedding_slot(fast, "fast", "fast-model")?;
+        second.publish_embedding_slot(quality, "quality", "quality-model")?;
+        let stale = second.publish_embedding_slot(obsolete, "fast", "obsolete-model");
+        assert!(stale.unwrap_err().is::<EmbeddingSourceChanged>());
+        for (slot, model) in [("fast", "fast-model"), ("quality", "quality-model")] {
+            assert_eq!(first.embedding_count_for_model(slot)?, 1);
+            assert_eq!(first.get_embedding_model(slot)?.as_deref(), Some(model));
+        }
         Ok(())
     }
 
