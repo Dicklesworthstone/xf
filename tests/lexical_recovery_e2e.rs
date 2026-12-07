@@ -102,6 +102,127 @@ fn result_keys(results: Vec<SearchResult>) -> BTreeSet<(String, String, String)>
         .collect()
 }
 
+fn fallback_command(db: &Path, index: &Path) -> Command {
+    let mut command = cargo_bin_cmd!("xf");
+    command
+        .env("XDG_CONFIG_HOME", db.with_extension("config"))
+        .env("XF_DAEMON", "0")
+        .env_remove("XF_MODEL")
+        .env_remove("XF_DIMS")
+        .arg("--db")
+        .arg(db)
+        .arg("--index")
+        .arg(index)
+        .args(["--quiet", "--format", "json"]);
+    command
+}
+
+#[test]
+fn sqlite_fallback_keeps_cli_query_semantics_when_index_is_missing_or_stale() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = temp.path().join("archive.db");
+    let index = temp.path().join("index");
+    let mut storage = stored_archive(
+        &db,
+        "account-a",
+        &sample_tweet("punctuated", "state-of-the-art archive search"),
+    )?;
+    storage.store_tweets(&[
+        sample_tweet("rust", "rust async runtime"),
+        sample_tweet("python", "python async runtime"),
+        sample_tweet("both", "rust python comparison"),
+    ])?;
+    storage.store_likes(&[Like {
+        tweet_id: "liked".into(),
+        full_text: Some("python examples".into()),
+        expanded_url: None,
+    }])?;
+
+    for stale in [false, true] {
+        if stale {
+            publish_tweets(&mut storage, &index)?;
+            storage.store_tweets(&[sample_tweet("rust", "rust async runtime updated")])?;
+            assert!(!SearchEngine::open(&index)?.is_current_for_storage(&storage)?);
+        }
+        for (query, expected) in [
+            ("state-of-the-art", vec!["punctuated"]),
+            ("rust python", vec!["both", "liked", "python", "rust"]),
+            ("rust AND python", vec!["both"]),
+            ("rust NOT python", vec!["rust"]),
+            ("rust AND NOT python", vec![]),
+            ("rust OR (-python)", vec!["both", "rust"]),
+            ("\"async runtime\"", vec!["python", "rust"]),
+            ("type:tweet AND text:python", vec!["both", "python"]),
+        ] {
+            let output = fallback_command(&db, &index)
+                .args(["search", query, "--mode", "lexical", "--limit", "20"])
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let results: Vec<SearchResult> = serde_json::from_slice(&output.stdout)?;
+            let ids: BTreeSet<_> = results.iter().map(|hit| hit.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                expected.into_iter().collect::<BTreeSet<_>>(),
+                "stale={stale}, {query}"
+            );
+        }
+        for query in ["unknown:rust", "rust OR", "text:rust*", "rust AND \"\""] {
+            let output = fallback_command(&db, &index)
+                .args(["search", query, "--mode", "lexical"])
+                .output()?;
+            assert!(!output.status.success(), "{query}");
+            assert!(
+                output.stdout.is_empty(),
+                "Failed search must not publish results"
+            );
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("query"), "{error}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sqlite_fallback_shell_uses_the_same_boolean_and_punctuation_queries() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = temp.path().join("archive.db");
+    let index = temp.path().join("missing-index");
+    let mut storage = stored_archive(
+        &db,
+        "account-a",
+        &sample_tweet("punctuated", "state-of-the-art archive search"),
+    )?;
+    storage.store_tweets(&[
+        sample_tweet("python", "python reference"),
+        sample_tweet("unrelated", "rust reference"),
+    ])?;
+    let output = fallback_command(&db, &index)
+        .args(["shell", "--no-history", "--page-size", "1"])
+        .write_stdin("mode lexical\nsearch state-of-the-art OR python\nexport jsonl\nquit\n")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    let exported: BTreeSet<_> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<SearchResult>(line).ok())
+        .map(|result| result.id)
+        .collect();
+    assert_eq!(
+        exported,
+        BTreeSet::from(["punctuated".into(), "python".into()]),
+        "{stdout}"
+    );
+    Ok(())
+}
+
 #[test]
 fn doctor_rebuilds_a_missing_index_from_all_retained_document_types() -> Result<()> {
     let temp = tempfile::tempdir()?;

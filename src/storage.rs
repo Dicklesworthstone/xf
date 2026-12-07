@@ -15,6 +15,7 @@ use rusqlite::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf};
 use tracing::info;
 
 const SCHEMA_VERSION: i32 = 8;
@@ -36,6 +37,180 @@ fn parse_rfc3339_opt(value: Option<String>) -> Option<DateTime<Utc>> {
     value
         .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
         .map(|dt| dt.with_timezone(&Utc))
+}
+
+/// A text predicate after evaluating `type:` clauses for one FTS table.
+/// Complements are kept while combining nested clauses, then must have a
+/// positive text term before they can be executed by FTS5.
+enum FtsQuery {
+    All,
+    Empty,
+    Text { expression: String, excluded: bool },
+}
+
+impl FtsQuery {
+    fn negate(self) -> Self {
+        match self {
+            Self::All => Self::Empty,
+            Self::Empty => Self::All,
+            Self::Text {
+                expression,
+                excluded,
+            } => Self::Text {
+                expression,
+                excluded: !excluded,
+            },
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::All, _) | (_, Self::All) => Self::All,
+            (Self::Empty, query) | (query, Self::Empty) => query,
+            (
+                Self::Text {
+                    expression: left,
+                    excluded: a,
+                },
+                Self::Text {
+                    expression: right,
+                    excluded: b,
+                },
+            ) => {
+                let expression = match (a, b) {
+                    (false, false) => format!("({left} OR {right})"),
+                    (true, true) => format!("({left} AND {right})"),
+                    (false, true) => format!("({right} NOT {left})"),
+                    (true, false) => format!("({left} NOT {right})"),
+                };
+                Self::Text {
+                    expression,
+                    excluded: a || b,
+                }
+            }
+        }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        self.negate().union(other.negate()).negate()
+    }
+}
+
+fn fts_has_positive_clause(ast: &UserInputAst) -> bool {
+    match ast {
+        UserInputAst::Clause(clauses) => clauses
+            .iter()
+            .any(|(occur, child)| *occur != Some(Occur::MustNot) && fts_has_positive_clause(child)),
+        UserInputAst::Boost(child, _) => fts_has_positive_clause(child),
+        UserInputAst::Leaf(_) => true,
+    }
+}
+
+/// Use the same query grammar as Tantivy, then emit safely quoted FTS terms.
+/// In particular, implicit terms are OR clauses, and punctuation is text rather
+/// than SQLite column/operator syntax. Unsupported syntax is never reinterpreted
+/// as a different literal query after an execution error.
+fn prepare_fts_query(
+    ast: &UserInputAst,
+    doc_type: crate::search::DocType,
+    within_clause: bool,
+) -> Result<FtsQuery> {
+    match ast {
+        UserInputAst::Clause(clauses) => {
+            if clauses.is_empty() {
+                return Ok(FtsQuery::Empty);
+            }
+            let mut required = Vec::new();
+            let mut optional = Vec::new();
+            let mut excluded = Vec::new();
+            for (occur, child) in clauses {
+                // Validate every branch, including optional clauses which do
+                // not constrain the result set when required clauses exist.
+                let query = prepare_fts_query(child, doc_type, true)?;
+                match occur.unwrap_or(Occur::Should) {
+                    Occur::Must => required.push(query),
+                    Occur::Should => optional.push(query),
+                    Occur::MustNot => excluded.push(query),
+                }
+            }
+            let included = if !required.is_empty() {
+                required
+                    .into_iter()
+                    .fold(FtsQuery::All, FtsQuery::intersect)
+            } else if !optional.is_empty() {
+                optional.into_iter().fold(FtsQuery::Empty, FtsQuery::union)
+            } else {
+                // Tantivy's nested Boolean queries need a positive clause.
+                // A negative-only group is empty, not an implicit match-all.
+                FtsQuery::Empty
+            };
+            Ok(excluded
+                .into_iter()
+                .fold(included, |query, exclude| query.intersect(exclude.negate())))
+        }
+        UserInputAst::Leaf(leaf) => match leaf.as_ref() {
+            UserInputLeaf::All => Ok(FtsQuery::All),
+            UserInputLeaf::Literal(literal) => {
+                anyhow::ensure!(literal.slop == 0, "Phrase slop requires a Tantivy index");
+                match literal.field_name.as_deref() {
+                    Some("type") => {
+                        anyhow::ensure!(!literal.prefix, "Type prefixes require a Tantivy index");
+                        return Ok(if literal.phrase == doc_type.as_str() {
+                            FtsQuery::All
+                        } else {
+                            FtsQuery::Empty
+                        });
+                    }
+                    None | Some("text") => {}
+                    Some(field) => anyhow::bail!("Field '{field}' requires a Tantivy index"),
+                }
+                anyhow::ensure!(
+                    !within_clause || literal.phrase.chars().any(char::is_alphanumeric),
+                    "Combining empty or punctuation-only text clauses requires a Tantivy index"
+                );
+                anyhow::ensure!(
+                    !literal.prefix
+                        || literal
+                            .phrase
+                            .split(|c: char| !c.is_alphanumeric())
+                            .filter(|term| !term.is_empty())
+                            .count()
+                            >= 2,
+                    "Phrase prefixes require at least two text terms"
+                );
+                // Bare `rust*` is a literal in Tantivy's grammar; quoted
+                // phrase prefixes use the separate `prefix` flag.
+                let (phrase, prefix) = if literal.delimiter == Delimiter::None {
+                    literal
+                        .phrase
+                        .strip_suffix('*')
+                        .map_or((literal.phrase.as_str(), literal.prefix), |phrase| {
+                            (phrase, true)
+                        })
+                } else {
+                    (literal.phrase.as_str(), literal.prefix)
+                };
+                anyhow::ensure!(
+                    literal.delimiter != Delimiter::None || !phrase.contains('*'),
+                    "Only trailing text prefixes are supported by SQLite fallback"
+                );
+                anyhow::ensure!(
+                    literal.field_name.is_none() || !prefix || literal.prefix,
+                    "Bare prefixes on 'text:' require a Tantivy index"
+                );
+                Ok(FtsQuery::Text {
+                    expression: format!(
+                        "\"{}\"{}",
+                        phrase.replace('"', "\"\""),
+                        if prefix { "*" } else { "" }
+                    ),
+                    excluded: false,
+                })
+            }
+            _ => anyhow::bail!("This query syntax requires a Tantivy index"),
+        },
+        UserInputAst::Boost(_, _) => anyhow::bail!("Query boosts require a Tantivy index"),
+    }
 }
 
 /// `SQLite` storage manager
@@ -2304,7 +2479,7 @@ impl Storage {
                    t.is_retweet, t.hashtags_json, t.mentions_json, t.urls_json, t.media_json
             FROM tweets t
             JOIN fts_tweets fts ON t.id = fts.tweet_id
-            WHERE fts_tweets MATCH ?
+            WHERE fts.full_text MATCH ?
             ORDER BY rank
             LIMIT ?
             ",
@@ -2331,8 +2506,7 @@ impl Storage {
                     media: serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default(),
                 })
             })?
-            .filter_map(std::result::Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(tweets)
     }
@@ -2349,7 +2523,7 @@ impl Storage {
             SELECT l.tweet_id, l.full_text, l.expanded_url
             FROM likes l
             JOIN fts_likes fts ON l.tweet_id = fts.tweet_id
-            WHERE fts_likes MATCH ?
+            WHERE fts.full_text MATCH ?
             ORDER BY rank
             LIMIT ?
             ",
@@ -2363,8 +2537,7 @@ impl Storage {
                     expanded_url: row.get(2)?,
                 })
             })?
-            .filter_map(std::result::Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(likes)
     }
@@ -2382,7 +2555,7 @@ impl Storage {
                    dm.created_at, dm.urls_json, dm.media_urls_json
             FROM direct_messages dm
             JOIN fts_dms fts ON dm.id = fts.dm_id
-            WHERE fts_dms MATCH ?
+            WHERE fts.text MATCH ?
             ORDER BY rank
             LIMIT ?
             ",
@@ -2401,8 +2574,7 @@ impl Storage {
                     media_urls: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
                 })
             })?
-            .filter_map(std::result::Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(dms)
     }
@@ -2453,7 +2625,7 @@ impl Storage {
             SELECT g.chat_id, g.message, g.sender, g.created_at, g.grok_mode
             FROM grok_messages g
             JOIN fts_grok fts ON g.id = CAST(fts.grok_id AS INTEGER)
-            WHERE fts_grok MATCH ?
+            WHERE fts.message MATCH ?
             ORDER BY rank
             LIMIT ?
             ",
@@ -2469,8 +2641,7 @@ impl Storage {
                     grok_mode: row.get(4)?,
                 })
             })?
-            .filter_map(std::result::Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(messages)
     }
@@ -2487,7 +2658,7 @@ impl Storage {
             SELECT b.tweet_id, b.full_text
             FROM bookmarks b
             JOIN fts_bookmarks fts ON b.tweet_id = fts.tweet_id
-            WHERE fts_bookmarks MATCH ?
+            WHERE fts.full_text MATCH ?
             ORDER BY rank
             LIMIT ?
             ",
@@ -2500,15 +2671,16 @@ impl Storage {
                     full_text: row.get(1)?,
                 })
             })?
-            .filter_map(std::result::Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(bookmarks)
     }
 
     /// Search across all FTS5 tables and return unified `SearchResult` items.
     ///
-    /// Used as a full-featured fallback when the Tantivy index is missing or empty.
+    /// Used when the Tantivy index is missing, stale, or empty. Text terms,
+    /// phrases, Boolean operators, prefixes, and `text:`/`type:` clauses use
+    /// Tantivy's query grammar. Unsupported syntax returns an actionable error.
     ///
     /// # Errors
     ///
@@ -2529,25 +2701,41 @@ impl Storage {
 
         let allows = |dt: DocType| doc_types.is_none_or(|types| types.contains(&dt));
         let trimmed = query.trim();
-        let sanitized = trimmed
-            .split_whitespace()
-            .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let ast = if trimmed.is_empty() {
+            UserInputAst::Leaf(Box::new(UserInputLeaf::All))
+        } else {
+            tantivy::query_grammar::parse_query(trimmed)
+                .map_err(|_| anyhow::anyhow!("Invalid search query: {trimmed}"))?
+        };
+        anyhow::ensure!(
+            fts_has_positive_clause(&ast),
+            "Invalid search query: only excluding terms given"
+        );
+        let prepare = |kind| {
+            prepare_fts_query(&ast, kind, false)
+                .and_then(|query| {
+                    anyhow::ensure!(
+                        !matches!(query, FtsQuery::Text { excluded: true, .. }),
+                        "Exclusions need a positive text term in SQLite fallback"
+                    );
+                    Ok(query)
+                })
+                .context("SQLite fallback cannot execute this query; run 'xf doctor --fix' to restore the Tantivy index")
+        };
+        // Validate every branch before querying any collection.
+        let tweet_query = prepare(DocType::Tweet)?;
+        let like_query = prepare(DocType::Like)?;
+        let dm_query = prepare(DocType::DirectMessage)?;
+        let grok_query = prepare(DocType::GrokMessage)?;
+        let bookmark_query = prepare(DocType::Bookmark)?;
 
         let mut results = Vec::new();
 
         if allows(DocType::Tweet) {
-            let tweets = if trimmed.is_empty() {
-                self.get_all_tweets(Some(limit))?
-            } else {
-                self.search_tweets(trimmed, limit).or_else(|_| {
-                    if sanitized.is_empty() {
-                        Ok(Vec::new())
-                    } else {
-                        self.search_tweets(&sanitized, limit)
-                    }
-                })?
+            let tweets = match tweet_query {
+                FtsQuery::All => self.get_all_tweets(Some(limit))?,
+                FtsQuery::Empty => Vec::new(),
+                FtsQuery::Text { expression, .. } => self.search_tweets(&expression, limit)?,
             };
             for (rank, tweet) in tweets.into_iter().enumerate() {
                 let in_reply_to = tweet
@@ -2579,16 +2767,10 @@ impl Storage {
         }
 
         if allows(DocType::Like) {
-            let likes = if trimmed.is_empty() {
-                self.list_likes(Some(limit), true)?
-            } else {
-                self.search_likes(trimmed, limit).or_else(|_| {
-                    if sanitized.is_empty() {
-                        Ok(Vec::new())
-                    } else {
-                        self.search_likes(&sanitized, limit)
-                    }
-                })?
+            let likes = match like_query {
+                FtsQuery::All => self.list_likes(Some(limit), true)?,
+                FtsQuery::Empty => Vec::new(),
+                FtsQuery::Text { expression, .. } => self.search_likes(&expression, limit)?,
             };
             for (rank, like) in likes.into_iter().enumerate() {
                 if let Some(text) = like.full_text {
@@ -2611,16 +2793,10 @@ impl Storage {
         }
 
         if allows(DocType::DirectMessage) {
-            let dms = if trimmed.is_empty() {
-                self.get_all_dms(Some(limit))?
-            } else {
-                self.search_dms(trimmed, limit).or_else(|_| {
-                    if sanitized.is_empty() {
-                        Ok(Vec::new())
-                    } else {
-                        self.search_dms(&sanitized, limit)
-                    }
-                })?
+            let dms = match dm_query {
+                FtsQuery::All => self.get_all_dms(Some(limit))?,
+                FtsQuery::Empty => Vec::new(),
+                FtsQuery::Text { expression, .. } => self.search_dms(&expression, limit)?,
             };
             for (rank, dm) in dms.into_iter().enumerate() {
                 results.push(SearchResult {
@@ -2641,16 +2817,10 @@ impl Storage {
         }
 
         if allows(DocType::GrokMessage) {
-            let grok_msgs = if trimmed.is_empty() {
-                self.get_all_grok_messages(Some(limit))?
-            } else {
-                self.search_grok(trimmed, limit).or_else(|_| {
-                    if sanitized.is_empty() {
-                        Ok(Vec::new())
-                    } else {
-                        self.search_grok(&sanitized, limit)
-                    }
-                })?
+            let grok_msgs = match grok_query {
+                FtsQuery::All => self.get_all_grok_messages(Some(limit))?,
+                FtsQuery::Empty => Vec::new(),
+                FtsQuery::Text { expression, .. } => self.search_grok(&expression, limit)?,
             };
             for (rank, msg) in grok_msgs.into_iter().enumerate() {
                 let doc_id = format!(
@@ -2678,16 +2848,10 @@ impl Storage {
         }
 
         if allows(DocType::Bookmark) {
-            let bookmarks = if trimmed.is_empty() {
-                self.list_bookmarks(Some(limit), true)?
-            } else {
-                self.search_bookmarks(trimmed, limit).or_else(|_| {
-                    if sanitized.is_empty() {
-                        Ok(Vec::new())
-                    } else {
-                        self.search_bookmarks(&sanitized, limit)
-                    }
-                })?
+            let bookmarks = match bookmark_query {
+                FtsQuery::All => self.list_bookmarks(Some(limit), true)?,
+                FtsQuery::Empty => Vec::new(),
+                FtsQuery::Text { expression, .. } => self.search_bookmarks(&expression, limit)?,
             };
             for (rank, bm) in bookmarks.into_iter().enumerate() {
                 if let Some(text) = bm.full_text {
@@ -2990,8 +3154,7 @@ impl Storage {
                     media: serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default(),
                 })
             })?
-            .filter_map(std::result::Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(tweets)
     }
@@ -3022,8 +3185,7 @@ impl Storage {
                     expanded_url: row.get(2)?,
                 })
             })?
-            .filter_map(std::result::Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(likes)
     }
@@ -3053,8 +3215,7 @@ impl Storage {
                     media_urls: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
                 })
             })?
-            .filter_map(std::result::Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(dms)
     }
@@ -3212,8 +3373,7 @@ impl Storage {
                     grok_mode: row.get(4)?,
                 })
             })?
-            .filter_map(std::result::Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(messages)
     }
@@ -3243,8 +3403,7 @@ impl Storage {
                     full_text: row.get(1)?,
                 })
             })?
-            .filter_map(std::result::Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(bookmarks)
     }
@@ -7710,6 +7869,234 @@ mod tests {
         let jobs = storage.get_job_status("/db1").unwrap();
         assert_eq!(jobs.len(), 2);
         assert!(jobs.iter().all(|j| j.db_path == "/db1"));
+    }
+
+    #[test]
+    fn fts_errors_are_propagated_instead_of_becoming_empty_results() -> Result<()> {
+        let (storage, _) = fts_query_corpus()?;
+        for query in ["\"unterminated", "rust OR", "unknown_column:rust"] {
+            assert!(storage.search_tweets(query, 10).is_err(), "{query}");
+            assert!(storage.search_likes(query, 10).is_err(), "{query}");
+            assert!(storage.search_dms(query, 10).is_err(), "{query}");
+            assert!(storage.search_grok(query, 10).is_err(), "{query}");
+            assert!(storage.search_bookmarks(query, 10).is_err(), "{query}");
+        }
+
+        // A malformed stored row must not be silently dropped, either by the
+        // low-level query or by the CLI's unified fallback.
+        storage.conn.execute(
+            "UPDATE tweets SET favorite_count = 'invalid integer' WHERE id = '1'",
+            [],
+        )?;
+        assert!(storage.search_tweets("rust", 100).is_err());
+        assert!(storage.search_fts("rust", None, 100).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fts_match_all_propagates_row_errors_for_every_document_type() -> Result<()> {
+        use crate::search::DocType;
+
+        let (storage, _) = fts_query_corpus()?;
+        for (update, kind) in [
+            (
+                "UPDATE tweets SET favorite_count = 'invalid integer' WHERE id = '1'",
+                DocType::Tweet,
+            ),
+            (
+                "UPDATE likes SET expanded_url = X'00' WHERE tweet_id = '1'",
+                DocType::Like,
+            ),
+            (
+                "UPDATE direct_messages SET sender_id = X'00' WHERE id = '1'",
+                DocType::DirectMessage,
+            ),
+            (
+                "UPDATE grok_messages SET sender = X'00' WHERE chat_id = '1'",
+                DocType::GrokMessage,
+            ),
+            (
+                "UPDATE bookmarks SET full_text = X'72757374' WHERE tweet_id = '1'",
+                DocType::Bookmark,
+            ),
+        ] {
+            storage.conn.execute(update, [])?;
+            for query in ["", "*"] {
+                assert!(
+                    storage.search_fts(query, Some(&[kind]), 100).is_err(),
+                    "{kind:?}, {query}"
+                );
+            }
+            let query = format!("type:{}", kind.as_str());
+            assert!(storage.search_fts(&query, None, 100).is_err(), "{query}");
+        }
+        Ok(())
+    }
+
+    fn fts_query_corpus() -> Result<(Storage, crate::SearchEngine)> {
+        let mut storage = Storage::open_memory()?;
+        let engine = crate::SearchEngine::open_memory()?;
+        let mut writer = engine.writer(15_000_000)?;
+        let tweets: Vec<_> = [
+            ("1", "rust async rustacean"),
+            ("2", "python async runtime"),
+            ("3", "rust python"),
+            ("4", "state-of-the-art café #open_source"),
+            ("5", "Rust's guide to \"quoted\" text"),
+            ("identifierneedle", "unrelated rabbits"),
+        ]
+        .into_iter()
+        .map(|(id, text)| create_test_tweet(id, text))
+        .collect();
+        let likes: Vec<_> = tweets
+            .iter()
+            .map(|tweet| create_test_like(&tweet.id, Some(&tweet.full_text)))
+            .collect();
+        let conversations = [DmConversation {
+            conversation_id: "conv1".into(),
+            messages: tweets
+                .iter()
+                .map(|tweet| create_test_dm(&tweet.id, &tweet.full_text))
+                .collect(),
+        }];
+        let grok: Vec<_> = tweets
+            .iter()
+            .map(|tweet| create_test_grok_message(&tweet.id, &tweet.full_text))
+            .collect();
+        let bookmarks: Vec<_> = tweets
+            .iter()
+            .map(|tweet| Bookmark {
+                tweet_id: tweet.id.clone(),
+                full_text: Some(tweet.full_text.clone()),
+            })
+            .collect();
+        storage.store_tweets(&tweets)?;
+        storage.store_likes(&likes)?;
+        storage.store_dm_conversations(&conversations)?;
+        storage.store_grok_messages(&grok)?;
+        storage.store_bookmarks(&bookmarks)?;
+        engine.index_tweets(&mut writer, &tweets)?;
+        engine.index_likes(&mut writer, &likes)?;
+        engine.index_dms(&mut writer, &conversations)?;
+        engine.index_grok_messages(&mut writer, &grok)?;
+        engine.index_bookmarks(&mut writer, &bookmarks)?;
+        writer.commit()?;
+        engine.reload()?;
+        Ok((storage, engine))
+    }
+
+    #[test]
+    fn fts_fallback_preserves_text_boolean_phrase_prefix_and_type_queries() -> Result<()> {
+        use std::collections::BTreeSet;
+
+        let (storage, engine) = fts_query_corpus()?;
+        let keys = |results: Vec<crate::SearchResult>| -> BTreeSet<_> {
+            results
+                .into_iter()
+                .map(|result| (result.result_type.to_string(), result.id))
+                .collect()
+        };
+        for (query, count) in [
+            ("rust python", 20),
+            ("rust AND python", 5),
+            ("rust NOT python", 10),
+            ("rust -python", 10),
+            ("rust AND NOT python", 0),
+            ("rust OR (-python)", 15),
+            ("rust NOT (-python)", 15),
+            ("rust NOT (python NOT async)", 10),
+            ("(rust OR python) AND async", 10),
+            ("rust AND (python OR async)", 10),
+            ("+rust python", 15),
+            ("\"rust async\"", 5),
+            ("text:\"rust async\"", 5),
+            ("state-of-the-art", 5),
+            ("#open_source", 5),
+            ("café", 5),
+            ("\"Rust's\"", 5),
+            (r"Rust\'s", 5),
+            (r#""guide to \"quoted\" text""#, 5),
+            ("rusta*", 5),
+            ("\"async run\"*", 5),
+            ("text:\"async run\"*", 5),
+            ("type:tweet AND text:rust", 3),
+            ("(type:tweet OR type:dm) AND rust", 6),
+            ("type:tweet OR python", 14),
+            ("type:tweet AND (-python)", 0),
+            ("type:tweet OR (-python)", 6),
+            ("type:tweet", 6),
+            ("type:twee*", 0),
+            ("type:absent AND rust", 0),
+            ("identifierneedle", 0),
+            ("*", 30),
+            ("", 30),
+        ] {
+            let actual = storage.search_fts(query, None, 100)?;
+            assert_eq!(actual.len(), count, "{query}");
+            assert_eq!(
+                keys(actual),
+                keys(engine.search(query, None, 100)?),
+                "{query}"
+            );
+        }
+        let filtered = storage.search_fts(
+            "type:tweet OR python",
+            Some(&[crate::search::DocType::Like]),
+            100,
+        )?;
+        assert_eq!(filtered.len(), 2);
+        assert!(
+            filtered
+                .iter()
+                .all(|r| r.result_type == crate::SearchResultType::Like)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fts_fallback_reports_unsupported_or_invalid_queries() -> Result<()> {
+        let (storage, _) = fts_query_corpus()?;
+        for query in [
+            "rust OR",
+            "\"unterminated",
+            "rust AND (python",
+            "-rust",
+            "-type:tweet",
+        ] {
+            let error = storage.search_fts(query, None, 10).unwrap_err();
+            assert!(
+                error.to_string().contains("Invalid search query"),
+                "{query}: {error:#}"
+            );
+        }
+        for query in [
+            "id:1",
+            "unknown:rust",
+            "created_at:[0 TO 100]",
+            "rust^2",
+            "\"rust python\"~3",
+            "type:tweet NOT rust",
+            "* NOT rust",
+            "ru*st",
+            "* OR unknown:rust",
+            "text:rusta*",
+            "\"rusta\"*",
+            "text:\"rusta\"*",
+            "rust AND \"\"",
+            "rust OR \"---\"",
+            "+rust \"\"",
+        ] {
+            let error = storage.search_fts(query, None, 10).unwrap_err();
+            assert!(
+                error.to_string().contains("xf doctor --fix"),
+                "{query}: {error:#}"
+            );
+        }
+        // Quoted operator words remain ordinary text, not invalid syntax.
+        assert!(storage.search_fts("\"OR\"", None, 10)?.is_empty());
+        assert!(storage.search_fts("\"\"", None, 10)?.is_empty());
+        assert!(storage.search_fts("rust", None, 0)?.is_empty());
+        Ok(())
     }
 
     #[test]
