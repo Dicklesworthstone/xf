@@ -2479,10 +2479,31 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 None
             };
             let has_quality = blend > 0.0 && storage.embedding_count_for_model("quality")? > 0;
-            match (fast_index, has_quality) {
-                (Some(fast), true) => {
-                    let mut fast_hits =
-                        search_tier(fast, "fast", two_tier_cfg.fast_model.as_deref())?;
+            let fast = fast_index
+                .map(|index| -> Result<_> {
+                    let hits = search_tier(index, "fast", two_tier_cfg.fast_model.as_deref())?;
+                    Ok((VECTOR_INDEX_CACHE.current_meta(&storage, index)?, hits))
+                })
+                .transpose();
+            let fast = match fast {
+                Err(error)
+                    if has_quality
+                        && !args.daemon
+                        && matches!(
+                            error.downcast_ref::<xf::embedder::EmbedderError>(),
+                            Some(
+                                xf::embedder::EmbedderError::Unavailable(_)
+                                    | xf::embedder::EmbedderError::EmbeddingFailed(_)
+                            )
+                        ) =>
+                {
+                    warn!("Fast model unavailable ({error:#}); requiring quality results");
+                    None
+                }
+                result => result?,
+            };
+            match (fast, has_quality) {
+                (Some((fast_meta, mut fast_hits)), true) => {
                     // Keep the complete fused candidate order for final reranking.
                     // Sorting the preview must not reorder its fallback snapshot.
                     let fast_results = prepare_phase(&fast_hits)?;
@@ -2492,7 +2513,6 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                         args.offset,
                         effective_limit,
                     );
-                    let fast_meta = VECTOR_INDEX_CACHE.current_meta(&storage, fast)?;
                     used_tiers.push(fast_meta);
                     let generation = storage.get_embedding_generation("quality")?;
                     let quality_query = QualityQuery {
@@ -2595,9 +2615,8 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                         }
                     }
                 }
-                (Some(fast), false) => {
-                    used_tiers.push(VECTOR_INDEX_CACHE.current_meta(&storage, fast)?);
-                    let hits = search_tier(fast, "fast", two_tier_cfg.fast_model.as_deref())?;
+                (Some((fast_meta, hits)), false) => {
+                    used_tiers.push(fast_meta);
                     prepare_phase(&hits)?
                 }
                 (None, true) => {

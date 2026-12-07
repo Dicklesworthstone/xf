@@ -606,6 +606,40 @@ mod search_inference {
     }
 
     #[test]
+    fn missing_fast_model_requires_the_installed_quality_tier_even_at_zero_budget()
+    -> anyhow::Result<()> {
+        use xf::embedder::Embedder as _;
+
+        let dir = two_tier_fixture()?;
+        let storage = Storage::open(dir.path().join("archive.db"))?;
+        storage.set_embedding_model("fast", "all-MiniLM-L6-v2")?;
+        let query = xf::hash_embedder::HashEmbedder::new(768).embed("needle")?;
+        let opposite: Vec<_> = query.iter().map(|value| -*value).collect();
+        storage.store_embedding_with_model("42", "like", &opposite, None, "quality")?;
+        storage.store_embedding_with_model("43", "like", &query, None, "quality")?;
+        storage.set_embedding_model("quality", "hash")?;
+        drop(storage);
+        let output = command(&dir)
+            .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "0")
+            .args(["--no-daemon", "--mode", "two-tier", "--limit", "1"])
+            .output()?;
+        assert_eq!(result_ids(&output)?, ["43"]);
+
+        let fast_only = command(&dir)
+            .args(["--no-daemon", "--fast-only"])
+            .output()?;
+        assert!(!fast_only.status.success());
+        assert!(String::from_utf8_lossy(&fast_only.stderr).contains("all-MiniLM-L6-v2"));
+        let mismatch = command(&dir)
+            .env("XF_TWO_TIER_FAST_MODEL", "hash")
+            .args(["--no-daemon", "--mode", "two-tier"])
+            .output()?;
+        assert!(!mismatch.status.success());
+        assert!(String::from_utf8_lossy(&mismatch.stderr).contains("differs from the fast index"));
+        Ok(())
+    }
+
+    #[test]
     fn two_tier_deadline_returns_fast_results_before_quality_responds() -> anyhow::Result<()> {
         let dir = two_tier_fixture()?;
         let (release, wait) = std::sync::mpsc::channel();
