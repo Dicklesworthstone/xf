@@ -543,7 +543,7 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
 
     let existing_hashes_by_doc =
         if stored_model_matches_target(staged_storage, "default", config, embedder)? {
-            staged_storage.load_embedding_hashes_by_doc_for_model("default")?
+            staged_storage.whole_document_embedding_hashes("default")?
         } else {
             staged_storage.clear_embeddings()?;
             HashMap::new()
@@ -577,9 +577,11 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
     while let Some(chunk) = documents.next_batch()? {
         let mut batch: Vec<EmbedRecord> = Vec::new();
         let mut candidates: Vec<(String, &'static str, String, [u8; 32])> = Vec::new();
+        let mut retained = Vec::with_capacity(chunk.len());
 
         for (doc_id, text, doc_type) in &chunk {
             if document_needs_chunks(embedder, doc_id, doc_type, text)? {
+                retained.push((doc_id.as_str(), *doc_type, true));
                 stored_count += embed_document_chunks(
                     staged_storage,
                     embedder,
@@ -604,6 +606,7 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
             }
 
             // Compute content hash for deduplication
+            retained.push((doc_id.as_str(), *doc_type, false));
             let hash = embedding_content_hash(embedder, &canonical);
 
             // Skip if this doc already has the same content hash.
@@ -625,6 +628,8 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
                 pb.inc(1);
             }
         }
+
+        stage.record_documents(&retained)?;
 
         let mut batch_cache: HashMap<[u8; 32], Vec<f32>> = HashMap::new();
         let mut needed_hashes: Vec<[u8; 32]> = Vec::new();
@@ -690,6 +695,7 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
         }
     }
 
+    stage.prune_unseen_embeddings()?;
     if let Some(pb) = pb {
         pb.finish_and_clear();
     }
@@ -1020,7 +1026,7 @@ fn generate_embeddings_for_model(
     // pass already stored the same content hashes (different model, same text).
     let existing_hashes_by_doc =
         if stored_model_matches_target(staged_storage, model_id, config, embedder)? {
-            staged_storage.load_embedding_hashes_by_doc_for_model(model_id)?
+            staged_storage.whole_document_embedding_hashes(model_id)?
         } else {
             staged_storage.clear_embeddings()?;
             HashMap::new()
@@ -1052,9 +1058,11 @@ fn generate_embeddings_for_model(
     while let Some(chunk) = documents.next_batch()? {
         let mut batch: Vec<EmbedRecord> = Vec::new();
         let mut candidates: Vec<(String, &'static str, String, [u8; 32])> = Vec::new();
+        let mut retained = Vec::with_capacity(chunk.len());
 
         for (doc_id, text, doc_type) in &chunk {
             if document_needs_chunks(embedder, doc_id, doc_type, text)? {
+                retained.push((doc_id.as_str(), *doc_type, true));
                 stored_count += embed_document_chunks(
                     staged_storage,
                     embedder,
@@ -1076,6 +1084,7 @@ fn generate_embeddings_for_model(
                 }
                 continue;
             }
+            retained.push((doc_id.as_str(), *doc_type, false));
             let hash = embedding_content_hash(embedder, &canonical);
             if let Some(existing_hash) = existing_hashes_by_doc
                 .get(doc_id)
@@ -1094,6 +1103,8 @@ fn generate_embeddings_for_model(
                 pb.inc(1);
             }
         }
+
+        stage.record_documents(&retained)?;
 
         let mut batch_cache: HashMap<[u8; 32], Vec<f32>> = HashMap::new();
         let mut needed_hashes: Vec<[u8; 32]> = Vec::new();
@@ -1157,6 +1168,7 @@ fn generate_embeddings_for_model(
         }
     }
 
+    stage.prune_unseen_embeddings()?;
     if let Some(pb) = pb {
         pb.finish_and_clear();
     }
@@ -1400,6 +1412,53 @@ mod tests {
             let error = config.resolve(&SemanticConfig::default()).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
+    }
+
+    #[test]
+    fn incremental_rebuild_repairs_legacy_orphans_and_shortened_chunk_sets() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        let conn = storage.connection();
+        let original = format!("{}{}", "a".repeat(760), "z".repeat(300));
+        conn.execute(
+            "INSERT INTO likes(tweet_id,full_text) VALUES ('bm_same',?1),
+             ('nulled','old null body'),('blank','old blank body'),('gone','old deleted body')",
+            [&original],
+        )?;
+        // This bookmark and the shortened like have the same vector ID.
+        conn.execute("INSERT INTO bookmarks(tweet_id,full_text) VALUES ('same',?)", [&original])?;
+        generate_embeddings(&storage, false)?;
+        let rows = |kind: &str| -> rusqlite::Result<Vec<(i64, Option<i64>, Vec<u8>, String)>> {
+            conn.prepare(
+                "SELECT chunk_index,chunk_start,content_hash,created_at FROM embeddings
+                 WHERE model_id='default' AND doc_id='bm_same' AND doc_type=? ORDER BY chunk_index",
+            )?.query_map([kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect()
+        };
+        let before = rows("bookmark")?;
+        assert!(before.len() > 1);
+        let old_tail = &original[usize::try_from(before.last().unwrap().1.unwrap())?..];
+        assert_eq!(content_hash(old_tail).as_slice(), before.last().unwrap().2);
+        // Simulate an archive updated by an importer predating vector invalidation.
+        conn.execute("UPDATE likes SET full_text=? WHERE tweet_id='bm_same'", [old_tail])?;
+        conn.execute_batch(
+            "UPDATE likes SET full_text=NULL WHERE tweet_id='nulled';
+             UPDATE likes SET full_text='   ' WHERE tweet_id='blank';
+             DELETE FROM likes WHERE tweet_id='gone';",
+        )?;
+        storage.store_embedding_with_model("gone", "like", &[1.0], None, "quality")?;
+        let other_generation = storage.get_embedding_generation("quality")?;
+        generate_embeddings(&storage, false)?;
+        let repaired = rows("like")?;
+        assert_eq!(repaired.len(), 1);
+        assert_eq!((repaired[0].0, repaired[0].1), (0, None));
+        assert_eq!(repaired[0].2.as_slice(), content_hash(old_tail));
+        assert_eq!(rows("bookmark")?, before);
+        assert_eq!(usize::try_from(storage.embedding_count_for_model("default")?)?, before.len() + 1);
+        assert_eq!(storage.embedding_count_for_model("quality")?, 1);
+        assert_eq!(storage.get_embedding_generation("quality")?, other_generation);
+        generate_embeddings(&storage, false)?;
+        assert_eq!(rows("like")?, repaired);
+        assert_eq!(rows("bookmark")?, before);
+        Ok(())
     }
 
     #[test]

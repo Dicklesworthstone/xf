@@ -404,7 +404,7 @@ impl EmbeddingPass<'_> {
 
         // Load existing hashes for this model only if the stored model matches
         let existing_hashes_by_doc = if model_matches_existing {
-            staged_storage.load_embedding_hashes_by_doc_for_model(model_id)?
+            staged_storage.whole_document_embedding_hashes(model_id)?
         } else {
             staged_storage.clear_embeddings()?;
             HashMap::new()
@@ -428,12 +428,14 @@ impl EmbeddingPass<'_> {
 
             let mut batch: Vec<EmbedRecord> = Vec::new();
             let mut candidates: Vec<(String, &'static str, String, [u8; 32])> = Vec::new();
+            let mut retained = Vec::with_capacity(chunk.len());
 
             for (idx, (doc_id, text, doc_type)) in chunk.iter().enumerate() {
                 if idx % store_batch_size == 0 && !storage.embedding_job_is_running(job_id)? {
                     return Ok(());
                 }
                 if crate::document_needs_chunks(embedder, doc_id, doc_type, text)? {
+                    retained.push((doc_id.as_str(), *doc_type, true));
                     crate::embed_document_chunks(
                         staged_storage,
                         embedder,
@@ -450,6 +452,7 @@ impl EmbeddingPass<'_> {
                     completed_docs += 1;
                     continue;
                 }
+                retained.push((doc_id.as_str(), *doc_type, false));
                 let hash = crate::embedding_content_hash(embedder, &canonical);
                 if let Some(existing_hash) = existing_hashes_by_doc
                     .get(doc_id)
@@ -462,6 +465,8 @@ impl EmbeddingPass<'_> {
                 }
                 candidates.push((doc_id.clone(), *doc_type, canonical, hash));
             }
+
+            stage.record_documents(&retained)?;
 
             // Load existing embeddings for reuse
             let mut batch_cache: HashMap<[u8; 32], Vec<f32>> = HashMap::new();
@@ -543,6 +548,7 @@ impl EmbeddingPass<'_> {
             }
         }
 
+        stage.prune_unseen_embeddings()?;
         self.publish_index(stage, &target_model_name)
     }
 

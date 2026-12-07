@@ -262,11 +262,54 @@ pub(crate) struct EmbeddingStage<'a> {
     model_id: String,
     archive_generation: String,
     slot_generation: Option<String>,
+    has_reusable_vectors: bool,
 }
 
 impl EmbeddingStage<'_> {
     pub(crate) const fn storage(&self) -> &Storage {
         &self.storage
+    }
+
+    /// Record the source identities retained by one page of this private rebuild.
+    /// The staging database keeps the manifest off the Rust heap for large archives.
+    pub(crate) fn record_documents(&self, documents: &[(&str, &str, bool)]) -> Result<()> {
+        if !self.has_reusable_vectors {
+            return Ok(());
+        }
+        let tx = self.storage.conn.unchecked_transaction()?;
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT OR REPLACE INTO embedding_source_documents (doc_id, doc_type, chunked)
+                 VALUES (?, ?, ?)",
+            )?;
+            for &(id, kind, chunked) in documents {
+                insert.execute(params![id, kind, chunked])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove copied vectors which this completed scan did not produce or reuse.
+    /// Run before building the daemon's vector file so it gets the same rows as SQLite.
+    pub(crate) fn prune_unseen_embeddings(&self) -> Result<()> {
+        if !self.has_reusable_vectors {
+            return Ok(());
+        }
+        let tx = self.storage.conn.unchecked_transaction()?;
+        let removed = tx.execute(
+            "DELETE FROM embeddings WHERE model_id = ?1 AND NOT EXISTS (
+                 SELECT 1 FROM embedding_source_documents d
+                 WHERE d.doc_id = embeddings.doc_id AND d.doc_type = embeddings.doc_type
+                   AND (d.chunked OR embeddings.chunk_index = 0)
+             )",
+            [&self.model_id],
+        )?;
+        if removed != 0 {
+            Storage::invalidate_embedding_generation_on(&tx, &self.model_id)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -880,6 +923,20 @@ impl Storage {
             }
             tx.commit()?;
         }
+        let has_reusable_vectors = reuse_existing
+            && storage.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM embeddings)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?;
+        if has_reusable_vectors {
+            storage.conn.execute_batch(
+                "CREATE TABLE embedding_source_documents (
+                    doc_id TEXT NOT NULL, doc_type TEXT NOT NULL, chunked INTEGER NOT NULL,
+                    PRIMARY KEY (doc_id, doc_type)
+                ) WITHOUT ROWID",
+            )?;
+        }
         anyhow::ensure!(
             self.lexical_generation()?.as_deref() == Some(archive_generation.as_str())
                 && self.get_embedding_generation(model_id)? == slot_generation,
@@ -891,6 +948,7 @@ impl Storage {
             model_id: model_id.to_string(),
             archive_generation,
             slot_generation,
+            has_reusable_vectors,
         })
     }
 
@@ -4056,11 +4114,33 @@ impl Storage {
         &self,
         model_id: &str,
     ) -> Result<HashMap<String, HashMap<String, [u8; 32]>>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT doc_id, doc_type, content_hash FROM embeddings \
+        self.embedding_hashes_by_doc_query(
+            model_id,
+            "SELECT doc_id, doc_type, content_hash FROM embeddings
              WHERE content_hash IS NOT NULL AND model_id = ?",
-        )?;
+        )
+    }
 
+    /// Only a whole-document vector can prove a short document is unchanged.
+    /// A matching tail (or a ranged head) from an older chunk set must be replaced.
+    pub(crate) fn whole_document_embedding_hashes(
+        &self,
+        model_id: &str,
+    ) -> Result<HashMap<String, HashMap<String, [u8; 32]>>> {
+        self.embedding_hashes_by_doc_query(
+            model_id,
+            "SELECT doc_id, doc_type, content_hash FROM embeddings
+             WHERE content_hash IS NOT NULL AND model_id = ? AND chunk_index = 0
+             AND chunk_start IS NULL AND chunk_end IS NULL",
+        )
+    }
+
+    fn embedding_hashes_by_doc_query(
+        &self,
+        model_id: &str,
+        query: &str,
+    ) -> Result<HashMap<String, HashMap<String, [u8; 32]>>> {
+        let mut stmt = self.conn.prepare(query)?;
         let rows = stmt.query_map(params![model_id], |row| {
             let doc_id: String = row.get(0)?;
             let doc_type: String = row.get(1)?;
