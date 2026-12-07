@@ -447,9 +447,6 @@ impl ArchiveParser {
             regex::Regex::new(r"&(?:amp|lt|gt);|https?://t\.co/[A-Za-z0-9]+")
                 .expect("valid preview token regex")
         });
-        if let Some(tail) = body.strip_prefix(prefix) {
-            return !tail.is_empty();
-        }
         let mut remaining = body;
         let mut offset = 0;
         for token in TOKENS.find_iter(prefix) {
@@ -458,11 +455,8 @@ impl ArchiveParser {
             };
             offset = token.end();
             let raw = token.as_str();
-            if let Some(tail) = after_literal.strip_prefix(raw) {
-                remaining = tail;
-                continue;
-            }
             let equivalent = match raw {
+                literal if after_literal.starts_with(literal) => literal,
                 "&amp;" => "&",
                 "&lt;" => "<",
                 "&gt;" => ">",
@@ -487,13 +481,14 @@ impl ArchiveParser {
             };
             // If the preview ends at this shortened link, do not mistake a
             // longer URL with the same initial path for the archived URL.
-            if offset == prefix.len()
-                && raw.starts_with("http")
-                && !tail
-                    .trim_start_matches(['.', ',', '!', '?', ')', ']', ':', ';'])
-                    .starts_with(char::is_whitespace)
-            {
-                return false;
+            if offset == prefix.len() && raw.starts_with("http") {
+                let after_punctuation =
+                    tail.trim_start_matches(['.', ',', '!', '?', ')', ']', ':', ';']);
+                if !after_punctuation.is_empty()
+                    && !after_punctuation.starts_with(char::is_whitespace)
+                {
+                    return false;
+                }
             }
             remaining = tail;
         }
@@ -1723,6 +1718,63 @@ mod tests {
                 .iter()
                 .all(|t| t.full_text.ends_with("… https://t.co/preview"))
         );
+    }
+
+    #[test]
+    fn note_body_requires_a_complete_trailing_link_for_matching_and_reimport() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let preview = "Links &amp; notes https://t.co/Ab1…";
+        write_part(
+            &data,
+            "tweets.js",
+            &serde_json::json!([{"tweet":{
+                "id_str":"status", "created_at":"Fri Jan 09 15:12:21 +0000 2026",
+                "full_text":preview, "entities":{"urls":[{
+                    "url":"https://t.co/Ab1", "expanded_url":"https://example.org/post"
+                }]}
+            }}]),
+        );
+        let note = |id, text: &str| {
+            serde_json::json!({"noteTweet":{
+                "noteTweetId":id, "createdAt":"2026-01-09T15:12:21Z", "core":{"text":text}
+            }})
+        };
+        let wrong = [
+            "Links &amp; notes https://t.co/Ab12 extra",
+            "Links & notes https://t.co/Ab12 extra",
+            "Links & notes https://example.org/post?q=other extra",
+        ];
+        let mut notes: Vec<_> = wrong
+            .iter()
+            .enumerate()
+            .map(|(i, body)| note(i.to_string(), body))
+            .collect();
+        write_part(&data, "note-tweet.js", &serde_json::json!(notes));
+        let parser = ArchiveParser::new(archive.path());
+        let parsed = parser.parse_tweets().unwrap().remove(0);
+        assert_eq!(parsed.full_text, preview);
+        for confirmed in [false, true] {
+            for body in wrong {
+                assert!(!ArchiveParser::stored_body_extends_preview(
+                    &parsed, body, confirmed
+                ));
+            }
+        }
+        for full in [
+            "Links &amp; notes https://t.co/Ab1 with a continuation",
+            "Links & notes https://t.co/Ab1, then more",
+            "Links & notes https://example.org/post.",
+        ] {
+            notes.push(note("matching".to_owned(), full));
+            write_part(&data, "note-tweet.js", &serde_json::json!(notes));
+            assert_eq!(parser.parse_tweets().unwrap()[0].full_text, full);
+            assert!(ArchiveParser::stored_body_extends_preview(
+                &parsed, full, true
+            ));
+            notes.pop();
+        }
     }
 
     #[test]
