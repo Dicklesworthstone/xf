@@ -699,6 +699,7 @@ Manage the background model server and its embedding jobs. Use `--db` to select 
 ```bash
 xf daemon status
 xf daemon start
+xf --db archive.db --index archive-index daemon submit --model embeddinggemma-300m --dimensions 256
 xf --db archive.db --index archive-index daemon submit --two-tier
 xf --db archive.db daemon cancel --slot quality  # Keep the fast pass running
 xf --db archive.db daemon cancel                 # Cancel all active passes for this archive

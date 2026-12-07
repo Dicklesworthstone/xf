@@ -565,6 +565,10 @@ pub enum DaemonCommand {
         #[arg(long, conflicts_with = "two_tier")]
         model: Option<String>,
 
+        /// Output dimensions for each embedding pass
+        #[arg(long, value_parser = validate_mrl_dims)]
+        dimensions: Option<usize>,
+
         /// Generate the configured fast and quality slots
         #[arg(long)]
         two_tier: bool,

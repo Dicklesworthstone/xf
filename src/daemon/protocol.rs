@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 /// Version 2 requires normalized MRL vectors and full-vector Nomic centering.
 /// Version 1 peers can return incompatible vectors despite identical framing.
 pub const PROTOCOL_VERSION: u8 = 2;
+/// Older daemons reject this version before they can register a job.
+pub(crate) const DIMENSIONED_JOB_VERSION: u8 = 3;
 
 /// Envelope wrapping all messages for versioning and request correlation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,7 +37,11 @@ impl Envelope {
     /// Encode request into envelope payload.
     pub fn from_request(id: u64, request: &Request) -> Result<Self, rmp_serde::encode::Error> {
         let payload = rmp_serde::to_vec(request)?;
-        Ok(Self::new(id, payload))
+        let mut envelope = Self::new(id, payload);
+        if matches!(request, Request::SubmitEmbeddingJobWithDimensions { .. }) {
+            envelope.version = DIMENSIONED_JOB_VERSION;
+        }
+        Ok(envelope)
     }
 
     /// Encode response into envelope payload.
@@ -116,6 +122,26 @@ pub enum Request {
         /// Specific model to cancel (or None for all models).
         model_id: Option<String>,
     },
+    /// Submit a background job that requires an explicit output width.
+    SubmitEmbeddingJobWithDimensions {
+        job: EmbeddingJobConfig,
+        dimensions: usize,
+    },
+}
+
+/// Configuration for an embedding job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbeddingJobConfig {
+    /// Path to the SQLite database.
+    pub db_path: std::path::PathBuf,
+    /// Path to the index directory.
+    pub index_path: std::path::PathBuf,
+    /// Whether to use two-tier embedding.
+    pub two_tier: bool,
+    /// Fast tier model name.
+    pub fast_model: Option<String>,
+    /// Quality tier model name.
+    pub quality_model: Option<String>,
 }
 
 /// Daemon responses.
@@ -542,6 +568,27 @@ mod tests {
             }
             _ => panic!("expected SubmitEmbeddingJob request"),
         }
+    }
+
+    #[test]
+    fn explicit_width_uses_a_frame_older_servers_reject() {
+        let req = Request::SubmitEmbeddingJobWithDimensions {
+            job: EmbeddingJobConfig {
+                db_path: "archive.db".into(),
+                index_path: "index".into(),
+                two_tier: true,
+                fast_model: Some("hash".into()),
+                quality_model: Some("embeddinggemma-300m".into()),
+            },
+            dimensions: 256,
+        };
+        let wire = rmp_serde::to_vec(&Envelope::from_request(42, &req).unwrap()).unwrap();
+        let frame: Envelope = rmp_serde::from_slice(&wire).unwrap();
+        assert_eq!(frame.version, DIMENSIONED_JOB_VERSION);
+        assert_ne!(frame.version, PROTOCOL_VERSION);
+        assert!(matches!(frame.to_request().unwrap(),
+            Request::SubmitEmbeddingJobWithDimensions { job, dimensions: 256 }
+                if job.two_tier && job.quality_model.as_deref() == Some("embeddinggemma-300m")));
     }
 
     #[test]

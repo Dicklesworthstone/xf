@@ -252,6 +252,17 @@ pub struct EmbeddingConfig {
     pub quality_model: Option<String>,
 }
 
+/// Validate a dimension override for CLI or daemon indexing.
+///
+/// # Errors
+/// Returns an error if the requested width is outside the supported indexing choices.
+pub fn validate_index_dimensions(dims: usize) -> Result<()> {
+    match dims {
+        128 | 256 | 512 | 768 | 1024 => Ok(()),
+        _ => anyhow::bail!("MRL dimensions must be 128, 256, 512, 768, or 1024; got {dims}"),
+    }
+}
+
 impl Default for EmbeddingConfig {
     fn default() -> Self {
         Self {

@@ -934,16 +934,20 @@ async fn try_background_embedding(
     two_tier: bool,
     fast_model: Option<String>,
     quality_model: Option<String>,
+    dimensions: Option<usize>,
 ) -> Result<xf::daemon::EmbeddingJobSubmitResult> {
     use xf::daemon::{ClientConfig, DaemonClient};
 
+    if let Some(dims) = dimensions {
+        xf::validate_index_dimensions(dims)?;
+    }
     let mut client = DaemonClient::with_config(ClientConfig::load()?.without_auto_spawn());
     if !client.is_daemon_running() {
         anyhow::bail!("Daemon is not running. Start it with `xf daemon start`");
     }
 
     client
-        .submit_embedding_job(
+        .submit_embedding_job_with_dimensions(
             db_path
                 .to_str()
                 .context("Database path is not valid UTF-8")?,
@@ -953,6 +957,7 @@ async fn try_background_embedding(
             two_tier,
             fast_model,
             quality_model,
+            dimensions,
         )
         .await
 }
@@ -973,7 +978,7 @@ fn generate_embeddings_sync(
         .map(str::to_string);
     let effective_dims = config.semantic.effective_dimensions(args.dimensions);
     if let Some(dims) = effective_dims {
-        validate_mrl_dims(dims)?;
+        xf::validate_index_dimensions(dims)?;
     }
     let use_semantic = args.semantic
         || effective_model.as_deref().is_some_and(|m| {
@@ -1739,8 +1744,7 @@ fn index_archive(
             output
                 .print("    Run `xf index` again without --no-embeddings to add semantic search.");
         }
-    } else if args.sync_embeddings || effective_dims.is_some() {
-        // Force synchronous embedding (or when custom MRL dimensions are specified)
+    } else if args.sync_embeddings {
         generate_embeddings_sync(cli.quiet, args, &config, &storage, &index_path, output)?;
     } else {
         // Try background embedding via daemon, fall back to sync
@@ -1761,6 +1765,7 @@ fn index_archive(
                 args.two_tier,
                 config.semantic.two_tier.fast_model.clone(),
                 quality_model_for_job,
+                effective_dims,
             )
             .await
         });
@@ -1786,7 +1791,12 @@ fn index_archive(
                     );
                 }
             }
-            Err(e) if e.is::<xf::daemon::UnconfirmedDaemonRequest>() => return Err(e),
+            Err(e)
+                if e.is::<xf::daemon::UnconfirmedDaemonRequest>()
+                    || e.is::<xf::daemon::InvalidEmbeddingJob>() =>
+            {
+                return Err(e);
+            }
             Err(e) => {
                 // Daemon not available, fall back to sync
                 if !cli.quiet {
@@ -3444,13 +3454,6 @@ fn validate_output_fields(fields: &[String]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn validate_mrl_dims(dims: usize) -> Result<()> {
-    match dims {
-        128 | 256 | 512 | 768 | 1024 => Ok(()),
-        _ => anyhow::bail!("MRL dimensions must be 128, 256, 512, 768, or 1024; got {dims}"),
-    }
 }
 
 fn filter_results_fields(
@@ -5934,7 +5937,11 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
             }
         }
 
-        DaemonCommand::Submit { model, two_tier } => {
+        DaemonCommand::Submit {
+            model,
+            two_tier,
+            dimensions,
+        } => {
             let db_path = get_db_path(cli);
             let index_path = get_index_path(cli);
             let storage = Storage::open_existing(&db_path)?;
@@ -5943,10 +5950,7 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
             }
             drop(storage);
             let config = Config::load();
-            anyhow::ensure!(
-                config.semantic.effective_dimensions(None).is_none(),
-                "Custom embedding dimensions require synchronous indexing with xf index"
-            );
+            let effective_dims = config.semantic.effective_dimensions(*dimensions);
             let (fast, quality) = if *two_tier {
                 (
                     config.semantic.two_tier.fast_model,
@@ -5973,6 +5977,7 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
                 *two_tier,
                 fast,
                 quality,
+                effective_dims,
             ))?;
             let result = serde_json::json!({
                 "job_id": job.job_id,

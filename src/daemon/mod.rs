@@ -45,8 +45,8 @@ mod resource;
 mod worker;
 
 pub use client::{
-    ClientConfig, DaemonClient, EmbeddingJobSubmitResult, HealthInfo, InferenceMode, StatusInfo,
-    UnconfirmedDaemonRequest,
+    ClientConfig, DaemonClient, EmbeddingJobSubmitResult, HealthInfo, InferenceMode,
+    InvalidEmbeddingJob, StatusInfo, UnconfirmedDaemonRequest,
 };
 pub use core::{DaemonConfig, ModelDaemon};
 pub use models::ModelManager;

@@ -27,6 +27,11 @@ fn job_path(path: &str) -> anyhow::Result<String> {
         .map_err(|_| anyhow::anyhow!("Embedding job path is not valid UTF-8"))
 }
 
+/// The daemon rejected an invalid job before registration.
+#[derive(Debug, thiserror::Error)]
+#[error("Invalid embedding job: {0}")]
+pub struct InvalidEmbeddingJob(String);
+
 /// A mutating request was sent, but its result could not be confirmed.
 #[derive(Debug, thiserror::Error)]
 #[error("The daemon may have applied the request. Check `xf daemon status` before retrying")]
@@ -309,7 +314,7 @@ impl DaemonClient {
             stream.write_u32(len).await?;
             stream.write_all(&bytes).await?;
             sent = true;
-            Self::read_response(&mut stream, id).await
+            Self::read_response(&mut stream, id, envelope.version).await
         })
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("daemon request timeout")));
@@ -321,6 +326,7 @@ impl DaemonClient {
         }
         match request {
             Request::SubmitEmbeddingJob { .. }
+            | Request::SubmitEmbeddingJobWithDimensions { .. }
             | Request::CancelEmbeddingJob { .. }
             | Request::Shutdown => reply.map_err(|error| error.context(UnconfirmedDaemonRequest)),
             Request::Health
@@ -332,7 +338,11 @@ impl DaemonClient {
     }
 
     #[cfg(unix)]
-    async fn read_response(stream: &mut UnixStream, id: u64) -> anyhow::Result<Response> {
+    async fn read_response(
+        stream: &mut UnixStream,
+        id: u64,
+        version: u8,
+    ) -> anyhow::Result<Response> {
         let resp_len = stream.read_u32().await? as usize;
 
         if resp_len > 10 * 1024 * 1024 {
@@ -345,15 +355,30 @@ impl DaemonClient {
         // Decode response envelope
         let resp_envelope: Envelope = rmp_serde::from_slice(&resp_buf)?;
 
-        if resp_envelope.version != PROTOCOL_VERSION {
+        let base_frame = version == super::protocol::DIMENSIONED_JOB_VERSION
+            && resp_envelope.version == PROTOCOL_VERSION;
+        if resp_envelope.version != version && !base_frame {
             anyhow::bail!(
-                "protocol version mismatch: got {}, expected {PROTOCOL_VERSION}; \
+                "protocol version mismatch: got {}, expected {version}; \
                  stop the daemon with its original xf binary, then start it with the current binary",
                 resp_envelope.version
             );
         }
-
         let response = resp_envelope.to_response()?;
+        // A v2 server rejects the v3 frame before decoding the mutation. A
+        // saturated server can also reject before it has read any frame.
+        anyhow::ensure!(
+            !base_frame
+                || matches!(
+                    response,
+                    Response::Error {
+                        code: super::protocol::error_codes::VERSION_MISMATCH
+                            | super::protocol::error_codes::OVERLOADED,
+                        ..
+                    }
+                ),
+            "Unexpected v2 reply to explicit-dimension submission"
+        );
         // An overloaded daemon rejects the connection before reading its request ID.
         let rejected_at_accept = resp_envelope.id == 0
             && matches!(
@@ -500,17 +525,52 @@ impl DaemonClient {
         fast_model: Option<String>,
         quality_model: Option<String>,
     ) -> anyhow::Result<EmbeddingJobSubmitResult> {
-        let request = Request::SubmitEmbeddingJob {
-            db_path: job_path(db_path)?,
-            index_path: job_path(index_path)?,
-            model_id: if two_tier {
-                "two_tier".to_string()
-            } else {
-                "default".to_string()
-            },
+        self.submit_embedding_job_with_dimensions(
+            db_path,
+            index_path,
             two_tier,
             fast_model,
             quality_model,
+            None,
+        )
+        .await
+    }
+
+    /// Submit an embedding job with an optional output width.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot accept or confirm the submission.
+    pub async fn submit_embedding_job_with_dimensions(
+        &mut self,
+        db_path: &str,
+        index_path: &str,
+        two_tier: bool,
+        fast_model: Option<String>,
+        quality_model: Option<String>,
+        dimensions: Option<usize>,
+    ) -> anyhow::Result<EmbeddingJobSubmitResult> {
+        let db_path = job_path(db_path)?;
+        let index_path = job_path(index_path)?;
+        let request = if let Some(dimensions) = dimensions {
+            Request::SubmitEmbeddingJobWithDimensions {
+                job: super::protocol::EmbeddingJobConfig {
+                    db_path: db_path.into(),
+                    index_path: index_path.into(),
+                    two_tier,
+                    fast_model,
+                    quality_model,
+                },
+                dimensions,
+            }
+        } else {
+            Request::SubmitEmbeddingJob {
+                db_path,
+                index_path,
+                model_id: if two_tier { "two_tier" } else { "default" }.to_string(),
+                two_tier,
+                fast_model,
+                quality_model,
+            }
         };
 
         match self.send(request).await? {
@@ -521,6 +581,10 @@ impl DaemonClient {
                 job_id,
                 estimated_docs,
             }),
+            Response::Error {
+                code: super::protocol::error_codes::INVALID_REQUEST,
+                message,
+            } if dimensions.is_some() => Err(InvalidEmbeddingJob(message).into()),
             Response::Error { code, message } => {
                 anyhow::bail!("job submit error {code}: {message}")
             }
@@ -791,6 +855,47 @@ mod tests {
         );
         assert!(error.to_string().contains("original xf binary"));
         server.await??;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_daemon_can_definitively_reject_a_dimensioned_submission() -> anyhow::Result<()>
+    {
+        use super::super::protocol::{DIMENSIONED_JOB_VERSION, error_codes};
+        for (reply, accepted) in [
+            (
+                Response::error(error_codes::VERSION_MISMATCH, "v2 only"),
+                true,
+            ),
+            (
+                Response::JobSubmitted {
+                    job_id: 7,
+                    estimated_docs: 9,
+                },
+                false,
+            ),
+        ] {
+            // A v2 refusal is conclusive. A v2 success cannot certify that
+            // the worker understood the requested width.
+            let (mut client, mut server) = UnixStream::pair()?;
+            let bytes = rmp_serde::to_vec(&Envelope::from_response(42, &reply)?)?;
+            server.write_u32(u32::try_from(bytes.len())?).await?;
+            server.write_all(&bytes).await?;
+            let result =
+                DaemonClient::read_response(&mut client, 42, DIMENSIONED_JOB_VERSION).await;
+            if accepted {
+                assert!(matches!(
+                    result?,
+                    Response::Error {
+                        code: error_codes::VERSION_MISMATCH,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(result.is_err());
+            }
+        }
         Ok(())
     }
 

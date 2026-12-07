@@ -13,19 +13,59 @@ use tracing::{error, info};
 
 use crate::storage::{EmbeddingSourceChanged, EmbeddingStage, EmbeddingSubmission, Storage};
 
-/// Configuration for an embedding job.
-#[derive(Debug, Clone)]
-pub struct EmbeddingJobConfig {
-    /// Path to the SQLite database.
-    pub db_path: PathBuf,
-    /// Path to the index directory.
-    pub index_path: PathBuf,
-    /// Whether to use two-tier embedding.
-    pub two_tier: bool,
-    /// Fast tier model name.
-    pub fast_model: Option<String>,
-    /// Quality tier model name.
-    pub quality_model: Option<String>,
+pub use super::protocol::EmbeddingJobConfig;
+
+impl EmbeddingJobConfig {
+    fn passes(&self) -> Vec<(&'static str, &str)> {
+        use crate::model_registry::{EMBEDDER_HASH_FNV1A_384, EMBEDDER_MINILM_L6_V2};
+        if self.two_tier {
+            vec![
+                (
+                    "fast",
+                    self.fast_model
+                        .as_deref()
+                        .unwrap_or(EMBEDDER_HASH_FNV1A_384),
+                ),
+                (
+                    "quality",
+                    self.quality_model
+                        .as_deref()
+                        .unwrap_or(EMBEDDER_MINILM_L6_V2),
+                ),
+            ]
+        } else {
+            vec![(
+                "default",
+                self.quality_model
+                    .as_deref()
+                    .or(self.fast_model.as_deref())
+                    .unwrap_or(EMBEDDER_HASH_FNV1A_384),
+            )]
+        }
+    }
+
+    /// Check both passes before replacing the previous submission.
+    pub(crate) fn validate_dimensions(&self, width: usize) -> anyhow::Result<()> {
+        use crate::model_registry::{EMBEDDER_HASH_FNV1A_384, ModelRegistry};
+        crate::validate_index_dimensions(width)?;
+        let models = ModelRegistry::new().list_models();
+        for (slot, name) in self.passes() {
+            let canonical = ModelRegistry::canonical_name(name)
+                .ok_or_else(|| anyhow::anyhow!("Unknown embedding model '{name}' for {slot}"))?;
+            let info = models
+                .iter()
+                .find(|info| info.name == canonical)
+                .ok_or_else(|| anyhow::anyhow!("Missing metadata for '{canonical}'"))?;
+            anyhow::ensure!(
+                canonical == EMBEDDER_HASH_FNV1A_384
+                    || width == info.native_dims
+                    || (info.supports_mrl && width < info.native_dims),
+                "{slot} model '{name}' does not support {width} dimensions (native {})",
+                info.native_dims
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Message types for the worker channel.
@@ -35,6 +75,7 @@ pub enum WorkerMessage {
     SubmitRegistered {
         config: EmbeddingJobConfig,
         submission: EmbeddingSubmission,
+        dimensions: Option<usize>,
         activity: EmbeddingJobActivity,
     },
     /// Shutdown the worker.
@@ -78,19 +119,22 @@ impl EmbeddingWorkerHandle {
         permit: mpsc::Permit<'_, WorkerMessage>,
         config: EmbeddingJobConfig,
         submission: EmbeddingSubmission,
+        dimensions: Option<usize>,
     ) {
-        permit.send(self.registered_message(config, submission));
+        permit.send(self.registered_message(config, submission, dimensions));
     }
 
     fn registered_message(
         &self,
         config: EmbeddingJobConfig,
         submission: EmbeddingSubmission,
+        dimensions: Option<usize>,
     ) -> WorkerMessage {
         self.active_jobs.fetch_add(1, Ordering::AcqRel);
         WorkerMessage::SubmitRegistered {
             config,
             submission,
+            dimensions,
             activity: EmbeddingJobActivity(Arc::clone(&self.active_jobs)),
         }
     }
@@ -113,7 +157,7 @@ impl EmbeddingWorkerHandle {
                 slots,
                 storage.embeddable_document_count()?,
             )?;
-            permit.send(handle.registered_message(config, submission));
+            permit.send(handle.registered_message(config, submission, None));
             Ok(())
         })
         .await?
@@ -161,15 +205,17 @@ impl EmbeddingWorker {
                 WorkerMessage::SubmitRegistered {
                     config,
                     submission,
+                    dimensions,
                     activity,
                 } => {
                     let db_path = config.db_path.clone();
                     let attempt = submission.clone();
-                    let result =
-                        tokio::task::spawn_blocking(move || Self::process_job(&config, &attempt))
-                            .await
-                            .map_err(anyhow::Error::from)
-                            .flatten();
+                    let result = tokio::task::spawn_blocking(move || {
+                        Self::process_job(&config, &attempt, dimensions)
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .flatten();
                     if let Err(error) = result {
                         error!("Embedding job failed: {error}");
                         if let Ok(Some(storage)) = open_submission_db(&db_path, &submission) {
@@ -202,6 +248,7 @@ impl EmbeddingWorker {
     fn process_job(
         config: &EmbeddingJobConfig,
         submission: &EmbeddingSubmission,
+        dimensions: Option<usize>,
     ) -> anyhow::Result<()> {
         let job_ids = &submission.job_ids;
         let db_path_str = config.db_path.to_string_lossy().to_string();
@@ -209,37 +256,9 @@ impl EmbeddingWorker {
 
         info!("Starting embedding job for {}", db_path_str);
 
-        // Determine which passes to run
-        let is_semantic_model = |m: &str| {
-            !matches!(
-                m.to_ascii_lowercase().as_str(),
-                "hash" | "fnv1a" | "fnv1a-384" | "hash-fnv1a-384"
-            )
-        };
-        let passes: Vec<(&str, String, bool)> = if config.two_tier {
-            let fast = config
-                .fast_model
-                .clone()
-                .unwrap_or_else(|| "hash-fnv1a-384".to_string());
-            let quality = config
-                .quality_model
-                .clone()
-                .unwrap_or_else(|| "all-MiniLM-L6-v2".to_string());
-            let fast_sem = is_semantic_model(&fast);
-            let qual_sem = is_semantic_model(&quality);
-            vec![("fast", fast, fast_sem), ("quality", quality, qual_sem)]
-        } else {
-            let model = config
-                .quality_model
-                .clone()
-                .or_else(|| config.fast_model.clone())
-                .unwrap_or_else(|| "hash-fnv1a-384".to_string());
-            let use_sem = is_semantic_model(&model);
-            vec![("default", model, use_sem)]
-        };
-
+        let passes = config.passes();
         anyhow::ensure!(job_ids.len() == passes.len(), "Missing embedding pass IDs");
-        for ((model_id, model_name, use_semantic), &job_id) in passes.into_iter().zip(job_ids) {
+        for ((model_id, model_name), &job_id) in passes.into_iter().zip(job_ids) {
             let Some(storage) = open_submission_db(&config.db_path, submission)? else {
                 return Ok(());
             };
@@ -267,7 +286,7 @@ impl EmbeddingWorker {
                 if !storage.embedding_job_is_running(job_id)? {
                     break;
                 }
-                match pass.generate_embeddings_with_progress_sync(&model_name, use_semantic) {
+                match pass.generate_embeddings_with_progress_sync(model_name, dimensions) {
                     Err(err) if !retry && err.is::<EmbeddingSourceChanged>() => continue,
                     result => {
                         result?;
@@ -316,12 +335,11 @@ impl EmbeddingPass<'_> {
     fn generate_embeddings_with_progress_sync(
         &self,
         model_name: &str,
-        use_semantic: bool,
+        dimensions: Option<usize>,
     ) -> anyhow::Result<()> {
         use crate::canonicalize::canonicalize_for_embedding;
         use crate::embedder::Embedder;
-        use crate::hash_embedder::HashEmbedder;
-        use crate::model_registry::{EmbedderConfig as RegistryConfig, ModelRegistry};
+        use crate::model_registry::ModelRegistry;
         use std::collections::{HashMap, HashSet};
 
         type EmbedRecord = (String, String, Vec<f32>, Option<[u8; 32]>);
@@ -340,33 +358,20 @@ impl EmbeddingPass<'_> {
             return self.publish_index(stage, model_name);
         }
 
-        // Create the embedder
-        let registry = ModelRegistry::new();
-        let mut cfg = RegistryConfig::new(model_name);
-        cfg.show_progress = false;
-        let embedder_box: Box<dyn Embedder> = if use_semantic {
-            registry.embedder(&cfg)?
-        } else {
-            // Try to get the model from registry, fall back to hash embedder
-            match registry.embedder(&cfg) {
-                Ok(e) => e,
-                Err(_) => Box::new(HashEmbedder::default()),
-            }
-        };
-        let embedder: &dyn Embedder = embedder_box.as_ref();
-        let store_batch_size = if embedder.is_semantic() { 50 } else { 100 };
-
-        let staged_storage = stage.storage();
-
         let embed_cfg = crate::EmbeddingConfig {
             show_progress: false,
-            use_semantic,
+            use_semantic: ModelRegistry::canonical_name(model_name)
+                != Some(crate::model_registry::EMBEDDER_HASH_FNV1A_384),
             model: Some(model_name.to_string()),
-            dimensions: None,
+            dimensions,
             two_tier: false,
             fast_model: None,
             quality_model: None,
         };
+        let embedder_box = crate::indexing_embedder(&embed_cfg)?;
+        let embedder: &dyn Embedder = embedder_box.as_ref();
+        let store_batch_size = if embedder.is_semantic() { 50 } else { 100 };
+        let staged_storage = stage.storage();
         let target_model_name = crate::target_embedding_model_name(&embed_cfg);
         let model_matches_existing =
             crate::stored_model_matches_target(staged_storage, model_id, &embed_cfg, embedder)?;
@@ -570,6 +575,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn background_reindex_replaces_vectors_with_the_requested_width() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("archive.db");
+        let mut storage = Storage::open(&db)?;
+        storage.store_likes(&[crate::model::Like {
+            tweet_id: "42".into(),
+            full_text: Some("semantic retrieval".into()),
+            expanded_url: None,
+        }])?;
+        let mut config = EmbeddingJobConfig {
+            db_path: db.clone(),
+            index_path: dir.path().join("index"),
+            two_tier: true,
+            fast_model: Some("hash".into()),
+            quality_model: Some("hash".into()),
+        };
+        let slots = ["fast", "quality"];
+        for dimensions in [None, Some(128), Some(256)] {
+            let jobs = storage.submit_embedding_jobs(&db.to_string_lossy(), &slots, 1)?;
+            EmbeddingWorker::process_job(&config, &jobs, dimensions)?;
+            for slot in slots {
+                let expected = dimensions.unwrap_or(crate::hash_embedder::DEFAULT_DIMENSION);
+                assert_eq!(storage.sample_embedding(slot)?.unwrap().len(), expected);
+                let index = crate::vector::VectorIndex::load_named(
+                    &config.index_path,
+                    crate::vector::vector_index_filename(slot)?,
+                )?
+                .unwrap();
+                assert_eq!(index.dimension(), expected);
+            }
+        }
+        config.quality_model = Some("all-MiniLM-L6-v2".into());
+        assert!(config.validate_dimensions(128).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn test_worker_handle_clone() {
         let (_worker, handle) = EmbeddingWorker::new();
         let _handle2 = handle;
@@ -614,6 +656,7 @@ mod tests {
                     quality_model: None,
                 },
                 &submitted,
+                None,
             )?;
             assert_eq!(
                 storage.primary_embedding_model_id()?,
@@ -677,7 +720,7 @@ mod tests {
                 quality_model: Some("hash".to_string()),
             };
             let submitted = storage.submit_embedding_jobs(&db_path.to_string_lossy(), slots, 2)?;
-            EmbeddingWorker::process_job(&config, &submitted)?;
+            EmbeddingWorker::process_job(&config, &submitted, None)?;
             for job_id in submitted.job_ids {
                 let job = storage.get_embedding_job(job_id)?.unwrap();
                 assert_eq!(job.status, EmbeddingJobStatus::Completed);
@@ -792,7 +835,7 @@ mod tests {
         );
         assert!(!config.index_path.exists());
 
-        EmbeddingWorker::process_job(&config, &new)?;
+        EmbeddingWorker::process_job(&config, &new, None)?;
         let finished = replacement.get_embedding_job(old_id)?.unwrap();
         assert_eq!(
             finished.status,
@@ -861,7 +904,7 @@ mod tests {
             fast_model: None,
             quality_model: None,
         };
-        EmbeddingWorker::process_job(&config, &ids)?;
+        EmbeddingWorker::process_job(&config, &ids, None)?;
         assert_eq!(storage.primary_embedding_model_id()?, "quality");
         assert_eq!(storage.embedding_count_for_model("quality")?, 0);
         Ok(())

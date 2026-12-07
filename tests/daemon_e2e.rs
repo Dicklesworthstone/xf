@@ -1379,12 +1379,21 @@ async fn daemon_submit_embeds_existing_database() -> anyhow::Result<()> {
     let output = Command::new(find_xf_binary()?)
         .env("XF_DAEMON_SOCK", &daemon.socket_path)
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
-        .env_remove("XF_DIMS")
+        .env("XF_DIMS", "256")
         .arg("--db")
         .arg(&db)
         .arg("--index")
         .arg(&index)
-        .args(["daemon", "submit", "--model", "hash", "--format", "json"])
+        .args([
+            "daemon",
+            "submit",
+            "--model",
+            "hash",
+            "--dimensions",
+            "128",
+            "--format",
+            "json",
+        ])
         .output()?;
     assert!(
         output.status.success(),
@@ -1406,7 +1415,13 @@ async fn daemon_submit_embeds_existing_database() -> anyhow::Result<()> {
     })
     .await??;
     assert_eq!(storage.embedding_count_for_model("default")?, 1);
-    assert!(index.join(xf::vector::VECTOR_INDEX_FILENAME).exists());
+    assert_eq!(storage.sample_embedding("default")?.unwrap().len(), 128);
+    assert_eq!(
+        xf::vector::VectorIndex::load_named(&index, xf::vector::VECTOR_INDEX_FILENAME)?
+            .unwrap()
+            .dimension(),
+        128
+    );
     Ok(())
 }
 

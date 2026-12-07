@@ -669,7 +669,7 @@ async fn handle_connection(
     // Acquire in-flight guard
     let Some(_guard) = InFlightGuard::acquire(&state).await else {
         let response = Response::error(error_codes::OVERLOADED, "server overloaded");
-        send_response(&mut stream, 0, &response).await?;
+        send_response(&mut stream, 0, PROTOCOL_VERSION, &response).await?;
         return Ok(());
     };
 
@@ -699,7 +699,10 @@ async fn handle_connection(
     let envelope: Envelope = rmp_serde::from_slice(&buf)?;
 
     // Validate protocol version
-    if envelope.version != PROTOCOL_VERSION {
+    if !matches!(
+        envelope.version,
+        PROTOCOL_VERSION | super::protocol::DIMENSIONED_JOB_VERSION
+    ) {
         let response = Response::error(
             error_codes::VERSION_MISMATCH,
             format!(
@@ -707,7 +710,7 @@ async fn handle_connection(
                 envelope.version
             ),
         );
-        send_response(&mut stream, envelope.id, &response).await?;
+        send_response(&mut stream, envelope.id, PROTOCOL_VERSION, &response).await?;
         return Ok(());
     }
 
@@ -715,7 +718,7 @@ async fn handle_connection(
     let request: Request = rmp_serde::from_slice(&envelope.payload)?;
     let response = handle_request(request, &state).await;
 
-    let sent = send_response(&mut stream, envelope.id, &response).await;
+    let sent = send_response(&mut stream, envelope.id, envelope.version, &response).await;
     if matches!(response, Response::Shutdown { ok: true }) {
         // Wake the accept loop after attempting the acknowledgement, including
         // when the requesting client disconnected before reading the reply.
@@ -730,9 +733,11 @@ async fn handle_connection(
 async fn send_response(
     stream: &mut UnixStream,
     request_id: u64,
+    version: u8,
     response: &Response,
 ) -> anyhow::Result<()> {
-    let envelope = Envelope::from_response(request_id, response)?;
+    let mut envelope = Envelope::from_response(request_id, response)?;
+    envelope.version = version;
     let bytes = rmp_serde::to_vec(&envelope)?;
     let len = u32::try_from(bytes.len())?;
     tokio::time::timeout(CONNECTION_IO_TIMEOUT, async {
@@ -767,6 +772,81 @@ fn models_for_inference(state: &Arc<Mutex<DaemonState>>) -> Arc<ModelManager> {
     };
     pressure.evict_idle(&models);
     models
+}
+
+async fn submit_embedding_job(
+    state: &Arc<Mutex<DaemonState>>,
+    config: EmbeddingJobConfig,
+    dimensions: Option<usize>,
+) -> Response {
+    if let Some(width) = dimensions
+        && let Err(error) = config.validate_dimensions(width)
+    {
+        return Response::error(error_codes::INVALID_REQUEST, error.to_string());
+    }
+    let handle = {
+        let mut s = state.lock().await;
+        s.touch();
+        s.worker_handle.clone()
+    };
+    let Some(handle) = handle else {
+        return Response::error(error_codes::INTERNAL, "Embedding worker not available");
+    };
+
+    let db_path = &config.db_path;
+    let storage = match crate::storage::Storage::open_existing(db_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return Response::error(
+                error_codes::DB_NOT_FOUND,
+                format!("Failed to open database: {e}"),
+            );
+        }
+    };
+    let doc_count = match storage.embeddable_document_count() {
+        Ok(count) => count,
+        Err(e) => {
+            return Response::error(
+                error_codes::INTERNAL,
+                format!("Failed to count documents: {e}"),
+            );
+        }
+    };
+
+    // A full or stopped worker must leave the current submission intact.
+    let permit = match handle.try_reserve_submission() {
+        Ok(permit) => permit,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+            return Response::error(error_codes::OVERLOADED, "Embedding queue is full");
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+            return Response::error(error_codes::JOB_ERROR, "Embedding worker stopped");
+        }
+    };
+    let slots: &[&str] = if config.two_tier {
+        &["fast", "quality"]
+    } else {
+        &["default"]
+    };
+    let submission =
+        match storage.submit_embedding_jobs(&db_path.to_string_lossy(), slots, doc_count) {
+            Ok(ids) => ids,
+            Err(e) => {
+                return Response::error(
+                    error_codes::JOB_ERROR,
+                    format!("Failed to register embedding jobs: {e}"),
+                );
+            }
+        };
+    let Some(&job_id) = submission.job_ids.last() else {
+        return Response::error(error_codes::INTERNAL, "Missing registered embedding job");
+    };
+    handle.enqueue_reserved(permit, config, submission, dimensions);
+
+    Response::JobSubmitted {
+        job_id,
+        estimated_docs: doc_count,
+    }
 }
 
 /// Handle a decoded request.
@@ -892,76 +972,21 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
             fast_model,
             quality_model,
         } => {
-            let handle = {
-                let mut s = state.lock().await;
-                s.touch();
-                s.worker_handle.clone()
-            };
-            let Some(handle) = handle else {
-                return Response::error(error_codes::INTERNAL, "Embedding worker not available");
-            };
-
-            let db_path = PathBuf::from(db_path);
-            let storage = match crate::storage::Storage::open_existing(&db_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    return Response::error(
-                        error_codes::DB_NOT_FOUND,
-                        format!("Failed to open database: {e}"),
-                    );
-                }
-            };
-            let doc_count = match storage.embeddable_document_count() {
-                Ok(count) => count,
-                Err(e) => {
-                    return Response::error(
-                        error_codes::INTERNAL,
-                        format!("Failed to count documents: {e}"),
-                    );
-                }
-            };
-
-            // A full or stopped worker must leave the current submission intact.
-            let permit = match handle.try_reserve_submission() {
-                Ok(permit) => permit,
-                Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
-                    return Response::error(error_codes::OVERLOADED, "Embedding queue is full");
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
-                    return Response::error(error_codes::JOB_ERROR, "Embedding worker stopped");
-                }
-            };
-            let slots: &[&str] = if two_tier {
-                &["fast", "quality"]
-            } else {
-                &["default"]
-            };
-            let submission =
-                match storage.submit_embedding_jobs(&db_path.to_string_lossy(), slots, doc_count) {
-                    Ok(ids) => ids,
-                    Err(e) => {
-                        return Response::error(
-                            error_codes::JOB_ERROR,
-                            format!("Failed to register embedding jobs: {e}"),
-                        );
-                    }
-                };
-            let Some(&job_id) = submission.job_ids.last() else {
-                return Response::error(error_codes::INTERNAL, "Missing registered embedding job");
-            };
-            let config = EmbeddingJobConfig {
-                db_path,
-                index_path: index_path.into(),
-                two_tier,
-                fast_model,
-                quality_model,
-            };
-            handle.enqueue_reserved(permit, config, submission);
-
-            Response::JobSubmitted {
-                job_id,
-                estimated_docs: doc_count,
-            }
+            submit_embedding_job(
+                state,
+                EmbeddingJobConfig {
+                    db_path: db_path.into(),
+                    index_path: index_path.into(),
+                    two_tier,
+                    fast_model,
+                    quality_model,
+                },
+                None,
+            )
+            .await
+        }
+        Request::SubmitEmbeddingJobWithDimensions { job, dimensions } => {
+            submit_embedding_job(state, job, Some(dimensions)).await
         }
 
         Request::EmbeddingJobStatus { db_path } => {
@@ -1546,6 +1571,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incompatible_quality_dimensions_leave_previous_jobs_running() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("archive.db");
+        let storage = crate::storage::Storage::open(&db)?;
+        let old = storage.upsert_embedding_job(&db.to_string_lossy(), "fast", 1)?;
+        storage.start_embedding_job(old)?;
+        let (_worker, handle) = EmbeddingWorker::new();
+        let state = Arc::new(Mutex::new(DaemonState::new(1)));
+        state.lock().await.worker_handle = Some(handle);
+        let request = Request::SubmitEmbeddingJobWithDimensions {
+            job: EmbeddingJobConfig {
+                db_path: db,
+                index_path: dir.path().join("index"),
+                two_tier: true,
+                fast_model: Some("hash".into()),
+                quality_model: Some("all-MiniLM-L6-v2".into()),
+            },
+            dimensions: 128,
+        };
+        assert!(matches!(handle_request(request, &state).await,
+            Response::Error {code: error_codes::INVALID_REQUEST, message} if message.contains("quality")));
+        assert!(storage.embedding_job_is_running(old)?);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn full_queue_preserves_the_current_submission() -> anyhow::Result<()> {
         use crate::storage::Storage;
 
@@ -1700,7 +1751,12 @@ mod tests {
         let submission = storage
             .submit_embedding_jobs("archive.db", &["default"], 0)
             .unwrap();
-        handle.enqueue_reserved(handle.try_reserve_submission().unwrap(), config, submission);
+        handle.enqueue_reserved(
+            handle.try_reserve_submission().unwrap(),
+            config,
+            submission,
+            None,
+        );
         assert_eq!(state.remaining_idle_time(timeout), Some(timeout));
         drop(worker);
         assert_eq!(state.remaining_idle_time(timeout), None);
