@@ -491,6 +491,8 @@ pub struct ReplSession {
     index_path: Option<PathBuf>,
     vector_index: Option<crate::vector::VectorIndex>,
     embedder: Option<crate::embedder_resolution::QueryInference>,
+    query_model: Option<String>,
+    query_dimensions: Option<usize>,
     prefer_daemon: bool,
     fuzzy: bool,
     semantic_identity: Option<(String, Option<String>)>,
@@ -1033,6 +1035,8 @@ pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConf
         index_path: repl_config.index_path,
         vector_index: None,
         embedder: None,
+        query_model: config.semantic.model,
+        query_dimensions: config.semantic.dimensions,
         prefer_daemon: config.semantic.daemon,
         fuzzy: config.search.fuzzy,
         semantic_identity: None,
@@ -1500,7 +1504,15 @@ impl ReplSession {
 
     fn ensure_semantic_resources(&mut self) -> Result<()> {
         let model_id = self.storage.primary_embedding_model_id()?;
-        self.ensure_semantic_resources_for_slot(&model_id, None)
+        // A two-tier query with no tier indexes uses the shared model only
+        // when the primary slot has no recorded model. Single-pass searches
+        // use the shared setting as an explicit model selection.
+        let configured = if self.search_mode == SearchMode::TwoTier {
+            None
+        } else {
+            self.query_model.clone()
+        };
+        self.ensure_semantic_resources_for_slot(&model_id, configured.as_deref())
     }
 
     fn ensure_semantic_resources_for_slot(
@@ -1512,12 +1524,10 @@ impl ReplSession {
             model_id.to_string(),
             self.storage.get_embedding_generation(model_id)?,
         );
-        if self.vector_index.is_none()
-            || self.embedder.is_none()
-            || self.semantic_identity.as_ref() != Some(&identity)
-        {
-            let (model_id, _) = &identity;
-            let loaded = if let Some(ref index_path) = self.index_path {
+        let reload =
+            self.vector_index.is_none() || self.semantic_identity.as_ref() != Some(&identity);
+        let loaded = if reload {
+            Some(if let Some(ref index_path) = self.index_path {
                 crate::vector::VectorIndex::load_from_file_or_storage_for_model(
                     index_path,
                     &self.storage,
@@ -1525,25 +1535,46 @@ impl ReplSession {
                 )?
             } else {
                 crate::vector::VectorIndex::load_from_storage_for_model(&self.storage, model_id)?
-            };
-            let config = crate::embedder_resolution::tier_query_config(
-                &self.storage,
-                model_id,
-                configured_model,
-                None,
-                loaded.dimension(),
-            )?;
-            anyhow::ensure!(
-                self.storage.get_embedding_generation(model_id)? == identity.1,
-                "Embeddings changed while loading; retry the search"
-            );
+            })
+        } else {
+            None
+        };
+        let dimension = loaded
+            .as_ref()
+            .or(self.vector_index.as_ref())
+            .context("Vector index unavailable")?
+            .dimension();
+        anyhow::ensure!(
+            self.query_dimensions
+                .is_none_or(|requested| requested == dimension),
+            "Requested dimensions do not match the {model_id} index dimension ({dimension})"
+        );
+        // A slot can be primary in one mode and fast in another. Its vectors
+        // remain reusable, but the requested model must still match the index.
+        let config = crate::embedder_resolution::tier_query_config(
+            &self.storage,
+            model_id,
+            configured_model,
+            self.query_model.as_deref(),
+            dimension,
+        )?;
+        anyhow::ensure!(
+            self.storage.get_embedding_generation(model_id)? == identity.1,
+            "Embeddings changed while loading; retry the search"
+        );
+        if reload
+            || self
+                .embedder
+                .as_ref()
+                .is_none_or(|model| !model.has_config(&config))
+        {
             debug!(model_id, embedder = %config.model, "Resolved REPL query embedder");
-            // Publish the cached vectors and their query model as one pair.
-            self.vector_index = Some(loaded);
             self.embedder = Some(crate::embedder_resolution::QueryInference::new(config));
+        }
+        if let Some(index) = loaded {
+            self.vector_index = Some(index);
             self.semantic_identity = Some(identity);
         }
-
         Ok(())
     }
 
@@ -1741,8 +1772,8 @@ impl ReplSession {
                 index_path: self.index_path.clone(),
                 query: canonical_query,
                 model: self.two_tier_config.quality_model.clone(),
-                shared_model: None,
-                dimensions: None,
+                shared_model: self.query_model.clone(),
+                dimensions: self.query_dimensions,
                 doc_types: type_strs,
                 candidates,
                 prefer_daemon: self.prefer_daemon,
@@ -4160,6 +4191,8 @@ mod tests {
             index_path: None,
             vector_index: None,
             embedder: None,
+            query_model: None,
+            query_dimensions: None,
             prefer_daemon: false,
             fuzzy: false,
             semantic_identity: None,
@@ -4350,6 +4383,8 @@ mod tests {
             index_path: None,
             vector_index: None,
             embedder: None,
+            query_model: None,
+            query_dimensions: None,
             prefer_daemon: false,
             fuzzy: false,
             semantic_identity: None,
@@ -4583,6 +4618,53 @@ mod tests {
             session.last_results[0].result_type,
             crate::SearchResultType::Like
         );
+        assert_eq!(session.history_entries.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn shell_revalidates_model_selection_when_fast_vectors_are_cached_as_primary() -> Result<()> {
+        let (_temp, mut session) = two_tier_test_session()?;
+        session.storage.set_primary_embedding_model_id("fast")?;
+        session.query_model = Some("hash".into());
+        session.search_mode = SearchMode::Semantic;
+        session.run_search("vectorneedle")?;
+        let primary = result_keys(&session.last_results);
+
+        // Switching modes uses a different model setting for the same slot.
+        // A warm vector cache must behave exactly like a cold one.
+        session.search_mode = SearchMode::TwoTier;
+        session.two_tier_config.blend_factor = 0.0;
+        session.two_tier_config.fast_model = Some("all-MiniLM-L6-v2".into());
+        let error = session.run_search("vectorneedle").unwrap_err();
+        assert!(format!("{error:#}").contains("differs from the fast index model"));
+        assert_eq!(result_keys(&session.last_results), primary);
+
+        // Recorded tier models take precedence over the shared fallback. For
+        // single-pass semantic search the shared selection must match instead.
+        session.two_tier_config.fast_model = None;
+        session.query_model = Some("all-MiniLM-L6-v2".into());
+        session.run_search("vectorneedle")?;
+        assert_eq!(session.last_results[0].id, "fast-doc");
+        session.search_mode = SearchMode::Semantic;
+        let error = session.run_search("vectorneedle").unwrap_err();
+        assert!(format!("{error:#}").contains("differs from the fast index model"));
+        Ok(())
+    }
+
+    #[test]
+    fn shell_enforces_configured_dimensions_on_cached_fast_and_quality_tiers() -> Result<()> {
+        let (_temp, mut session) = two_tier_test_session()?;
+        session.run_search("vectorneedle")?;
+        let snapshot = result_keys(&session.last_results);
+        session.query_dimensions = Some(128);
+        for (blend, tier) in [(0.0, "fast"), (1.0, "quality")] {
+            session.two_tier_config.blend_factor = blend;
+            let error = session.run_search("vectorneedle").unwrap_err();
+            let expected = format!("do not match the {tier} index dimension");
+            assert!(format!("{error:#}").contains(&expected));
+            assert_eq!(result_keys(&session.last_results), snapshot);
+        }
         assert_eq!(session.history_entries.len(), 1);
         Ok(())
     }
@@ -5684,6 +5766,8 @@ mod tests {
             index_path: None,
             vector_index: None,
             embedder: None,
+            query_model: None,
+            query_dimensions: None,
             prefer_daemon: false,
             fuzzy: false,
             semantic_identity: None,

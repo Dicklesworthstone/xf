@@ -53,7 +53,7 @@ impl QueryInference {
         }
     }
 
-    fn has_config(&self, config: &EmbedderConfig) -> bool {
+    pub(crate) fn has_config(&self, config: &EmbedderConfig) -> bool {
         self.config.model == config.model
             && self.config.dimensions == config.dimensions
             && self.config.cache_dir == config.cache_dir
