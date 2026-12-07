@@ -495,6 +495,7 @@ pub struct ReplSession {
     query_dimensions: Option<usize>,
     prefer_daemon: bool,
     fuzzy: bool,
+    min_score: f32,
     semantic_identity: Option<(String, Option<String>)>,
     two_tier_config: crate::config::TwoTierConfig,
     quality_refiner: crate::quality_deadline::QualityRefiner,
@@ -1039,6 +1040,7 @@ pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConf
         query_dimensions: config.semantic.dimensions,
         prefer_daemon: config.semantic.daemon,
         fuzzy: config.search.fuzzy,
+        min_score: config.search.min_score,
         semantic_identity: None,
         two_tier_config: config.semantic.two_tier,
         quality_refiner: crate::quality_deadline::QualityRefiner::default(),
@@ -1421,7 +1423,7 @@ impl ReplSession {
             SearchMode::Semantic => Vec::new(),
         };
 
-        let results = match self.search_mode {
+        let mut results = match self.search_mode {
             SearchMode::Lexical => lexical_results,
             SearchMode::Semantic | SearchMode::Hybrid => self.execute_semantic_or_hybrid(
                 query,
@@ -1444,6 +1446,9 @@ impl ReplSession {
             "Archive changed during the search; retry with the current archive"
         );
 
+        if self.min_score > 0.0 {
+            results.retain(|row| row.score >= self.min_score);
+        }
         let count = results.len();
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         self.history_entries.push(HistoryEntry {
@@ -1740,19 +1745,24 @@ impl ReplSession {
                 Err(error) => return Err(error.context("Fast query embedding failed")),
             }
         }
-        let initial_page = crate::hybrid::fuse_and_hydrate(
-            Cow::Borrowed(&lexical_results),
-            &fast_hits,
-            self.page_size,
-            |lookups| self.hydrate_search_results(lookups, index_current),
-        )?;
-        let can_fall_back = fast_generation.is_some() && !initial_page.is_empty();
+        let initial_page = if blend > 0.0 && quality_count > 0 && fast_generation.is_some() {
+            crate::hybrid::fused_preview(
+                &lexical_results,
+                &fast_hits,
+                self.page_size,
+                self.min_score,
+                |lookups| self.hydrate_search_results(lookups, index_current),
+            )?
+        } else {
+            Vec::new()
+        };
+        let can_fall_back = !initial_page.is_empty();
         let mut used_quality_generation = None;
         let semantic_hits = if blend <= 0.0 {
             fast_hits
         } else if quality_count == 0 {
             anyhow::ensure!(
-                can_fall_back,
+                fast_generation.is_some(),
                 "No usable fast results or quality embeddings found"
             );
             eprintln!("Quality embeddings unavailable; keeping fast results.");
@@ -4195,6 +4205,7 @@ mod tests {
             query_dimensions: None,
             prefer_daemon: false,
             fuzzy: false,
+            min_score: 0.0,
             semantic_identity: None,
             two_tier_config: crate::config::TwoTierConfig::default(),
             quality_refiner: crate::quality_deadline::QualityRefiner::default(),
@@ -4387,6 +4398,7 @@ mod tests {
             query_dimensions: None,
             prefer_daemon: false,
             fuzzy: false,
+            min_score: 0.0,
             semantic_identity: None,
             two_tier_config: crate::config::TwoTierConfig::default(),
             quality_refiner: crate::quality_deadline::QualityRefiner::default(),
@@ -4732,6 +4744,47 @@ mod tests {
         assert_eq!(serde_json::to_value(&session.last_results)?, snapshot);
         assert_eq!(session.history_entries.len(), 1);
         assert_eq!(session.last_selected, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn shell_score_cutoff_requires_quality_when_no_fast_rows_qualify() -> Result<()> {
+        use crate::embedder::Embedder;
+        let (_temp, mut session) = two_tier_test_session()?;
+        let doc = sample_stats_tweet(
+            "both-lanes",
+            "2025-01-01T00:00:00Z",
+            "vectorneedle",
+            0,
+            0,
+            &[],
+            &[],
+        );
+        session.storage.store_tweets(&[doc])?;
+        let query = crate::hash_embedder::HashEmbedder::default().embed_query("vectorneedle")?;
+        session
+            .storage
+            .store_embedding_with_model("both-lanes", "tweet", &query, None, "quality")?;
+        // Single-lane RRF contributions are below this threshold. Only the
+        // quality tier overlaps the lexical result, so quality must run.
+        session.min_score = 0.025;
+        session.two_tier_config.quality_timeout_ms = 0;
+        session.run_search_with_initial("vectorneedle", |_| {
+            anyhow::bail!("No eligible fast page")
+        })?;
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(session.last_results[0].id, "both-lanes");
+        assert!(session.last_results[0].score >= session.min_score);
+        assert_eq!(session.history_entries.last().unwrap().result_count, 1);
+        let mut bytes = Vec::new();
+        session.write_export(ExportFormat::Json, &mut bytes)?;
+        let exported: Vec<SearchResult> = serde_json::from_slice(&bytes)?;
+        assert_eq!(result_keys(&exported), result_keys(&session.last_results));
+
+        session.two_tier_config.blend_factor = 0.0;
+        session.run_search("vectorneedle")?;
+        assert!(session.last_results.is_empty());
+        assert_eq!(session.next_offset, 0);
         Ok(())
     }
 
@@ -5770,6 +5823,7 @@ mod tests {
             query_dimensions: None,
             prefer_daemon: false,
             fuzzy: false,
+            min_score: 0.0,
             semantic_identity: None,
             two_tier_config: crate::config::TwoTierConfig::default(),
             quality_refiner: crate::quality_deadline::QualityRefiner::default(),

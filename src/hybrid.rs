@@ -264,26 +264,7 @@ pub fn fuse_and_hydrate(
 ) -> anyhow::Result<Vec<SearchResult>> {
     let (ranked, fetched) = {
         let fused = rrf_fuse(lexical.as_ref(), semantic, limit, 0);
-        let lookups: Vec<_> = fused
-            .iter()
-            .filter(|hit| hit.lexical_rank.is_none())
-            .map(|hit| {
-                if hit.doc_type.is_empty() {
-                    crate::search::DocLookup::new(hit.doc_id)
-                } else {
-                    crate::search::DocLookup::with_type(hit.doc_id, hit.doc_type)
-                }
-            })
-            .collect();
-        let mut fetched = Vec::with_capacity(lookups.len());
-        for batch in lookups.chunks(256) {
-            let rows = hydrate(batch)?;
-            anyhow::ensure!(
-                rows.len() == batch.len(),
-                "Incomplete document hydration during search"
-            );
-            fetched.extend(rows);
-        }
+        let fetched = hydrate_vector_hits(&fused, &mut hydrate)?;
         let ranked: Vec<_> = fused
             .into_iter()
             .map(|hit| (hit.lexical_rank, hit.score))
@@ -312,6 +293,84 @@ pub fn fuse_and_hydrate(
         }
     }
     Ok(results)
+}
+
+fn hydrate_vector_hits(
+    fused: &[FusedHit<'_>],
+    hydrate: &mut impl FnMut(
+        &[crate::search::DocLookup<'_>],
+    ) -> anyhow::Result<Vec<Option<SearchResult>>>,
+) -> anyhow::Result<Vec<Option<SearchResult>>> {
+    let lookups: Vec<_> = fused
+        .iter()
+        .filter(|hit| hit.lexical_rank.is_none())
+        .map(|hit| {
+            if hit.doc_type.is_empty() {
+                crate::search::DocLookup::new(hit.doc_id)
+            } else {
+                crate::search::DocLookup::with_type(hit.doc_id, hit.doc_type)
+            }
+        })
+        .collect();
+    let mut fetched = Vec::with_capacity(lookups.len());
+    for batch in lookups.chunks(256) {
+        let rows = hydrate(batch)?;
+        anyhow::ensure!(
+            rows.len() == batch.len(),
+            "Incomplete document hydration during search"
+        );
+        fetched.extend(rows);
+    }
+    Ok(fetched)
+}
+
+/// Fill a fast preview from the ranked hits that pass the configured cutoff
+/// and still have an archived document. Keep the lexical row's highlights.
+pub(crate) fn fused_preview(
+    lexical: &[SearchResult],
+    semantic: &[VectorSearchResult],
+    page_size: usize,
+    min_score: f32,
+    mut hydrate: impl FnMut(
+        &[crate::search::DocLookup<'_>],
+    ) -> anyhow::Result<Vec<Option<SearchResult>>>,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let fused = rrf_fuse(
+        lexical,
+        semantic,
+        lexical.len().saturating_add(semantic.len()),
+        0,
+    );
+    let eligible = if min_score > 0.0 {
+        &fused[..fused.partition_point(|hit| hit.score >= min_score)]
+    } else {
+        &fused[..]
+    };
+    let mut remaining = eligible;
+    let mut page = Vec::with_capacity(page_size.min(remaining.len()));
+    // Usually one read suffices. If some hits have lost their source, fetch
+    // further ranks in batches without repeating fusion or cloning every row.
+    let mut batch_size = page_size.min(256);
+    while page.len() < page_size && !remaining.is_empty() {
+        let (batch, rest) = remaining.split_at(batch_size.min(remaining.len()));
+        remaining = rest;
+        let mut fetched = hydrate_vector_hits(batch, &mut hydrate)?.into_iter();
+        for hit in batch {
+            let row = hit.lexical_rank.map_or_else(
+                || fetched.next().flatten(),
+                |rank| lexical.get(rank).cloned(),
+            );
+            if let Some(mut row) = row {
+                row.score = hit.score;
+                page.push(row);
+                if page.len() == page_size {
+                    break;
+                }
+            }
+        }
+        batch_size = (page_size - page.len()).clamp(32, 256);
+    }
+    Ok(page)
 }
 
 /// Calculate the number of candidates to fetch for hybrid search.
@@ -669,6 +728,42 @@ mod tests {
             doc_type: intern_doc_type(doc_type),
             score,
         }
+    }
+
+    #[test]
+    fn fast_preview_backfills_missing_rows_and_honors_the_inclusive_cutoff() -> anyhow::Result<()> {
+        let semantic: Vec<_> = (0..70)
+            .map(|i| make_semantic_hit(&format!("doc-{i:02}"), 1.0, "tweet"))
+            .collect();
+        let cutoff = rrf_fuse(&[], &semantic, 41, 0)[40].score;
+        let mut requested = Vec::new();
+        let preview = fused_preview(&[], &semantic, 3, cutoff, |lookups| {
+            Ok(lookups
+                .iter()
+                .map(|lookup| {
+                    requested.push(lookup.id.to_string());
+                    (lookup.id >= "doc-38")
+                        .then(|| make_lexical_hit(lookup.id, 0.0, SearchResultType::Tweet))
+                })
+                .collect())
+        })?;
+        assert_eq!(
+            preview.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["doc-38", "doc-39", "doc-40"]
+        );
+        assert_eq!(preview[2].score, cutoff);
+        assert_eq!(
+            requested,
+            semantic[..41]
+                .iter()
+                .map(|hit| hit.doc_id.clone())
+                .collect::<Vec<_>>()
+        );
+        let empty = fused_preview(&[], &semantic, 3, 1.0, |_| {
+            anyhow::bail!("Below-cutoff rows must not be hydrated")
+        })?;
+        assert!(empty.is_empty());
+        Ok(())
     }
 
     #[test]

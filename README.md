@@ -659,7 +659,7 @@ Start the interactive REPL with history, tab completion, mode switching (`:mode`
 xf shell
 ```
 
-Switch to `:mode two-tier` to preview fast results while the quality tier refines the ranking. The shell reads `semantic.two_tier` settings at startup. Optional quality timeouts or failures retain the fast ranking. The preview is omitted from command pipelines and redirected output.
+Switch to `:mode two-tier` to preview fast results while the quality tier refines the ranking. The shell reads `semantic.two_tier` settings at startup. Optional quality timeouts or failures retain the fast ranking. The preview is omitted from command pipelines and redirected output. The shell applies the configured `search.min_score` to both the preview and the cached results used by `more`, `refine`, and `export`. If no fast result passes the cutoff, the shell waits for quality even with a zero optional-refinement budget.
 
 Refine the cached results by text, type, inclusive date bounds, or reply status. These filters use the same date and reply rules as `xf search`; undated likes and bookmarks are excluded when a date bound is supplied.
 
