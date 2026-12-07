@@ -873,6 +873,45 @@ mod search_inference {
     }
 
     #[test]
+    fn reranking_rechecks_only_the_embedding_slots_used_for_retrieval() -> anyhow::Result<()> {
+        for (flags, slot, change, expect_success) in [
+            (vec!["--mode", "semantic"], "default", "primary", false),
+            (vec!["--mode", "hybrid"], "default", "default", false),
+            (vec!["--fast-only"], "fast", "fast", false),
+            (vec!["--quality-only"], "quality", "quality", false),
+            (vec!["--fast-only"], "fast", "quality", true),
+            (vec!["--mode", "lexical"], "default", "default", true),
+        ] {
+            let dir = fixture(slot, "hash", 384)?;
+            let db_path = dir.path().join("archive.db");
+            let stub = respond_once_with(&dir, move |request| {
+                assert!(matches!(request, Request::Rerank { .. }));
+                let storage = Storage::open(&db_path)?;
+                if change == "primary" {
+                    storage.set_primary_embedding_model_id("fast")?;
+                } else {
+                    storage.set_embedding_model(change, "hash-fnv1a-384")?;
+                }
+                Ok(Some(Response::Scores { scores: vec![1.0] }))
+            })?;
+            let output = command(&dir)
+                .args(flags)
+                .args(["--reranker", "hash-reranker"])
+                .output()?;
+            let _ = stub.join().expect("daemon stub panicked")?;
+            if expect_success {
+                assert_eq!(result_ids(&output)?, ["42"]);
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(!output.status.success(), "{slot} / {change}");
+                assert!(stderr.contains("changed"), "{stderr}");
+                assert!(output.stdout.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn forced_daemon_reranking_rejects_invalid_scores() -> anyhow::Result<()> {
         for (scores, expected_error) in [
             (Vec::new(), "expected 1"),

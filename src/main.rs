@@ -2115,6 +2115,10 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
     };
     let search_timer = xf::perf::Timer::start(search_budget);
 
+    // Recheck the slots used by this ranking after all blocking work, including reranking.
+    let mut primary_used = vector_index.is_some();
+    let mut used_tiers = Vec::new();
+
     // Perform search based on mode
     let mut results = match effective_mode {
         SearchMode::Lexical => {
@@ -2436,12 +2440,18 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                             move || quality_query.run(),
                         )
                     };
-                    VECTOR_INDEX_CACHE.current_meta(&storage, fast)?;
+                    used_tiers.push(VECTOR_INDEX_CACHE.current_meta(&storage, fast)?);
                     match quality_result {
                         Ok(Some(mut quality_hits)) => {
                             anyhow::ensure!(
                                 storage.get_embedding_generation("quality")? == generation,
                                 "Quality embeddings changed during refinement; retry the search"
+                            );
+                            used_tiers.push(
+                                VECTOR_INDEX_CACHE
+                                    .quality_meta
+                                    .get()
+                                    .context("Missing quality index metadata")?,
                             );
                             hybrid::min_max_normalize(&mut fast_hits);
                             hybrid::min_max_normalize(&mut quality_hits);
@@ -2466,6 +2476,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     }
                 }
                 (Some(fast), false) => {
+                    used_tiers.push(VECTOR_INDEX_CACHE.current_meta(&storage, fast)?);
                     search_tier(fast, "fast", two_tier_cfg.fast_model.as_deref())?
                 }
                 (None, true) => {
@@ -2474,6 +2485,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     let quality = VECTOR_INDEX_CACHE
                         .load_quality(&storage, &index_path)?
                         .context("Quality vector index unavailable")?;
+                    used_tiers.push(VECTOR_INDEX_CACHE.current_meta(&storage, quality)?);
                     search_tier(quality, "quality", two_tier_cfg.quality_model.as_deref())?
                 }
                 (None, false) if blend <= 0.0 || blend >= 1.0 => {
@@ -2483,6 +2495,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     );
                 }
                 (None, false) => {
+                    primary_used = true;
                     let primary = load_vector_index_cached(&storage, &db_path, &index_path)?;
                     let model_id = primary_query_model_id(&storage)?;
                     search_tier(primary, &model_id, None)?
@@ -2617,6 +2630,19 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         results.truncate(effective_limit);
     }
 
+    if primary_used {
+        let meta = VECTOR_INDEX_CACHE
+            .meta()
+            .context("Missing primary vector cache metadata")?;
+        anyhow::ensure!(
+            storage.primary_embedding_model_id()? == meta.model_id,
+            "Primary embedding slot changed during search; retry the query"
+        );
+        meta.ensure_generation(&storage)?;
+    }
+    for meta in used_tiers {
+        meta.ensure_generation(&storage)?;
+    }
     anyhow::ensure!(
         storage.lexical_generation()? == source_generation,
         "Archive changed during search; retry the query"
