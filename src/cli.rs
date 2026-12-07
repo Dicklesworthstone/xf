@@ -256,9 +256,13 @@ pub struct SearchArgs {
     #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub conversation: Option<String>,
 
+    /// Search only DMs authored by this exact archived sender ID.
+    #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub sender: Option<String>,
+
     /// Show full conversation context for DM searches.
     ///
-    /// Requires --types dm. Displays all messages in matching conversations
+    /// Implies --types dm. Displays all messages in matching conversations
     /// with search hits highlighted. Works with text and JSON formats.
     #[arg(long, short = 'c')]
     pub context: bool,

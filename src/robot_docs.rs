@@ -375,6 +375,13 @@ fn commands() -> Vec<CommandDoc> {
                     required: false,
                 },
                 FlagDoc {
+                    name: "--sender".into(),
+                    short: None,
+                    description: "Restrict search to DMs authored by an exact archived sender ID".into(),
+                    default: None,
+                    required: false,
+                },
+                FlagDoc {
                     name: "--context".into(),
                     short: Some("-c".into()),
                     description: "Return full DM conversation context for matching messages".into(),

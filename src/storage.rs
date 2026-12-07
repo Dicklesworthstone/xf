@@ -2804,13 +2804,14 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn search_dms(&self, query: &str, limit: usize) -> Result<Vec<DirectMessage>> {
-        self.search_ranked_dms(query, None, limit)
+        self.search_ranked_dms(query, None, None, limit)
     }
 
     fn search_ranked_dms(
         &self,
         query: &str,
         conversation_id: Option<&str>,
+        sender_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<DirectMessage>> {
         let mut stmt = self.conn.prepare_cached(
@@ -2818,10 +2819,11 @@ impl Storage {
                     dm.created_at, dm.urls_json, dm.media_urls_json
              FROM fts_dms fts JOIN direct_messages dm ON dm.id = fts.dm_id
              WHERE fts.text MATCH ?1 AND (?2 IS NULL OR dm.conversation_id = ?2)
-             ORDER BY rank LIMIT ?3",
+               AND (?3 IS NULL OR dm.sender_id = ?3)
+             ORDER BY rank LIMIT ?4",
         )?;
         let rows = stmt.query_map(
-            params![query, conversation_id, limit_to_i64(limit)],
+            params![query, conversation_id, sender_id, limit_to_i64(limit)],
             DirectMessage::read,
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -2837,6 +2839,24 @@ impl Storage {
             .conn
             .prepare_cached("SELECT id FROM direct_messages WHERE conversation_id = ?")?;
         let rows = stmt.query_map([conversation_id], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Read message IDs authored by one sender, optionally within one conversation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the message IDs cannot be read.
+    pub fn sender_message_ids(
+        &self,
+        sender_id: &str,
+        conversation_id: Option<&str>,
+    ) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id FROM direct_messages
+             WHERE sender_id = ?1 AND (?2 IS NULL OR conversation_id = ?2)",
+        )?;
+        let rows = stmt.query_map(params![sender_id, conversation_id], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -2932,7 +2952,7 @@ impl Storage {
         doc_types: Option<&[crate::search::DocType]>,
         limit: usize,
     ) -> Result<Vec<crate::model::SearchResult>> {
-        self.search_fts_scoped(query, doc_types, None, limit)
+        self.search_fts_scoped(query, doc_types, None, None, limit)
     }
 
     /// Run a fallback query against the messages in one archived conversation.
@@ -2946,10 +2966,26 @@ impl Storage {
         conversation_id: &str,
         limit: usize,
     ) -> Result<Vec<crate::model::SearchResult>> {
+        self.search_filtered_dms_fts(query, Some(conversation_id), None, limit)
+    }
+
+    /// Search archived DMs with optional exact conversation and sender restrictions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query is unsupported or the database cannot be read.
+    pub fn search_filtered_dms_fts(
+        &self,
+        query: &str,
+        conversation_id: Option<&str>,
+        sender_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::model::SearchResult>> {
         self.search_fts_scoped(
             query,
             Some(&[crate::search::DocType::DirectMessage]),
-            Some(conversation_id),
+            conversation_id,
+            sender_id,
             limit,
         )
     }
@@ -2960,6 +2996,7 @@ impl Storage {
         query: &str,
         doc_types: Option<&[crate::search::DocType]>,
         conversation_id: Option<&str>,
+        sender_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<crate::model::SearchResult>> {
         use crate::model::{SearchResult, SearchResultType};
@@ -3063,21 +3100,30 @@ impl Storage {
         }
 
         if allows(DocType::DirectMessage) {
-            let dms = match (dm_query, conversation_id) {
-                (FtsQuery::All, Some(room)) => {
-                    let mut stmt = self.conn.prepare_cached(
+            let dms = match dm_query {
+                FtsQuery::All if conversation_id.is_none() && sender_id.is_none() => {
+                    self.get_all_dms(Some(limit))?
+                }
+                FtsQuery::All => {
+                    let predicate = match (conversation_id, sender_id) {
+                        (Some(_), Some(_)) => "conversation_id = ?1 AND sender_id = ?2",
+                        (Some(_), None) => "conversation_id = ?1",
+                        _ => "sender_id = ?2",
+                    };
+                    let mut stmt = self.conn.prepare_cached(&format!(
                         "SELECT id, conversation_id, sender_id, recipient_id, text,
                                 created_at, urls_json, media_urls_json FROM direct_messages
-                         WHERE conversation_id = ? ORDER BY created_at DESC, id ASC LIMIT ?",
+                         WHERE {predicate} ORDER BY created_at DESC, id ASC LIMIT ?3"
+                    ))?;
+                    let rows = stmt.query_map(
+                        params![conversation_id, sender_id, limit_to_i64(limit)],
+                        DirectMessage::read,
                     )?;
-                    let rows =
-                        stmt.query_map(params![room, limit_to_i64(limit)], DirectMessage::read)?;
                     rows.collect::<rusqlite::Result<Vec<_>>>()?
                 }
-                (FtsQuery::All, None) => self.get_all_dms(Some(limit))?,
-                (FtsQuery::Empty, _) => Vec::new(),
-                (FtsQuery::Text { expression, .. }, room) => {
-                    self.search_ranked_dms(&expression, room, limit)?
+                FtsQuery::Empty => Vec::new(),
+                FtsQuery::Text { expression, .. } => {
+                    self.search_ranked_dms(&expression, conversation_id, sender_id, limit)?
                 }
             };
             for (rank, dm) in dms.into_iter().enumerate() {

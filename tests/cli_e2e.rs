@@ -802,20 +802,28 @@ fn list_conversations_matches_archived_participants_before_the_limit() {
 #[test]
 fn conversation_search_restricts_each_ranking_before_pagination() {
     let room = "room'42-with-an-exact-long-id";
-    let message = |id: &str| serde_json::json!({"messageCreate": {
-        "id": id, "senderId": "alice", "recipientId": "bob", "text": "needle",
+    let sender = "sender'42";
+    let message = |id: &str, author: &str, recipient: Option<&str>| serde_json::json!({"messageCreate": {
+        "id": id, "senderId": author, "recipientId": recipient, "text": "needle",
         "createdAt": "2025-01-01T00:00:00Z"
     }});
     // More outside messages than the hybrid candidate window. Filtering only
     // the final page would keep the higher-scoring outsiders and lose our DMs.
     let outsiders: Vec<_> = (0..130).map(|i| format!("a{i:03}")).collect();
-    let archive = serde_json::json!([
-        {"dmConversation": {"conversationId": "outside", "messages":
-            outsiders.iter().map(|id| message(id)).collect::<Vec<_>>()}},
-        {"dmConversation": {"conversationId": room, "messages": [message("z1"), message("z2")]}}
-    ]);
+    let mut direct: Vec<_> = outsiders.iter()
+        .map(|id| message(id, "other", Some(sender)))
+        .collect();
+    direct.push(message("y", sender, Some("other")));
+    let archive = serde_json::json!([{"dmConversation": {"conversationId": "outside", "messages": direct}}]);
     let data = format!("window.YTD.direct_messages.part0 = {archive};");
     let (_archive, path) = create_test_archive(None, None, None, None, Some(&data));
+    let group = serde_json::json!([{"dmConversation": {"conversationId": room, "messages": [
+        message("z1", sender, None), message("z2", "other", None)
+    ]}}]);
+    fs::write(
+        path.join("data/direct-messages-group.js"),
+        format!("window.YTD.direct_messages_group.part0 = {group};"),
+    ).unwrap();
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("archive.db");
     let index = dir.path().join("index");
@@ -828,16 +836,18 @@ fn conversation_search_restricts_each_ranking_before_pagination() {
         .success()
         .stdout(predicate::str::contains(room));
 
-    // An empty conversation requires neither model files nor a running daemon.
+    // Empty scopes require neither model files nor a running daemon.
     for mode in ["lexical", "semantic", "hybrid", "two-tier"] {
-        let output = command()
-            .args([
-                "search", "needle", "--conversation", "missing", "--mode", mode,
-                "--no-daemon", "--format", "json",
-            ])
-            .output()
-            .unwrap();
-        assert!(parse_search_results(&output).is_empty(), "{mode}");
+        for flag in ["--conversation", "--sender"] {
+            let output = command()
+                .args([
+                    "search", "needle", flag, "missing", "--mode", mode,
+                    "--no-daemon", "--format", "json",
+                ])
+                .output()
+                .unwrap();
+            assert!(parse_search_results(&output).is_empty(), "{flag} {mode}");
+        }
     }
 
     let store = Storage::open(&db).unwrap();
@@ -846,7 +856,7 @@ fn conversation_search_restricts_each_ranking_before_pagination() {
         .map(|id| (id.clone(), "dm".to_owned(), query.clone(), None))
         .collect();
     let distant: Vec<_> = query.iter().map(|v| -v).collect();
-    for id in ["z1", "z2"] {
+    for id in ["y", "z1", "z2"] {
         vectors.push((id.into(), "dm".into(), distant.clone(), None));
     }
     for slot in ["default", "fast", "quality"] {
@@ -874,8 +884,39 @@ fn conversation_search_restricts_each_ranking_before_pagination() {
             }
             ids.sort();
             assert_eq!(ids, ["z1", "z2"]);
+
+            let by_sender = command().args([
+                "search", "needle", "--sender", sender, "--mode", mode,
+                "--no-daemon", "--format", "json", "--limit", "2",
+            ]).output().unwrap();
+            let mut sent = parse_search_results(&by_sender);
+            sent.sort_by(|a, b| a.id.cmp(&b.id));
+            assert_eq!(sent.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["y", "z1"]);
+            assert!(sent.iter().all(|r| r.metadata["sender_id"] == sender));
+
+            let combined = command().args([
+                "search", "needle", "--sender", sender, "--conversation", room, "--mode", mode,
+                "--no-daemon", "--format", "json", "--limit", "1",
+            ]).output().unwrap();
+            let matches = parse_search_results(&combined);
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].id, "z1");
         }
+        let output = command().args([
+            "search", "", "--sender", sender, "--conversation", room, "--context",
+            "--mode", "lexical", "--format", "json",
+        ]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let context: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let groups = context.as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["conversation_id"], room);
+        let messages = groups[0]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(messages.iter().all(|m| m["is_match"] == (m["id"] == "z1")));
     }
+    command().args(["search", "needle", "--sender", sender, "--types", "tweet"])
+        .assert().failure().stderr(predicate::str::contains("--sender only supports --types dm"));
     command().args(["search", "needle", "--conversation", room, "--types", "tweet"])
         .assert().failure().stderr(predicate::str::contains("--conversation only supports --types dm"));
 }

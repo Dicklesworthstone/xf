@@ -1872,7 +1872,8 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             );
         }
     }
-    if (args.context || args.conversation.is_some())
+    let dm_scope = args.conversation.is_some() || args.sender.is_some();
+    if (args.context || dm_scope)
         && args
             .types
             .as_ref()
@@ -1880,8 +1881,10 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
     {
         let flag = if args.context {
             "--context"
-        } else {
+        } else if args.conversation.is_some() {
             "--conversation"
+        } else {
+            "--sender"
         };
         anyhow::bail!("{flag} only supports --types dm.");
     }
@@ -1927,17 +1930,17 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
 
     // Use the same archive membership for both ranking phases. The final
     // source-generation check also covers this SQLite read.
-    let conversation_ids = args
-        .conversation
-        .as_deref()
-        .map(|id| storage.conversation_message_ids(id).map(Arc::new))
-        .transpose()?;
-    if let Some(ids) = &conversation_ids {
+    let scoped_ids = match (args.conversation.as_deref(), args.sender.as_deref()) {
+        (room, Some(sender)) => Some(Arc::new(storage.sender_message_ids(sender, room)?)),
+        (Some(room), None) => Some(Arc::new(storage.conversation_message_ids(room)?)),
+        (None, None) => None,
+    };
+    if let Some(ids) = &scoped_ids {
         total_indexed_docs = ids.len();
     }
 
     // Convert data types to search doc types
-    let doc_types: Option<Vec<search::DocType>> = if args.context || conversation_ids.is_some() {
+    let doc_types: Option<Vec<search::DocType>> = if args.context || scoped_ids.is_some() {
         Some(vec![search::DocType::DirectMessage])
     } else {
         args.types.as_ref().and_then(|types| {
@@ -1961,8 +1964,8 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
     };
 
     // Two-tier search opens only the vector files needed for its requested blend.
-    let empty_conversation = conversation_ids.as_deref().is_some_and(HashSet::is_empty);
-    let vector_index = if !empty_conversation
+    let empty_dm_scope = scoped_ids.as_deref().is_some_and(HashSet::is_empty);
+    let vector_index = if !empty_dm_scope
         && matches!(effective_mode, SearchMode::Semantic | SearchMode::Hybrid)
     {
         let index = load_vector_index_cached(&storage, &db_path, &index_path)?;
@@ -2051,9 +2054,17 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
 
     let run_lexical = |fetch_limit: usize| -> Result<Vec<xf::SearchResult>> {
         search_engine.as_ref().map_or_else(
-            || match args.conversation.as_deref() {
-                Some(id) => storage.search_conversation_fts(&args.query, id, fetch_limit),
-                None => storage.search_fts(&args.query, doc_types.as_deref(), fetch_limit),
+            || {
+                if dm_scope {
+                    storage.search_filtered_dms_fts(
+                        &args.query,
+                        args.conversation.as_deref(),
+                        args.sender.as_deref(),
+                        fetch_limit,
+                    )
+                } else {
+                    storage.search_fts(&args.query, doc_types.as_deref(), fetch_limit)
+                }
             },
             |engine| {
                 // Hybrid fusion must rank the unfiltered lexical stream alongside
@@ -2075,7 +2086,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     fast_field_date_order,
                     since,
                     until,
-                    conversation_ids.as_deref(),
+                    scoped_ids.as_deref(),
                 )
             },
         )
@@ -2134,7 +2145,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
 
     // Perform search based on mode
     let mut results = match effective_mode {
-        _ if empty_conversation => Vec::new(),
+        _ if empty_dm_scope => Vec::new(),
         SearchMode::Lexical => {
             // Original lexical-only search (with SQLite FTS5 fallback when Tantivy is absent)
             // One lookahead distinguishes a complete boundary second from
@@ -2206,7 +2217,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     .as_ref()
                     .map(|types| types.iter().map(|t| t.as_str()).collect());
 
-                let max_vec_docs = conversation_ids
+                let max_vec_docs = scoped_ids
                     .as_ref()
                     .map_or(vector_index.len(), |ids| ids.len().min(vector_index.len()))
                     .max(retrieval_target);
@@ -2223,7 +2234,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                         &query_embedding,
                         fetch_limit,
                         type_strs.as_deref(),
-                        conversation_ids.as_deref(),
+                        scoped_ids.as_deref(),
                     );
 
                     let lookups: Vec<_> = semantic_hits
@@ -2315,7 +2326,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                                 &query_embedding,
                                 candidate_count,
                                 type_strs.as_deref(),
-                                conversation_ids.as_deref(),
+                                scoped_ids.as_deref(),
                             )
                         }
                         Err(err) if args.daemon => return Err(err),
@@ -2434,7 +2445,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     &query,
                     candidate_count,
                     type_strs.as_deref(),
-                    conversation_ids.as_deref(),
+                    scoped_ids.as_deref(),
                 ))
             };
 
@@ -2495,7 +2506,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                             .map(str::to_owned),
                         dimensions: effective_dims,
                         doc_types: type_strs.clone(),
-                        doc_ids: conversation_ids.clone(),
+                        doc_ids: scoped_ids.clone(),
                         candidates: candidate_count,
                         prefer_daemon: !args.no_daemon && config.semantic.daemon,
                         require_daemon: args.daemon,
