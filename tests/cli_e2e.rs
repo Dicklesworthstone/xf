@@ -738,7 +738,7 @@ fn two_tier_search_runs_only_the_requested_vector_pass() {
 
 #[test]
 fn conversation_search_restricts_each_ranking_before_pagination() {
-    let room = "room'42";
+    let room = "room'42-with-an-exact-long-id";
     let message = |id: &str| serde_json::json!({"messageCreate": {
         "id": id, "senderId": "alice", "recipientId": "bob", "text": "needle",
         "createdAt": "2025-01-01T00:00:00Z"
@@ -758,6 +758,24 @@ fn conversation_search_restricts_each_ranking_before_pagination() {
     let index = dir.path().join("index");
     let command = || xf_cmd_with_isolated_models(&db, &index);
     command().args(["index", "--no-embeddings"]).arg(path).assert().success();
+
+    command()
+        .args(["list", "conversations", "--format", "text"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(room));
+
+    // An empty conversation requires neither model files nor a running daemon.
+    for mode in ["lexical", "semantic", "hybrid", "two-tier"] {
+        let output = command()
+            .args([
+                "search", "needle", "--conversation", "missing", "--mode", mode,
+                "--no-daemon", "--format", "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(parse_search_results(&output).is_empty(), "{mode}");
+    }
 
     let store = Storage::open(&db).unwrap();
     let query = HashEmbedder::default().embed("needle").unwrap();

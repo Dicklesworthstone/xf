@@ -1569,6 +1569,7 @@ impl ReplSession {
         };
 
         let mut results = match self.search_mode {
+            _ if scope.message_ids.as_deref().is_some_and(HashSet::is_empty) => Vec::new(),
             _ if scope.message_ids.as_ref().is_some_and(|ids| ids.is_empty()) => Vec::new(),
             SearchMode::Lexical => lexical_results,
             SearchMode::Semantic | SearchMode::Hybrid => {
@@ -2251,12 +2252,12 @@ impl ReplSession {
                 }
             }
             ListTarget::Conversations => {
-                let stats = self.storage.get_stats()?;
-                println!(
-                    "{} {}",
-                    format_number(stats.dm_conversations_count).bold(),
-                    "DM conversations".dimmed()
-                );
+                let rooms = self.storage.get_dm_conversation_summaries(Some(self.page_size))?;
+                println!("{} DM conversations shown", format_number_usize(rooms.len()));
+                for room in rooms {
+                    let name = room.name.map(|n| format!("  {n}")).unwrap_or_default();
+                    println!("{}  {} messages{name}", room.conversation_id, room.message_count);
+                }
             }
             ListTarget::Followers => {
                 let followers = self.storage.get_all_followers(None)?;
@@ -4854,7 +4855,8 @@ mod tests {
         assert_eq!(session.last_results.len(), 1);
         assert_eq!(session.last_results[0].id, "elsewhere");
         session.execute_single(":conversation missing")?;
-        session.run_search("vectorneedle")?;
+        session.two_tier_config.quality_model = Some("unavailable-model".into());
+        session.run_search_with_initial("vectorneedle", |_| panic!("unexpected empty-room preview"))?;
         assert!(session.last_results.is_empty());
         session.execute_single(":conversation all")?;
         session.search_mode = SearchMode::Lexical;

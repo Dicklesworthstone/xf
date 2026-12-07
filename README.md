@@ -678,7 +678,7 @@ Quoted text can contain spaces and literal pipes. A failed refinement leaves the
 
 The shell retains the complete final ranking, including matches beyond the first page. `more`, `refine`, `export`, and numbered references use that snapshot; background quality work cannot reorder it after the search returns.
 
-Use `:conversation <id>` to search the DMs in one archived conversation across all four modes. `list conversations` shows the IDs. The prompt displays the active conversation. Changing the filter clears the previous result selection and pages. Use `:conversation all` to clear the filter.
+Use `:conversation <id>` to search the DMs in one archived conversation across all four modes. `list conversations` shows full IDs, message counts, and archived group names. A conversation with no messages returns an empty result in every mode, including when models are unavailable. The prompt displays the active conversation. Changing the filter clears the previous result selection and pages. Use `:conversation all` to clear the filter.
 
 Use `context 3` to read the full archived DM conversation or tweet thread for result 3 in chronological order. The `>` marker identifies the selected result. After `show 3`, `context` opens the same conversation or thread. Use `more` to continue paging through the search results.
 

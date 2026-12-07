@@ -1970,7 +1970,10 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
     };
 
     // Two-tier search opens only the vector files needed for its requested blend.
-    let vector_index = if matches!(effective_mode, SearchMode::Semantic | SearchMode::Hybrid) {
+    let empty_conversation = conversation_ids.as_deref().is_some_and(HashSet::is_empty);
+    let vector_index = if !empty_conversation
+        && matches!(effective_mode, SearchMode::Semantic | SearchMode::Hybrid)
+    {
         let index = load_vector_index_cached(&storage, &db_path, &index_path)?;
         if matches!(effective_mode, SearchMode::Semantic)
             && !has_embeddings_for_types(doc_types.as_deref())
@@ -2140,6 +2143,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
 
     // Perform search based on mode
     let mut results = match effective_mode {
+        _ if empty_conversation => Vec::new(),
         SearchMode::Lexical => {
             // Original lexical-only search (with SQLite FTS5 fallback when Tantivy is absent)
             // One lookahead distinguishes a complete boundary second from
@@ -4373,7 +4377,7 @@ fn cmd_list(cli: &Cli, args: &cli::ListArgs, output: &Output) -> Result<()> {
                 let last = format_optional_date(convo.last_message_at);
                 output.print(&format!(
                     "[dim]{}[/] [bold]{}[/] msgs  [dim]{} → {}  {}[/]",
-                    format_short_id(&convo.conversation_id),
+                    convo.conversation_id,
                     format_number(convo.message_count),
                     first,
                     last,
