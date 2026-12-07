@@ -767,21 +767,40 @@ fn import_publishes_wrapped_archives_and_preserves_previous_files_on_failure() {
     assert_eq!(liked_text, "wrapped import");
     drop(conn);
 
-    for entries in [
-        vec![("data/manifest.js", "malformed")],
-        vec![("data/manifest.js", "{}")],
-        vec![
-            ("data/manifest.js", manifest),
-            ("data/account.js", r#"[{"account":{"accountId":"2"}}]"#),
-        ],
-        vec![("data/like.js", "window.YTD.like.part0 = [];")],
-        vec![
-            ("a/data/manifest.js", manifest),
-            ("b/data/manifest.js", manifest),
-        ],
+    let no_account_id = r#"window.YTD.manifest = {"userInfo":{"userName":"test"}};"#;
+    for (entries, expected_error) in [
+        (vec![("data/manifest.js", "malformed")], "no '=' found"),
+        (
+            vec![("data/manifest.js", no_account_id)],
+            "Archive has no account ID",
+        ),
+        (
+            vec![
+                ("data/manifest.js", manifest),
+                (
+                    "data/account.js",
+                    r#"window.YTD.account.part0 = [{"account":{"accountId":"2"}}];"#,
+                ),
+            ],
+            "Account IDs in manifest.js and account.js disagree",
+        ),
+        (
+            vec![("data/like.js", "window.YTD.like.part0 = [];")],
+            "Missing data/manifest.js",
+        ),
+        (
+            vec![
+                ("a/data/manifest.js", manifest),
+                ("b/data/manifest.js", manifest),
+            ],
+            "Multiple archive manifests",
+        ),
     ] {
         make_zip(&entries);
-        assert!(!import(&["--force", "--no-index"]).status.success());
+        let result = import(&["--force", "--no-index"]);
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(expected_error), "{stderr}");
         assert_eq!(fs::read(output.join("media/photo.jpg")).unwrap(), b"photo");
         assert_eq!(
             fs::read_to_string(output.join("data/manifest.js")).unwrap(),
@@ -795,7 +814,15 @@ fn import_publishes_wrapped_archives_and_preserves_previous_files_on_failure() {
     assert!(!import(&["--force"]).status.success());
     assert_eq!(fs::read(output.join("media/photo.jpg")).unwrap(), b"photo");
 
-    make_zip(&[("data/manifest.js", manifest), ("replacement.txt", "new")]);
+    // Older manifests can obtain the verified identity from account.js.
+    make_zip(&[
+        ("data/manifest.js", no_account_id),
+        (
+            "data/account.js",
+            r#"window.YTD.account.part0 = [{"account":{"accountId":"1"}}];"#,
+        ),
+        ("replacement.txt", "new"),
+    ]);
     assert!(import(&["--force", "--no-index"]).status.success());
     assert!(!output.join("media/photo.jpg").exists());
     assert_eq!(fs::read(output.join("replacement.txt")).unwrap(), b"new");
@@ -829,8 +856,10 @@ fn import_publishes_wrapped_archives_and_preserves_previous_files_on_failure() {
     fs::rename(&output, root.path().join("saved")).unwrap();
     fs::create_dir(&output).unwrap();
     fs::create_dir(output.join("data")).unwrap();
-    fs::write(output.join("data/manifest.js"), "{}").unwrap();
+    fs::write(output.join("data/manifest.js"), no_account_id).unwrap();
     fs::write(output.join("notes"), "personal files").unwrap();
-    assert!(!import(&["--force", "--no-index"]).status.success());
+    let result = import(&["--force", "--no-index"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Refusing to replace"));
     assert_eq!(fs::read(output.join("notes")).unwrap(), b"personal files");
 }
