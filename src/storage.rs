@@ -3160,9 +3160,15 @@ impl Storage {
         if bookmarks.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        // Indexing already holds the archive transaction, including uncommitted
+        // tweets and likes. Standalone callers still need a consistent snapshot.
+        let snapshot = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
         {
-            let mut lookup = tx.prepare_cached(
+            let mut lookup = self.conn.prepare_cached(
                 "SELECT coalesce(
                     (SELECT nullif(full_text, '') FROM tweets WHERE id = ?1),
                     (SELECT nullif(full_text, '') FROM likes WHERE tweet_id = ?1),
@@ -3176,7 +3182,9 @@ impl Storage {
                 }
             }
         }
-        tx.commit()?;
+        if let Some(snapshot) = snapshot {
+            snapshot.commit()?;
+        }
         Ok(())
     }
 
