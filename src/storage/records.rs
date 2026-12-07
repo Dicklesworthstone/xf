@@ -1,15 +1,16 @@
 //! Typed cursors for scanning archived records without collecting an entire table.
 
-use super::{Storage, parse_rfc3339_or_epoch};
+use super::{Storage, parse_rfc3339_opt, parse_rfc3339_or_epoch};
 use crate::model::{
-    Block, Bookmark, DirectMessage, Follower, Following, GrokMessage, Like, Mute, Tweet,
+    Block, Bookmark, DirectMessage, DmConversationSummary, DmGroupDetails, Follower, Following,
+    GrokMessage, Like, Mute, Tweet,
 };
 use anyhow::Result;
 use rusqlite::Row;
 
 /// A record that can be scanned in the same order as its archive listing.
 pub trait ArchiveRecord: Sized {
-    /// Ordered single-table query with one LIMIT parameter.
+    /// Ordered listing query with one LIMIT parameter.
     const LIST_QUERY: &'static str;
 
     /// Decode one result from the listing query.
@@ -98,6 +99,50 @@ impl ArchiveRecord for DirectMessage {
             created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(5)?),
             urls: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or_default(),
             media_urls: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
+        })
+    }
+}
+
+impl ArchiveRecord for DmConversationSummary {
+    const LIST_QUERY: &'static str = r"SELECT conversation_id, participant_ids, message_count,
+                   first_message_at, last_message_at, details_json
+                FROM dm_conversations
+                LEFT JOIN dm_group_metadata USING (conversation_id)
+                ORDER BY last_message_at DESC, conversation_id LIMIT ?";
+
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let mut details: DmGroupDetails = row
+            .get::<_, Option<String>>(5)?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    5,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
+            })?
+            .unwrap_or_default();
+        let participants: Option<String> = row.get(1)?;
+        details.participant_ids.extend(
+            participants
+                .as_deref()
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && *id != "group")
+                .map(str::to_owned),
+        );
+        Ok(Self {
+            conversation_id: row.get(0)?,
+            name: details
+                .latest_name
+                .map(|(_, name)| name)
+                .filter(|name| !name.is_empty()),
+            participant_ids: details.participant_ids.into_iter().collect(),
+            message_count: row.get(2)?,
+            first_message_at: parse_rfc3339_opt(row.get::<_, Option<String>>(3)?),
+            last_message_at: parse_rfc3339_opt(row.get::<_, Option<String>>(4)?),
         })
     }
 }

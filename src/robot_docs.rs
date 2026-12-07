@@ -578,7 +578,7 @@ fn commands() -> Vec<CommandDoc> {
         },
         CommandDoc {
             name: "export".into(),
-            description: "Export data in various formats (tweets, likes, dms, bookmarks, grok, followers, following, blocks, mutes, all)".into(),
+            description: "Export data in various formats (tweets, likes, dms, conversations, bookmarks, grok, followers, following, blocks, mutes, all)".into(),
             usage: "xf export <TARGET> [OPTIONS]".into(),
             flags: vec![
                 FlagDoc {

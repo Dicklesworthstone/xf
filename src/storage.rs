@@ -3220,46 +3220,7 @@ impl Storage {
         &self,
         limit: Option<usize>,
     ) -> Result<Vec<DmConversationSummary>> {
-        const QUERY: &str = r"SELECT conversation_id, participant_ids, message_count,
-                   first_message_at, last_message_at, details_json
-                FROM dm_conversations
-                LEFT JOIN dm_group_metadata USING (conversation_id)
-                ORDER BY last_message_at DESC, conversation_id LIMIT ?";
-        let limit_param: i64 = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
-
-        let mut stmt = self.conn.prepare_cached(QUERY)?;
-        let mut summaries = Vec::new();
-        let mut rows = stmt.query([limit_param])?;
-        while let Some(row) = rows.next()? {
-            let mut details: DmGroupDetails = row
-                .get::<_, Option<String>>(5)?
-                .map(|json| serde_json::from_str(&json))
-                .transpose()?
-                .unwrap_or_default();
-            let participants: Option<String> = row.get(1)?;
-            details.participant_ids.extend(
-                participants
-                    .as_deref()
-                    .unwrap_or_default()
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty() && *id != "group")
-                    .map(str::to_owned),
-            );
-            summaries.push(DmConversationSummary {
-                conversation_id: row.get(0)?,
-                name: details
-                    .latest_name
-                    .map(|(_, name)| name)
-                    .filter(|name| !name.is_empty()),
-                participant_ids: details.participant_ids.into_iter().collect(),
-                message_count: row.get(2)?,
-                first_message_at: parse_rfc3339_opt(row.get::<_, Option<String>>(3)?),
-                last_message_at: parse_rfc3339_opt(row.get::<_, Option<String>>(4)?),
-            });
-        }
-
-        Ok(summaries)
+        self.collect_records(DmConversationSummary::LIST_QUERY, limit)
     }
 
     /// Get all followers, optionally limited.

@@ -779,6 +779,8 @@ pub enum ExportTarget {
     Likes,
     #[value(alias = "dm")]
     Dms,
+    #[value(alias = "conversation")]
+    Conversations,
     #[value(alias = "bookmark")]
     Bookmarks,
     Grok,

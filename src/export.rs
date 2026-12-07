@@ -22,6 +22,7 @@ const SECTIONS: &[(ExportTarget, &str, &str)] = &[
     (ExportTarget::Following, "following", "following"),
     (ExportTarget::Blocks, "blocks", "block"),
     (ExportTarget::Mutes, "mutes", "mute"),
+    (ExportTarget::Conversations, "conversations", "conversation"),
 ];
 
 fn visit<R: ArchiveRecord + Serialize>(
@@ -48,6 +49,9 @@ fn rows(
         ExportTarget::Following => visit::<Following>(storage, limit, consume),
         ExportTarget::Blocks => visit::<Block>(storage, limit, consume),
         ExportTarget::Mutes => visit::<Mute>(storage, limit, consume),
+        ExportTarget::Conversations => {
+            visit::<xf::model::DmConversationSummary>(storage, limit, consume)
+        }
         ExportTarget::All => unreachable!("combined exports iterate individual sections"),
     }
 }
@@ -114,7 +118,7 @@ fn write_data(
     limit: Option<usize>,
 ) -> Result<()> {
     let all = matches!(target, ExportTarget::All);
-    // A combined export must observe the same archive across all nine cursors.
+    // A combined export must observe the same archive across all collection cursors.
     let snapshot = storage.connection().unchecked_transaction()?;
     match format {
         ExportFormat::Json if all => {
@@ -329,7 +333,8 @@ mod tests {
         )?;
         let next: Value = serde_json::from_slice(&next)?;
         assert_eq!(next["bookmarks"][0]["tweet_id"], "later");
-        assert_eq!(next.as_object().unwrap().len(), 9);
+        assert_eq!(next["conversations"], serde_json::json!([]));
+        assert_eq!(next.as_object().unwrap().len(), SECTIONS.len());
         Ok(())
     }
 
@@ -372,6 +377,54 @@ mod tests {
             .connection()
             .query_row("SELECT count(*) FROM likes", [], |r| r.get(0))?;
         assert_eq!(count, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn event_only_groups_survive_individual_and_combined_exports() -> Result<()> {
+        use xf::model::{DmArchive, DmConversation, DmGroupDetails};
+
+        let temp = tempfile::tempdir()?;
+        let mut store = Storage::open(temp.path().join("archive.db"))?;
+        let group = DmGroupDetails {
+            latest_name: Some(("2025-01-02T03:04:05Z".parse()?, "Book club".into())),
+            participant_ids: ["42".into(), "73".into()].into(),
+        };
+        store.store_dm_archive(&DmArchive {
+            conversations: vec![DmConversation {
+                conversation_id: "room".into(),
+                messages: vec![],
+            }],
+            groups: [("room".into(), group)].into(),
+        })?;
+
+        let mut single = Vec::new();
+        write_data(
+            &mut single,
+            &store,
+            &ExportTarget::Conversations,
+            &ExportFormat::Json,
+            Some(1),
+        )?;
+        let rows: Vec<Value> = serde_json::from_slice(&single)?;
+        let expected = serde_json::json!({
+            "conversation_id": "room", "name": "Book club", "participant_ids": ["42", "73"],
+            "message_count": 0, "first_message_at": null, "last_message_at": null
+        });
+        assert_eq!(rows.as_slice(), std::slice::from_ref(&expected));
+        let mut combined = Vec::new();
+        write_data(
+            &mut combined,
+            &store,
+            &ExportTarget::All,
+            &ExportFormat::Jsonl,
+            None,
+        )?;
+        let record: Value = serde_json::from_slice(&combined)?;
+        assert_eq!(
+            record,
+            serde_json::json!({"type": "conversation", "data": expected})
+        );
         Ok(())
     }
 
