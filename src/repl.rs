@@ -372,6 +372,7 @@ pub fn render_repl_help(output: &Output) {
         println!("  :limit N    - Set results per page");
         println!("  :type TYPE  - Filter by type (tweet|like|dm|grok|bookmark)");
         println!("  :conversation ID|all - Search DMs in one conversation or clear the filter");
+        println!("  :sender ID|all - Search DMs from an exact sender or clear the filter");
         println!("  :quit       - Exit REPL");
         println!();
         println!("Search Commands:");
@@ -408,7 +409,8 @@ pub fn render_repl_help(output: &Output) {
             (":status", "Show archive and index status"),
             (":clear", "Clear screen"),
             (":limit <n>", "Set results per page"),
-            (":conversation <id|all>", "Set or clear the DM search scope"),
+            (":conversation <id|all>", "Filter DMs by conversation"),
+            (":sender <id|all>", "Filter DMs by exact sender ID"),
             (
                 ":type <type>",
                 "Filter by doc type (tweet|like|dm|grok|bookmark)",
@@ -439,7 +441,8 @@ pub fn render_repl_help(output: &Output) {
             (":status", "Show archive and index status"),
             (":clear", "Clear screen"),
             (":limit <n>", "Set results per page"),
-            (":conversation <id|all>", "Set or clear the DM search scope"),
+            (":conversation <id|all>", "Filter DMs by conversation"),
+            (":sender <id|all>", "Filter DMs by exact sender ID"),
             (
                 ":type <type>",
                 "Filter by doc type (tweet|like|dm|grok|bookmark)",
@@ -508,6 +511,7 @@ pub struct ReplSession {
     search_mode: SearchMode,
     type_filter: Option<crate::search::DocType>,
     conversation_filter: Option<String>,
+    sender_filter: Option<String>,
     history_entries: Vec<HistoryEntry>,
     last_results: Vec<SearchResult>,
     last_query: Option<String>,
@@ -555,6 +559,21 @@ enum PromptContext {
     InConversation(String),
 }
 
+#[derive(Debug, Clone, Copy)]
+enum DmFilter {
+    Conversation,
+    Sender,
+}
+
+impl DmFilter {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Conversation => "conversation",
+            Self::Sender => "sender",
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Command {
     Search {
@@ -597,7 +616,8 @@ enum Command {
     TypeFilter {
         doc_type: Option<crate::search::DocType>,
     },
-    ConversationFilter {
+    DmFilter {
+        filter: DmFilter,
         id: Option<String>,
     },
     Quit,
@@ -813,6 +833,8 @@ const COMMANDS: &[&str] = &[
     ":type",
     "conversation",
     ":conversation",
+    "sender",
+    ":sender",
     "help",
     ":help",
     "h",
@@ -1127,6 +1149,7 @@ pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConf
         search_mode: SearchMode::Hybrid,
         type_filter: None,
         conversation_filter: None,
+        sender_filter: None,
         history_entries: Vec::new(),
         last_results: Vec::new(),
         last_query: None,
@@ -1197,11 +1220,14 @@ pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConf
 
 impl ReplSession {
     fn format_prompt(&self) -> String {
-        let prompt = self.format_context_prompt();
-        match &self.conversation_filter {
-            Some(id) => format!("[conversation {id:?}] {prompt}"),
-            None => prompt,
+        let mut prompt = self.format_context_prompt();
+        if let Some(id) = &self.sender_filter {
+            prompt = format!("[sender {id:?}] {prompt}");
         }
+        if let Some(id) = &self.conversation_filter {
+            prompt = format!("[conversation {id:?}] {prompt}");
+        }
+        prompt
     }
 
     fn format_context_prompt(&self) -> String {
@@ -1349,6 +1375,9 @@ impl ReplSession {
                 if let Some(id) = &self.conversation_filter {
                     println!("Search conversation: {id:?}");
                 }
+                if let Some(id) = &self.sender_filter {
+                    println!("Search sender: {id:?}");
+                }
             }
             Command::Limit { limit } => {
                 if limit == 0 {
@@ -1360,16 +1389,21 @@ impl ReplSession {
                     format_number_usize(limit).cyan().bold()
                 );
             }
-            Command::ConversationFilter { id } => {
+            Command::DmFilter { filter, id } => {
+                let name = filter.name();
                 anyhow::ensure!(
                     id.is_none()
                         || self
                             .type_filter
                             .is_none_or(|t| t == crate::search::DocType::DirectMessage),
-                    "Use ':type all' or ':type dm' before setting a conversation."
+                    "Use ':type all' or ':type dm' before setting a DM {name} filter."
                 );
-                if self.conversation_filter != id {
-                    self.conversation_filter = id;
+                let selected = match filter {
+                    DmFilter::Conversation => &mut self.conversation_filter,
+                    DmFilter::Sender => &mut self.sender_filter,
+                };
+                if *selected != id {
+                    *selected = id;
                     self.last_results.clear();
                     self.last_selected = None;
                     self.last_query = None;
@@ -1378,23 +1412,21 @@ impl ReplSession {
                     self.next_offset = 0;
                     self.prompt_context = PromptContext::Normal;
                 }
-                match &self.conversation_filter {
-                    Some(id) => println!("Searching DMs in conversation {id:?}"),
-                    None => println!("Conversation filter cleared"),
+                match selected {
+                    Some(id) => println!("DM {name} filter set to {id:?}"),
+                    None => println!("DM {name} filter cleared"),
                 }
             }
             Command::TypeFilter { doc_type } => {
+                let scoped = self.conversation_filter.is_some() || self.sender_filter.is_some();
                 anyhow::ensure!(
-                    self.conversation_filter.is_none()
-                        || doc_type.is_none_or(|t| t == crate::search::DocType::DirectMessage),
-                    "Use ':conversation all' before searching another document type."
+                    !scoped || doc_type.is_none_or(|t| t == crate::search::DocType::DirectMessage),
+                    "Clear the active DM filters with ':conversation all' or ':sender all' before searching another document type."
                 );
                 self.type_filter = doc_type;
                 match doc_type {
                     Some(dt) => println!("Type filter set to {}", dt.as_str().cyan().bold()),
-                    None if self.conversation_filter.is_some() => {
-                        println!("Type filter cleared; searching this conversation's DMs");
-                    }
+                    None if scoped => println!("Searching DMs matching the active filters"),
                     None => println!("Type filter cleared (searching all types)"),
                 }
             }
@@ -1523,11 +1555,14 @@ impl ReplSession {
         let source_generation = self.storage.lexical_generation()?;
         let index_current = self.refresh_lexical_index()?;
         let start = std::time::Instant::now();
-        let message_ids = self
-            .conversation_filter
-            .as_deref()
-            .map(|id| self.storage.conversation_message_ids(id).map(Arc::new))
-            .transpose()?;
+        let room = self.conversation_filter.as_deref();
+        let sender = self.sender_filter.as_deref();
+        let message_ids = match (room, sender) {
+            (room, Some(id)) => Some(self.storage.sender_message_ids(id, room)?),
+            (Some(id), None) => Some(self.storage.conversation_message_ids(id)?),
+            (None, None) => None,
+        }
+        .map(Arc::new);
         let scope = SearchScope {
             doc_type: if message_ids.is_some() {
                 Some(crate::search::DocType::DirectMessage)
@@ -1555,11 +1590,9 @@ impl ReplSession {
                         None,
                         scope.message_ids.as_deref(),
                     )?
-                } else if let (Some(room), Some(ids)) =
-                    (&self.conversation_filter, &scope.message_ids)
-                {
+                } else if let Some(ids) = &scope.message_ids {
                     self.storage
-                        .search_conversation_fts(query, room, ids.len())?
+                        .search_filtered_dms_fts(query, room, sender, ids.len())?
                 } else {
                     let limit = usize::try_from(self.storage.indexable_document_count()?)
                         .context("Invalid searchable document count")?;
@@ -2731,7 +2764,11 @@ fn parse_command(input: &str) -> Result<Command> {
                 .map_err(|_| anyhow::anyhow!("Invalid limit: {limit_str}"))?;
             Ok(Command::Limit { limit })
         }
-        "conversation" | ":conversation" => {
+        "conversation" | ":conversation" | "sender" | ":sender" => {
+            let filter = match parts[0] {
+                "sender" | ":sender" => DmFilter::Sender,
+                _ => DmFilter::Conversation,
+            };
             let value = input.trim_start()[parts[0].len()..].trim();
             let id = if value.is_empty() || value == "all" {
                 None
@@ -2739,11 +2776,12 @@ fn parse_command(input: &str) -> Result<Command> {
                 let mut args = refine_tokens(value)?;
                 anyhow::ensure!(
                     args.len() == 1 && !args[0].trim().is_empty(),
-                    "Usage: :conversation <id|all> (quote IDs containing spaces)"
+                    "Usage: :{} <id|all> (quote IDs containing spaces)",
+                    filter.name()
                 );
                 args.pop()
             };
-            Ok(Command::ConversationFilter { id })
+            Ok(Command::DmFilter { filter, id })
         }
         "type" | ":type" => {
             let type_str = parts.get(1).copied().unwrap_or("all");
@@ -3038,6 +3076,11 @@ fn print_help(command: Option<&str>) {
             println!("{}", ":conversation <id|all>".cyan());
             println!("  Search DMs in one conversation. Use 'list conversations' to find its ID.");
             println!("  Use ':conversation all' to clear the filter.");
+        }
+        Some("sender" | ":sender") => {
+            println!("{}", ":sender <id|all>".cyan());
+            println!("  Search DMs written by this exact sender ID, including in group conversations.");
+            println!("  Combine with ':conversation <id>' or use ':sender all' to clear.");
         }
         Some("context") => {
             println!("{}", "context [result-number]".cyan());
@@ -4423,6 +4466,7 @@ mod tests {
             search_mode: SearchMode::Hybrid,
             type_filter: None,
             conversation_filter: None,
+            sender_filter: None,
             history_entries: Vec::new(),
             last_results: vec![SearchResult {
                 result_type: crate::SearchResultType::DirectMessage,
@@ -4618,6 +4662,7 @@ mod tests {
             search_mode: SearchMode::Semantic,
             type_filter: None,
             conversation_filter: None,
+            sender_filter: None,
             history_entries: Vec::new(),
             last_results: Vec::new(),
             last_query: None,
@@ -4802,20 +4847,24 @@ mod tests {
     }
 
     #[test]
-    fn conversation_filter_isolates_cached_rankings_across_search_modes() -> Result<()> {
+    fn dm_filters_intersect_before_ranking_across_search_modes() -> Result<()> {
         use crate::embedder::Embedder;
         use crate::model::{DirectMessage, DmConversation};
 
         let temp = tempfile::tempdir()?;
         let mut storage = Storage::open(temp.path().join("archive.db"))?;
-        let conversations: Vec<_> = [("first", "shared"), ("second", "elsewhere")]
+        let conversations: Vec<_> = [
+            ("first", "shared", "sender"),
+            ("first", "different", "other"),
+            ("second", "elsewhere", "sender"),
+        ]
             .into_iter()
-            .map(|(room, id)| DmConversation {
+            .map(|(room, id, sender)| DmConversation {
                 conversation_id: room.into(),
                 messages: vec![DirectMessage {
                     id: id.into(),
                     conversation_id: room.into(),
-                    sender_id: "sender".into(),
+                    sender_id: sender.into(),
                     recipient_id: "recipient".into(),
                     text: "needle".into(),
                     created_at: Utc::now(),
@@ -4830,7 +4879,12 @@ mod tests {
         let embedder = crate::hash_embedder::HashEmbedder::default();
         let vector = embedder.embed_query("vectorneedle")?;
         for slot in ["default", "fast", "quality"] {
-            for (kind, id) in [("dm", "shared"), ("dm", "elsewhere"), ("tweet", "shared")] {
+            for (kind, id) in [
+                ("dm", "shared"),
+                ("dm", "different"),
+                ("dm", "elsewhere"),
+                ("tweet", "shared"),
+            ] {
                 storage.store_embedding_with_model(id, kind, &vector, None, slot)?;
             }
             storage.set_embedding_model(slot, embedder.model_name())?;
@@ -4845,15 +4899,30 @@ mod tests {
         let mut session = make_stats_test_session(storage);
         assert!(matches!(
             parse_command(r#":conversation "room's | one""#)?,
-            Command::ConversationFilter { id: Some(id) } if id == "room's | one"
+            Command::DmFilter { filter: DmFilter::Conversation, id: Some(id) } if id == "room's | one"
         ));
+        assert!(matches!(
+            parse_command(r#":sender "all""#)?,
+            Command::DmFilter { filter: DmFilter::Sender, id: Some(id) } if id == "all"
+        ));
+        assert!(parse_command(":sender two ids").is_err());
         session.execute_single(":type tweet")?;
+        assert!(session.execute_single(":sender sender").is_err());
         assert!(session.execute_single(":conversation first").is_err());
         session.execute_single(":type all")?;
+        session.execute_single(":sender sender")?;
+        session.search_mode = SearchMode::Lexical;
+        session.run_search("needle")?;
+        assert_eq!(session.last_results.len(), 2);
+        assert!(
+            session.last_results.iter().all(|r| r.metadata["sender_id"] == "sender")
+        );
+        assert!(session.execute_single(":type tweet").is_err());
         session.execute_single(":conversation first")?;
+        assert!(session.last_results.is_empty());
+        assert!(session.format_prompt().contains("[sender \"sender\"]"));
         assert!(session.format_prompt().contains("first"));
         assert!(session.execute_single(":type tweet").is_err());
-        session.search_mode = SearchMode::Lexical;
         session.run_search("needle")?;
         assert_eq!(session.last_results.len(), 1);
         assert_eq!(session.last_results[0].metadata["conversation_id"], "first");
@@ -4869,16 +4938,28 @@ mod tests {
             session.two_tier_config.quality_timeout_ms = 5_000;
             session.run_search_with_initial(query, |page| {
                 assert!(
-                    page.iter()
-                        .all(|r| r.metadata["conversation_id"] == "first")
+                    page.iter().all(|r| r.id == "shared"
+                        && r.result_type == crate::SearchResultType::DirectMessage)
                 );
                 Ok(())
             })?;
             assert_eq!(session.last_results.len(), 1, "{mode}");
-            assert_eq!(session.last_results[0].metadata["conversation_id"], "first");
+            assert_eq!(session.last_results[0].id, "shared");
+            assert_eq!(session.last_results[0].metadata["sender_id"], "sender");
         }
-        // A warmed quality cache must use the new request's room membership.
+        // Warmed quality data must respect changes to either active filter.
+        session.execute_single(":sender other")?;
+        assert!(session.last_results.is_empty());
+        session.two_tier_config.blend_factor = 1.0;
+        session.run_search("vectorneedle")?;
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(session.last_results[0].id, "different");
         session.execute_single(":conversation second")?;
+        session.run_search_with_initial("vectorneedle", |_| {
+            panic!("unexpected preview for empty intersection")
+        })?;
+        assert!(session.last_results.is_empty());
+        session.execute_single(":sender sender")?;
         assert!(session.last_results.is_empty());
         assert!(session.last_selected.is_none());
         session.two_tier_config.blend_factor = 1.0;
@@ -4892,7 +4973,12 @@ mod tests {
         session.execute_single(":conversation all")?;
         session.search_mode = SearchMode::Lexical;
         session.run_search("needle")?;
-        assert_eq!(session.last_results.len(), 3);
+        assert_eq!(session.last_results.len(), 2);
+        assert!(session.format_prompt().contains("[sender "));
+        session.execute_single(":sender all")?;
+        assert!(!session.format_prompt().contains("[sender "));
+        session.run_search("needle")?;
+        assert_eq!(session.last_results.len(), 4);
         Ok(())
     }
 
@@ -6213,6 +6299,7 @@ mod tests {
             search_mode: SearchMode::Hybrid,
             type_filter: None,
             conversation_filter: None,
+            sender_filter: None,
             history_entries: Vec::new(),
             last_results: Vec::new(),
             last_query: None,
