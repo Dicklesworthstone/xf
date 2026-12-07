@@ -1,0 +1,127 @@
+//! Typed cursors for scanning archived records without collecting an entire table.
+
+use super::{Storage, parse_rfc3339_or_epoch};
+use crate::model::{Bookmark, DirectMessage, GrokMessage, Like, Tweet};
+use anyhow::Result;
+use rusqlite::Row;
+
+/// A record that can be scanned in the same order as its archive listing.
+pub trait ArchiveRecord: Sized {
+    /// Ordered single-table query with one LIMIT parameter.
+    const LIST_QUERY: &'static str;
+
+    /// Decode one result from the listing query.
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self>;
+}
+
+impl Storage {
+    /// Visit records in listing order, keeping the SQLite statement open for the scan.
+    pub fn visit_records<R: ArchiveRecord>(
+        &self,
+        limit: Option<usize>,
+        mut visit: impl FnMut(R) -> Result<()>,
+    ) -> Result<()> {
+        let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+        let mut stmt = self.conn.prepare_cached(R::LIST_QUERY)?;
+        let mut rows = stmt.query([limit])?;
+        while let Some(row) = rows.next()? {
+            visit(R::read(row)?)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn collect_records<R: ArchiveRecord>(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<R>> {
+        let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+        let mut stmt = self.conn.prepare_cached(query)?;
+        let rows = stmt.query_map([limit], R::read)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+impl ArchiveRecord for Tweet {
+    const LIST_QUERY: &'static str = r"SELECT id, created_at, full_text, source, favorite_count, retweet_count,
+                   lang, in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
+                   is_retweet, hashtags_json, mentions_json, urls_json, media_json
+                FROM tweets ORDER BY created_at DESC LIMIT ?";
+
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(1)?),
+            full_text: row.get(2)?,
+            source: row.get(3)?,
+            favorite_count: row.get(4)?,
+            retweet_count: row.get(5)?,
+            lang: row.get(6)?,
+            in_reply_to_status_id: row.get(7)?,
+            in_reply_to_user_id: row.get(8)?,
+            in_reply_to_screen_name: row.get(9)?,
+            is_retweet: row.get::<_, i32>(10)? != 0,
+            hashtags: serde_json::from_str(&row.get::<_, String>(11)?).unwrap_or_default(),
+            user_mentions: serde_json::from_str(&row.get::<_, String>(12)?).unwrap_or_default(),
+            urls: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
+            media: serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default(),
+        })
+    }
+}
+
+impl ArchiveRecord for Like {
+    const LIST_QUERY: &'static str = "SELECT tweet_id, full_text, expanded_url FROM likes LIMIT ?";
+
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            tweet_id: row.get(0)?,
+            full_text: row.get(1)?,
+            expanded_url: row.get(2)?,
+        })
+    }
+}
+
+impl ArchiveRecord for DirectMessage {
+    const LIST_QUERY: &'static str = r"SELECT id, conversation_id, sender_id, recipient_id, text,
+                   created_at, urls_json, media_urls_json
+                FROM direct_messages ORDER BY created_at DESC LIMIT ?";
+
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            conversation_id: row.get(1)?,
+            sender_id: row.get(2)?,
+            recipient_id: row.get(3)?,
+            text: row.get(4)?,
+            created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(5)?),
+            urls: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or_default(),
+            media_urls: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
+        })
+    }
+}
+
+impl ArchiveRecord for GrokMessage {
+    const LIST_QUERY: &'static str = r"SELECT chat_id, message, sender, created_at, grok_mode
+                FROM grok_messages ORDER BY created_at DESC LIMIT ?";
+
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            chat_id: row.get(0)?,
+            message: row.get(1)?,
+            sender: row.get(2)?,
+            created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(3)?),
+            grok_mode: row.get(4)?,
+        })
+    }
+}
+
+impl ArchiveRecord for Bookmark {
+    const LIST_QUERY: &'static str = "SELECT tweet_id, full_text FROM bookmarks LIMIT ?";
+
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            tweet_id: row.get(0)?,
+            full_text: row.get(1)?,
+        })
+    }
+}

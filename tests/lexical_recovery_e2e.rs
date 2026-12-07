@@ -237,16 +237,19 @@ fn doctor_rebuilds_a_missing_index_from_all_retained_document_types() -> Result<
     }])?;
     storage.store_dm_conversations(&[DmConversation {
         conversation_id: "a-b".into(),
-        messages: vec![DirectMessage {
-            id: "message".into(),
-            conversation_id: "a-b".into(),
-            sender_id: "a".into(),
-            recipient_id: "b".into(),
-            text: "retaineddm".into(),
-            created_at: tweet.created_at,
-            urls: Vec::new(),
-            media_urls: Vec::new(),
-        }],
+        // One conversation spans multiple recovery batches.
+        messages: (0..513)
+            .map(|i| DirectMessage {
+                id: format!("message-{i}"),
+                conversation_id: "a-b".into(),
+                sender_id: "a".into(),
+                recipient_id: "b".into(),
+                text: format!("retaineddm message {i}"),
+                created_at: tweet.created_at,
+                urls: Vec::new(),
+                media_urls: Vec::new(),
+            })
+            .collect(),
     }])?;
     storage.store_grok_messages(&[GrokMessage {
         chat_id: "chat".into(),
@@ -260,8 +263,8 @@ fn doctor_rebuilds_a_missing_index_from_all_retained_document_types() -> Result<
         full_text: Some("retainedbookmark".into()),
     }])?;
     let generation = storage.lexical_generation()?;
-    let expected = result_keys(storage.search_fts("", None, 20)?);
-    assert_eq!(expected.len(), 5);
+    let expected = result_keys(storage.search_fts("", None, 600)?);
+    assert_eq!(expected.len(), 517);
 
     // A read-only diagnosis must not create the missing index.
     let (output, report) = doctor_report(&db, &index, false)?;
@@ -274,10 +277,10 @@ fn doctor_rebuilds_a_missing_index_from_all_retained_document_types() -> Result<
     assert_eq!(check(&report, "Auto-fix (Lexical index)")["status"], "pass");
     assert_eq!(check(&report, "Source Consistency")["status"], "pass");
     let engine = SearchEngine::open(&index)?;
-    assert_eq!(engine.doc_count(), 5);
+    assert_eq!(engine.doc_count(), 517);
     assert_eq!(engine.account_id()?.as_deref(), Some("account-a"));
     assert!(engine.is_current_for_storage(&storage)?);
-    assert_eq!(result_keys(engine.search("", None, 20)?), expected);
+    assert_eq!(result_keys(engine.search("", None, 600)?), expected);
     assert_eq!(storage.lexical_generation()?, generation);
 
     // Repeating the repair leaves an already-current commit untouched.

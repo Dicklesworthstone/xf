@@ -2,6 +2,9 @@
 //!
 //! Provides persistent storage with optimized schema for fast queries.
 
+mod records;
+pub use records::ArchiveRecord;
+
 use crate::doctor::{CheckCategory, CheckStatus, HealthCheck, TableStat};
 use crate::model::{
     Account, ArchiveInfo, ArchiveStats, Block, Bookmark, DirectMessage, DmConversation,
@@ -2792,7 +2795,7 @@ impl Storage {
 
         if allows(DocType::Like) {
             let likes = match like_query {
-                FtsQuery::All => self.list_likes(Some(limit), true)?,
+                FtsQuery::All => self.collect_records::<Like>("SELECT tweet_id, full_text, expanded_url FROM likes WHERE full_text <> '' LIMIT ?", Some(limit))?,
                 FtsQuery::Empty => Vec::new(),
                 FtsQuery::Text { expression, .. } => self.search_likes(&expression, limit)?,
             };
@@ -2873,7 +2876,10 @@ impl Storage {
 
         if allows(DocType::Bookmark) {
             let bookmarks = match bookmark_query {
-                FtsQuery::All => self.list_bookmarks(Some(limit), true)?,
+                FtsQuery::All => self.collect_records::<Bookmark>(
+                    "SELECT tweet_id, full_text FROM bookmarks WHERE full_text <> '' LIMIT ?",
+                    Some(limit),
+                )?,
                 FtsQuery::Empty => Vec::new(),
                 FtsQuery::Text { expression, .. } => self.search_bookmarks(&expression, limit)?,
             };
@@ -3148,39 +3154,7 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_all_tweets(&self, limit: Option<usize>) -> Result<Vec<Tweet>> {
-        // Use parameterized query for better query plan caching.
-        // SQLite treats LIMIT -1 as "no limit", so we use that for unlimited queries.
-        const QUERY: &str = r"SELECT id, created_at, full_text, source, favorite_count, retweet_count,
-                   lang, in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
-                   is_retweet, hashtags_json, mentions_json, urls_json, media_json
-                FROM tweets ORDER BY created_at DESC LIMIT ?";
-
-        let limit_param: i64 = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
-        let mut stmt = self.conn.prepare_cached(QUERY)?;
-        let tweets = stmt
-            .query_map([limit_param], |row| {
-                Ok(Tweet {
-                    id: row.get(0)?,
-                    created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(1)?),
-                    full_text: row.get(2)?,
-                    source: row.get(3)?,
-                    favorite_count: row.get(4)?,
-                    retweet_count: row.get(5)?,
-                    lang: row.get(6)?,
-                    in_reply_to_status_id: row.get(7)?,
-                    in_reply_to_user_id: row.get(8)?,
-                    in_reply_to_screen_name: row.get(9)?,
-                    is_retweet: row.get::<_, i32>(10)? != 0,
-                    hashtags: serde_json::from_str(&row.get::<_, String>(11)?).unwrap_or_default(),
-                    user_mentions: serde_json::from_str(&row.get::<_, String>(12)?)
-                        .unwrap_or_default(),
-                    urls: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
-                    media: serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default(),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        Ok(tweets)
+        self.collect_records(Tweet::LIST_QUERY, limit)
     }
 
     /// Get all likes, optionally limited.
@@ -3189,29 +3163,7 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_all_likes(&self, limit: Option<usize>) -> Result<Vec<Like>> {
-        self.list_likes(limit, false)
-    }
-
-    fn list_likes(&self, limit: Option<usize>, searchable_only: bool) -> Result<Vec<Like>> {
-        let query = if searchable_only {
-            "SELECT tweet_id, full_text, expanded_url FROM likes WHERE full_text <> '' LIMIT ?"
-        } else {
-            "SELECT tweet_id, full_text, expanded_url FROM likes LIMIT ?"
-        };
-        let limit_param: i64 = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
-
-        let mut stmt = self.conn.prepare_cached(query)?;
-        let likes = stmt
-            .query_map([limit_param], |row| {
-                Ok(Like {
-                    tweet_id: row.get(0)?,
-                    full_text: row.get(1)?,
-                    expanded_url: row.get(2)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        Ok(likes)
+        self.collect_records(Like::LIST_QUERY, limit)
     }
 
     /// Get all DM conversations with messages, optionally limited.
@@ -3220,28 +3172,7 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_all_dms(&self, limit: Option<usize>) -> Result<Vec<DirectMessage>> {
-        const QUERY: &str = r"SELECT id, conversation_id, sender_id, recipient_id, text,
-                   created_at, urls_json, media_urls_json
-                FROM direct_messages ORDER BY created_at DESC LIMIT ?";
-        let limit_param: i64 = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
-
-        let mut stmt = self.conn.prepare_cached(QUERY)?;
-        let dms = stmt
-            .query_map([limit_param], |row| {
-                Ok(DirectMessage {
-                    id: row.get(0)?,
-                    conversation_id: row.get(1)?,
-                    sender_id: row.get(2)?,
-                    recipient_id: row.get(3)?,
-                    text: row.get(4)?,
-                    created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(5)?),
-                    urls: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or_default(),
-                    media_urls: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        Ok(dms)
+        self.collect_records(DirectMessage::LIST_QUERY, limit)
     }
 
     /// Get DM conversation summaries, optionally limited.
@@ -3382,24 +3313,7 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_all_grok_messages(&self, limit: Option<usize>) -> Result<Vec<GrokMessage>> {
-        const QUERY: &str = r"SELECT chat_id, message, sender, created_at, grok_mode
-                FROM grok_messages ORDER BY created_at DESC LIMIT ?";
-        let limit_param: i64 = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
-
-        let mut stmt = self.conn.prepare_cached(QUERY)?;
-        let messages = stmt
-            .query_map([limit_param], |row| {
-                Ok(GrokMessage {
-                    chat_id: row.get(0)?,
-                    message: row.get(1)?,
-                    sender: row.get(2)?,
-                    created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(3)?),
-                    grok_mode: row.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        Ok(messages)
+        self.collect_records(GrokMessage::LIST_QUERY, limit)
     }
 
     /// Get all bookmarks, optionally limited.
@@ -3408,28 +3322,7 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_all_bookmarks(&self, limit: Option<usize>) -> Result<Vec<Bookmark>> {
-        self.list_bookmarks(limit, false)
-    }
-
-    fn list_bookmarks(&self, limit: Option<usize>, searchable_only: bool) -> Result<Vec<Bookmark>> {
-        let query = if searchable_only {
-            "SELECT tweet_id, full_text FROM bookmarks WHERE full_text <> '' LIMIT ?"
-        } else {
-            "SELECT tweet_id, full_text FROM bookmarks LIMIT ?"
-        };
-        let limit_param: i64 = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
-
-        let mut stmt = self.conn.prepare_cached(query)?;
-        let bookmarks = stmt
-            .query_map([limit_param], |row| {
-                Ok(Bookmark {
-                    tweet_id: row.get(0)?,
-                    full_text: row.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        Ok(bookmarks)
+        self.collect_records(Bookmark::LIST_QUERY, limit)
     }
 
     /// Find retained bookmarks whose preferred tweet or like text has changed.

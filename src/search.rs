@@ -5,7 +5,8 @@
 use crate::doctor::{CheckCategory, CheckStatus, HealthCheck};
 use crate::format_bytes;
 use crate::model::{
-    Bookmark, DmConversation, GrokMessage, Like, SearchResult, SearchResultType, Tweet,
+    Bookmark, DirectMessage, DmConversation, GrokMessage, Like, SearchResult, SearchResultType,
+    Tweet,
 };
 use crate::storage::Storage;
 use anyhow::{Context, Result};
@@ -654,42 +655,64 @@ impl SearchEngine {
         writer: &mut IndexWriter,
         conversations: &[DmConversation],
     ) -> Result<usize> {
+        self.index_dm_rows(
+            writer,
+            conversations.iter().flat_map(|conv| {
+                conv.messages
+                    .iter()
+                    .map(move |msg| (conv.conversation_id.as_str(), msg))
+            }),
+        )
+    }
+
+    /// Index a batch of stored messages with their original conversation IDs.
+    pub fn index_stored_dms(
+        &self,
+        writer: &mut IndexWriter,
+        messages: &[DirectMessage],
+    ) -> Result<usize> {
+        self.index_dm_rows(
+            writer,
+            messages
+                .iter()
+                .map(|msg| (msg.conversation_id.as_str(), msg)),
+        )
+    }
+
+    fn index_dm_rows<'a>(
+        &self,
+        writer: &mut IndexWriter,
+        messages: impl Iterator<Item = (&'a str, &'a DirectMessage)> + Clone,
+    ) -> Result<usize> {
         let (id_field, text_field, prefix_field, type_field, created_at_field, metadata_field) =
             self.get_fields();
-
         Self::delete_existing_docs(
             writer,
             id_field,
             type_field,
             DocType::DirectMessage,
-            conversations
-                .iter()
-                .flat_map(|c| c.messages.iter().map(|m| m.id.as_str())),
+            messages.clone().map(|(_, msg)| msg.id.as_str()),
         )?;
-
         let mut count = 0;
-        for conv in conversations {
-            for msg in &conv.messages {
-                let prefixes = generate_prefixes(&msg.text);
+        for (conversation_id, msg) in messages {
+            let prefixes = generate_prefixes(&msg.text);
 
-                let metadata = serde_json::json!({
-                    "conversation_id": conv.conversation_id,
-                    "sender_id": msg.sender_id,
-                    "recipient_id": msg.recipient_id,
-                });
+            let metadata = serde_json::json!({
+                "conversation_id": conversation_id,
+                "sender_id": msg.sender_id,
+                "recipient_id": msg.recipient_id,
+            });
 
-                writer.add_document(doc!(
-                    id_field => msg.id.clone(),
-                    text_field => msg.text.clone(),
-                    prefix_field => prefixes,
-                    type_field => DocType::DirectMessage.as_str(),
-                    created_at_field => msg.created_at.timestamp(),
-                    metadata_field => metadata.to_string(),
-                ))?;
-                count += 1;
-            }
+            writer.add_document(doc!(
+                id_field => msg.id.clone(),
+                text_field => msg.text.clone(),
+                prefix_field => prefixes,
+                type_field => DocType::DirectMessage.as_str(),
+                created_at_field => msg.created_at.timestamp(),
+                metadata_field => metadata.to_string(),
+            ))?;
+            count += 1;
         }
-
         info!("Indexed {} DMs", count);
         Ok(count)
     }

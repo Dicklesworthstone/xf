@@ -1283,6 +1283,27 @@ fn force_index_files(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+fn index_stored_batches<R: xf::storage::ArchiveRecord>(
+    storage: &Storage,
+    mut index: impl FnMut(&[R]) -> Result<usize>,
+) -> Result<usize> {
+    const BATCH_SIZE: usize = 256;
+    let mut batch = Vec::with_capacity(BATCH_SIZE);
+    let mut indexed = 0;
+    storage.visit_records(None, |record| {
+        batch.push(record);
+        if batch.len() == BATCH_SIZE {
+            indexed += index(&batch)?;
+            batch.clear();
+        }
+        Ok(())
+    })?;
+    if !batch.is_empty() {
+        indexed += index(&batch)?;
+    }
+    Ok(indexed)
+}
+
 /// Restore a stale or missing lexical index from one complete database snapshot.
 /// An incoming archive may contain only a subset of the records kept here.
 /// The caller holds the archive transaction throughout rebuilding and publication.
@@ -1293,27 +1314,11 @@ fn rebuild_lexical_index_from_storage(
 ) -> Result<usize> {
     let expected = usize::try_from(storage.indexable_document_count()?)?;
     writer.delete_all_documents()?;
-    let mut indexed = engine.index_tweets(writer, &storage.get_all_tweets(None)?)?;
-    indexed += engine.index_likes(writer, &storage.get_all_likes(None)?)?;
-    {
-        let mut conversations: HashMap<String, Vec<xf::DirectMessage>> = HashMap::new();
-        for message in storage.get_all_dms(None)? {
-            conversations
-                .entry(message.conversation_id.clone())
-                .or_default()
-                .push(message);
-        }
-        let conversations: Vec<_> = conversations
-            .into_iter()
-            .map(|(conversation_id, messages)| xf::DmConversation {
-                conversation_id,
-                messages,
-            })
-            .collect();
-        indexed += engine.index_dms(writer, &conversations)?;
-    }
-    indexed += engine.index_grok_messages(writer, &storage.get_all_grok_messages(None)?)?;
-    indexed += engine.index_bookmarks(writer, &storage.get_all_bookmarks(None)?)?;
+    let mut indexed = index_stored_batches(storage, |rows| engine.index_tweets(writer, rows))?;
+    indexed += index_stored_batches(storage, |rows| engine.index_likes(writer, rows))?;
+    indexed += index_stored_batches(storage, |rows| engine.index_stored_dms(writer, rows))?;
+    indexed += index_stored_batches(storage, |rows| engine.index_grok_messages(writer, rows))?;
+    indexed += index_stored_batches(storage, |rows| engine.index_bookmarks(writer, rows))?;
     anyhow::ensure!(
         indexed == expected,
         "Could not rebuild the complete search index: loaded {indexed} of {expected} stored documents"
