@@ -695,6 +695,8 @@ xf --db archive.db daemon cancel                 # Cancel all active passes for 
 xf daemon stop
 ```
 
+Search, indexing, and daemon commands read `socket_path` from the `[daemon]` section of the user or system `daemon.toml`. The environment variable `XF_DAEMON_SOCKET` overrides the file, and `XF_DAEMON_SOCK` is an alias used when the longer name is unset. If you start the daemon with an explicit `--socket` or a nonstandard `--config` file, set `XF_DAEMON_SOCKET` to the daemon’s socket path for subsequent client commands.
+
 For a custom socket such as `/tmp/archive.sock`, the daemon records its PID in `/tmp/archive.sock.pid`. The socket and PID each have a `.lock` file that stays on disk between runs. The operating system releases those locks when the daemon exits. A second start on the same socket reports an error while the first daemon is running or finishing accepted jobs.
 
 ### `xf benchmark`

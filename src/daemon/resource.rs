@@ -51,6 +51,11 @@ impl Default for ResourceConfig {
     }
 }
 
+/// Preserve native path bytes when resolving the shared daemon endpoint.
+pub(super) fn socket_env<T>(get: impl Fn(&str) -> Option<T>) -> Option<T> {
+    get("XF_DAEMON_SOCKET").or_else(|| get("XF_DAEMON_SOCK"))
+}
+
 impl ResourceConfig {
     /// Load config from TOML file at the given path.
     ///
@@ -60,10 +65,14 @@ impl ResourceConfig {
     /// - `XF_DAEMON_MEMORY_MB`: Memory limit
     /// - `XF_DAEMON_THREADS`: Max threads
     /// - `XF_DAEMON_TIMEOUT`: Idle timeout in seconds
-    /// - `XF_DAEMON_SOCKET`: Socket path
+    /// - `XF_DAEMON_SOCKET` (or `XF_DAEMON_SOCK`): Socket path
     #[allow(clippy::missing_errors_doc)]
     pub fn load(path: Option<&PathBuf>) -> anyhow::Result<Self> {
-        Self::load_with_env(path, |key| std::env::var(key).ok())
+        let mut config = Self::load_with_env(path, |key| std::env::var(key).ok())?;
+        if let Some(socket) = socket_env(|key| std::env::var_os(key)) {
+            config.socket_path = Some(PathBuf::from(socket));
+        }
+        Ok(config)
     }
 
     /// Load config from TOML file and apply overrides from a custom environment lookup.
@@ -170,7 +179,7 @@ impl ResourceConfig {
                 self.idle_timeout = Duration::from_secs(n);
             }
         }
-        if let Some(v) = get_env("XF_DAEMON_SOCKET") {
+        if let Some(v) = socket_env(get_env) {
             self.socket_path = Some(PathBuf::from(v));
         }
     }
@@ -653,6 +662,12 @@ socket_path = "/tmp/toml-daemon.sock"
             with_env.socket_path,
             Some(PathBuf::from("/tmp/env-daemon.sock"))
         );
+
+        let legacy = ResourceConfig::load_with_env(Some(&config_path), |key| {
+            (key == "XF_DAEMON_SOCK").then(|| "/tmp/legacy.sock".to_owned())
+        })
+        .unwrap();
+        assert_eq!(legacy.socket_path, Some(PathBuf::from("/tmp/legacy.sock")));
 
         // Unparseable numeric env vars leave TOML values intact
         let invalid_env = ResourceConfig::load_with_env(Some(&config_path), |key| match key {

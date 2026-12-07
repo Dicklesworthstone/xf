@@ -1436,6 +1436,64 @@ async fn test_daemon_start_and_health_check() {
     );
 }
 
+/// CLI clients and daemon startup use the same configured socket. Isolate the
+/// default endpoint too, so a daemon running outside the test cannot satisfy it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial]
+async fn status_follows_the_configured_daemon_endpoint() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir_in("/tmp")?;
+    let daemon = DaemonProcess::spawn().await?;
+    let binary = find_xf_binary()?;
+    let config_dir = dir.path().join("xf");
+    std::fs::create_dir(&config_dir)?;
+    let config_file = config_dir.join("daemon.toml");
+    let status = |env: &[(&str, &std::path::Path)]| -> anyhow::Result<bool> {
+        let mut cmd = Command::new(&binary);
+        cmd.arg("--db")
+            .arg(dir.path().join("missing.db"))
+            .args(["daemon", "status", "--format", "json"])
+            .env("USER", format!("xf-config-test-{}", std::process::id()))
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env_remove("XF_DAEMON_SOCKET")
+            .env_remove("XF_DAEMON_SOCK");
+        for &(key, value) in env {
+            cmd.env(key, value);
+        }
+        let output = cmd.output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let body: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        body["running"]
+            .as_bool()
+            .ok_or_else(|| anyhow::anyhow!("missing running status"))
+    };
+    std::fs::write(
+        &config_file,
+        format!(
+            "[daemon]\nsocket_path = \"{}\"\n",
+            daemon.socket_path.display()
+        ),
+    )?;
+    assert!(status(&[])?);
+    let absent = dir.path().join("absent.sock");
+    assert!(!status(&[("XF_DAEMON_SOCK", &absent)])?);
+    assert!(status(&[
+        ("XF_DAEMON_SOCKET", &daemon.socket_path),
+        ("XF_DAEMON_SOCK", &absent),
+    ])?);
+    assert!(!status(&[
+        ("XF_DAEMON_SOCKET", &absent),
+        ("XF_DAEMON_SOCK", &daemon.socket_path),
+    ])?);
+    std::fs::write(config_file, "[invalid")?;
+    assert!(status(&[]).is_err());
+    Ok(())
+}
+
 /// Test that daemon stops gracefully and cleans up socket file.
 #[tokio::test]
 #[serial]

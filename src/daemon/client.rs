@@ -54,7 +54,7 @@ pub struct ClientConfig {
 impl Default for ClientConfig {
     fn default() -> Self {
         let mut paths = super::DaemonConfig::default();
-        if let Some(socket) = std::env::var_os("XF_DAEMON_SOCK") {
+        if let Some(socket) = super::resource::socket_env(|key| std::env::var_os(key)) {
             paths.set_socket_path(PathBuf::from(socket));
         }
         Self {
@@ -70,6 +70,19 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
+    /// Load the same socket and PID paths used by daemon startup.
+    ///
+    /// # Errors
+    /// Returns an error if the daemon configuration cannot be read or parsed.
+    pub fn load() -> anyhow::Result<Self> {
+        let paths = super::DaemonConfig::load(None)?;
+        Ok(Self {
+            socket_path: paths.socket_path,
+            pid_path: paths.pid_path,
+            ..Self::default()
+        })
+    }
+
     /// Create config with custom socket path.
     #[must_use]
     pub fn with_socket_path(mut self, path: PathBuf) -> Self {
@@ -106,6 +119,25 @@ impl DaemonClient {
     #[must_use]
     pub const fn with_config(config: ClientConfig) -> Self {
         Self { config, next_id: 1 }
+    }
+
+    /// Select the configured endpoint for required or opportunistic inference.
+    ///
+    /// # Errors
+    /// Returns a configuration error when the caller requires daemon inference.
+    pub fn for_inference(required: bool) -> anyhow::Result<Option<Self>> {
+        match ClientConfig::load() {
+            Ok(config) if required => Ok(Some(Self::with_config(config))),
+            Ok(config) => {
+                let client = Self::with_config(config.without_auto_spawn());
+                Ok(client.is_daemon_running().then_some(client))
+            }
+            Err(error) if required => Err(error),
+            Err(error) => {
+                tracing::warn!(%error, "Daemon configuration unavailable; using local inference");
+                Ok(None)
+            }
+        }
     }
 
     /// Create a client with a specific socket path.
@@ -212,12 +244,8 @@ impl DaemonClient {
         // Spawn the daemon as a background process
         // Pass the socket path to ensure daemon listens on the same socket client expects
         let child = Command::new(&exe)
-            .args([
-                "daemon",
-                "start",
-                "--socket",
-                &self.config.socket_path.to_string_lossy(),
-            ])
+            .args(["daemon", "start"])
+            .env("XF_DAEMON_SOCKET", &self.config.socket_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

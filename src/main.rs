@@ -899,7 +899,7 @@ async fn try_background_embedding(
 ) -> Result<xf::daemon::EmbeddingJobSubmitResult> {
     use xf::daemon::{ClientConfig, DaemonClient};
 
-    let mut client = DaemonClient::with_config(ClientConfig::default().without_auto_spawn());
+    let mut client = DaemonClient::with_config(ClientConfig::load()?.without_auto_spawn());
     if !client.is_daemon_running() {
         anyhow::bail!("Daemon is not running. Start it with `xf daemon start`");
     }
@@ -2540,38 +2540,34 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         let rerank_count = results.len().min(effective_rerank_top);
         let try_daemon = !args.no_daemon && (args.daemon || config.semantic.daemon);
         let mut reranked_via_daemon = false;
-        if try_daemon && rerank_count > 0 {
-            let mut client_cfg = xf::daemon::ClientConfig::default();
-            if !args.daemon {
-                client_cfg = client_cfg.without_auto_spawn();
-            }
-            let mut client = xf::daemon::DaemonClient::with_config(client_cfg);
-            if args.daemon || client.is_daemon_running() {
-                let attempt = (|| -> Result<()> {
-                    let doc_texts: Vec<&str> = results[..rerank_count]
-                        .iter()
-                        .map(|r| r.text.as_str())
-                        .collect();
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?;
-                    let scores =
-                        rt.block_on(client.rerank(&args.query, &doc_texts, Some(reranker_name)))?;
-                    anyhow::ensure!(
-                        scores.iter().all(|score| score.is_finite()),
-                        "Daemon returned non-finite reranking scores"
-                    );
-                    xf::rerank_step::RerankStep::apply_scores(&mut results, rerank_count, &scores)?;
-                    Ok(())
-                })();
-                match attempt {
-                    Ok(()) => reranked_via_daemon = true,
-                    Err(err) if args.daemon => {
-                        return Err(err.context("Required daemon reranking failed"));
-                    }
-                    Err(err) => {
-                        warn!("Daemon reranking unavailable ({err}); trying the local reranker");
-                    }
+        if try_daemon
+            && rerank_count > 0
+            && let Some(mut client) = xf::daemon::DaemonClient::for_inference(args.daemon)?
+        {
+            let attempt = (|| -> Result<()> {
+                let doc_texts: Vec<&str> = results[..rerank_count]
+                    .iter()
+                    .map(|r| r.text.as_str())
+                    .collect();
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let scores =
+                    rt.block_on(client.rerank(&args.query, &doc_texts, Some(reranker_name)))?;
+                anyhow::ensure!(
+                    scores.iter().all(|score| score.is_finite()),
+                    "Daemon returned non-finite reranking scores"
+                );
+                xf::rerank_step::RerankStep::apply_scores(&mut results, rerank_count, &scores)?;
+                Ok(())
+            })();
+            match attempt {
+                Ok(()) => reranked_via_daemon = true,
+                Err(err) if args.daemon => {
+                    return Err(err.context("Required daemon reranking failed"));
+                }
+                Err(err) => {
+                    warn!("Daemon reranking unavailable ({err}); trying the local reranker");
                 }
             }
         }
@@ -5751,16 +5747,11 @@ fn cmd_models(cli: &Cli, args: &cli::ModelsArgs, output: &Output) -> Result<()> 
     Ok(())
 }
 
-/// Resolve daemon startup configuration from `daemon.toml`, environment variables, and CLI overrides.
-fn resolve_daemon_start_config_with_env<F>(
+/// Apply command-line overrides after resolving the daemon file and environment.
+fn apply_daemon_start_args(
     start_args: &cli::DaemonStartArgs,
-    get_env: F,
-) -> Result<xf::daemon::DaemonConfig>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let mut config = xf::daemon::DaemonConfig::load_with_env(start_args.config.as_ref(), get_env)?;
-
+    mut config: xf::daemon::DaemonConfig,
+) -> xf::daemon::DaemonConfig {
     if let Some(socket) = &start_args.socket {
         config.set_socket_path(socket.clone());
     }
@@ -5773,14 +5764,15 @@ where
     }
     config.max_models = start_args.max_models;
 
-    Ok(config)
+    config
 }
 
 /// Resolve daemon startup configuration using the process environment.
 fn resolve_daemon_start_config(
     start_args: &cli::DaemonStartArgs,
 ) -> Result<xf::daemon::DaemonConfig> {
-    resolve_daemon_start_config_with_env(start_args, |key| std::env::var(key).ok())
+    let config = xf::daemon::DaemonConfig::load(start_args.config.as_ref())?;
+    Ok(apply_daemon_start_args(start_args, config))
 }
 
 /// Build child CLI arguments for spawning the daemon in background mode.
@@ -5880,7 +5872,7 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
             output.print("[blue]ℹ[/] Stopping daemon...");
 
             let mut client =
-                DaemonClient::with_config(xf::daemon::ClientConfig::default().without_auto_spawn());
+                DaemonClient::with_config(xf::daemon::ClientConfig::load()?.without_auto_spawn());
             let runtime = tokio::runtime::Runtime::new()?;
 
             match runtime.block_on(client.shutdown()) {
@@ -5963,7 +5955,7 @@ fn cmd_daemon(cli: &Cli, args: &cli::DaemonArgs, output: &Output) -> Result<()> 
             )?;
         }
         DaemonCommand::Status => {
-            let client_config = xf::daemon::ClientConfig::default().without_auto_spawn();
+            let client_config = xf::daemon::ClientConfig::load()?.without_auto_spawn();
             if !client_config.socket_path.try_exists()? {
                 return show_stopped_daemon_status(cli, output);
             }
@@ -6711,12 +6703,18 @@ mod cache_tests {
 
 #[cfg(test)]
 mod daemon_start_tests {
-    use super::{
-        Cli, Commands, build_daemon_spawn_args, cli, resolve_daemon_start_config_with_env,
-    };
+    use super::{Cli, Commands, apply_daemon_start_args, build_daemon_spawn_args, cli};
     use clap::Parser;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    fn resolve_daemon_start_config_with_env(
+        args: &cli::DaemonStartArgs,
+        get_env: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<xf::daemon::DaemonConfig> {
+        let config = xf::daemon::DaemonConfig::load_with_env(args.config.as_ref(), get_env)?;
+        Ok(apply_daemon_start_args(args, config))
+    }
 
     fn parse_start_args(tokens: &[&str]) -> cli::DaemonStartArgs {
         let parsed = Cli::parse_from(tokens);

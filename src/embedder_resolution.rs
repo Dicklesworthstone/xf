@@ -71,44 +71,38 @@ impl QueryInference {
             .context("Missing query embedding dimension")?;
         let is_semantic =
             ModelRegistry::canonical_name(&self.config.model) != Some(EMBEDDER_HASH_FNV1A_384);
-        if require_daemon || (prefer_daemon && is_semantic) {
-            let client_cfg = crate::daemon::ClientConfig::default();
-            let mut client = crate::daemon::DaemonClient::with_config(if require_daemon {
-                client_cfg
-            } else {
-                client_cfg.without_auto_spawn()
-            });
-            if require_daemon || client.is_daemon_running() {
-                let attempt = (|| -> anyhow::Result<Vec<f32>> {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?;
-                    // The daemon's generic Embed request accepts raw model
-                    // inputs. Send the same query instruction as local inference.
-                    let input = embedding_input(&self.config.model, text, EmbeddingPurpose::Query);
-                    let mut vectors = rt.block_on(client.embed(
-                        &[input.as_ref()],
-                        Some(&self.config.model),
-                        Some(dimension),
-                    ))?;
-                    anyhow::ensure!(
-                        vectors.len() == 1,
-                        "Daemon returned {} query embeddings, expected 1",
-                        vectors.len()
-                    );
-                    let embedding = vectors.swap_remove(0);
-                    validate_query_embedding(&embedding, dimension)?;
-                    Ok(embedding)
-                })();
-                match attempt {
-                    Ok(vector) => return Ok(vector),
-                    Err(err) if require_daemon => {
-                        return Err(err.context("Required daemon query embedding failed"));
-                    }
-                    Err(err) => tracing::warn!(
-                        "Daemon query embedding unavailable ({err}); trying the local model"
-                    ),
+        if (require_daemon || (prefer_daemon && is_semantic))
+            && let Some(mut client) = crate::daemon::DaemonClient::for_inference(require_daemon)?
+        {
+            let attempt = (|| -> anyhow::Result<Vec<f32>> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                // The daemon's generic Embed request accepts raw model
+                // inputs. Send the same query instruction as local inference.
+                let input = embedding_input(&self.config.model, text, EmbeddingPurpose::Query);
+                let mut vectors = rt.block_on(client.embed(
+                    &[input.as_ref()],
+                    Some(&self.config.model),
+                    Some(dimension),
+                ))?;
+                anyhow::ensure!(
+                    vectors.len() == 1,
+                    "Daemon returned {} query embeddings, expected 1",
+                    vectors.len()
+                );
+                let embedding = vectors.swap_remove(0);
+                validate_query_embedding(&embedding, dimension)?;
+                Ok(embedding)
+            })();
+            match attempt {
+                Ok(vector) => return Ok(vector),
+                Err(err) if require_daemon => {
+                    return Err(err.context("Required daemon query embedding failed"));
                 }
+                Err(err) => tracing::warn!(
+                    "Daemon query embedding unavailable ({err}); trying the local model"
+                ),
             }
         }
         let local = match &mut self.local {
