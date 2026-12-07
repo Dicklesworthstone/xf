@@ -769,6 +769,11 @@ fn import_publishes_wrapped_archives_and_preserves_previous_files_on_failure() {
 
     for entries in [
         vec![("data/manifest.js", "malformed")],
+        vec![("data/manifest.js", "{}")],
+        vec![
+            ("data/manifest.js", manifest),
+            ("data/account.js", r#"[{"account":{"accountId":"2"}}]"#),
+        ],
         vec![("data/like.js", "window.YTD.like.part0 = [];")],
         vec![
             ("a/data/manifest.js", manifest),
@@ -795,8 +800,36 @@ fn import_publishes_wrapped_archives_and_preserves_previous_files_on_failure() {
     assert!(!output.join("media/photo.jpg").exists());
     assert_eq!(fs::read(output.join("replacement.txt")).unwrap(), b"new");
 
+    // Force replaces an extraction. Even --no-index must preserve a database
+    // or index the user previously chose to keep inside that extraction.
+    for flag in ["--db", "--index"] {
+        let nested = output.join(if flag == "--db" { "nested.db" } else { "nested-index" });
+        let marker = if flag == "--index" {
+            fs::create_dir(&nested).unwrap();
+            nested.join("meta.json")
+        } else {
+            nested.clone()
+        };
+        fs::write(&marker, b"previously indexed archive").unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_xf"))
+            .args(["import", "--force", "--no-index"])
+            .arg(&zip_path)
+            .arg("-o")
+            .arg(&output)
+            .arg(flag)
+            .arg(&nested)
+            .output()
+            .unwrap();
+        assert!(!run.status.success());
+        assert!(String::from_utf8_lossy(&run.stderr).contains("would remove the configured"));
+        assert_eq!(fs::read(&marker).unwrap(), b"previously indexed archive");
+    }
+
+
     fs::rename(&output, root.path().join("saved")).unwrap();
     fs::create_dir(&output).unwrap();
+    fs::create_dir(output.join("data")).unwrap();
+    fs::write(output.join("data/manifest.js"), "{}").unwrap();
     fs::write(output.join("notes"), "personal files").unwrap();
     assert!(!import(&["--force", "--no-index"]).status.success());
     assert_eq!(fs::read(output.join("notes")).unwrap(), b"personal files");

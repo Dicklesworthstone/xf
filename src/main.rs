@@ -630,7 +630,7 @@ fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> 
             .join("my_x_history")
     });
 
-    check_import_destination(&output_dir, args)?;
+    check_import_destination(&output_dir, args, cli)?;
 
     output.print("");
     output.print("[bold bright_cyan]Importing X data archive...[/]");
@@ -708,11 +708,15 @@ fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> 
 
     pb.finish_and_clear();
 
-    ArchiveParser::new(&extracted).parse_manifest()?;
-
     // Publish on the same filesystem, keeping the original available for rollback.
     let previous = staging.path().join("previous");
-    let replacing = check_import_destination(&output_dir, args)?;
+    let replacing = check_import_destination(&output_dir, args, cli)?;
+    let parser = ArchiveParser::new(&extracted);
+    if replacing {
+        archive_identity(&parser)?;
+    } else {
+        parser.parse_manifest()?;
+    }
     if replacing {
         fs::rename(&output_dir, &previous)?;
     }
@@ -774,8 +778,26 @@ fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> 
     Ok(())
 }
 
+/// Read the account identity used to authorize both extraction and indexing.
+fn archive_identity(parser: &ArchiveParser) -> Result<(xf::ArchiveInfo, Option<xf::Account>)> {
+    let mut manifest = parser.parse_manifest()?;
+    let account = parser.parse_account().context("Reading account.js")?;
+    if let Some(account) = &account {
+        if manifest.account_id.is_empty() {
+            manifest.account_id.clone_from(&account.account_id);
+        } else if !account.account_id.is_empty() && manifest.account_id != account.account_id {
+            anyhow::bail!("Account IDs in manifest.js and account.js disagree");
+        }
+    }
+    anyhow::ensure!(
+        !manifest.account_id.trim().is_empty(),
+        "Archive has no account ID in manifest.js or account.js"
+    );
+    Ok((manifest, account))
+}
+
 /// Only a previous archive or an empty directory can be replaced by --force.
-fn check_import_destination(output: &Path, args: &cli::ImportArgs) -> Result<bool> {
+fn check_import_destination(output: &Path, args: &cli::ImportArgs, cli: &Cli) -> Result<bool> {
     let metadata = match fs::symlink_metadata(output) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -789,18 +811,24 @@ fn check_import_destination(output: &Path, args: &cli::ImportArgs) -> Result<boo
     }
     if !metadata.is_dir()
         || (fs::read_dir(output)?.next().transpose()?.is_some()
-            && ArchiveParser::new(output).parse_manifest().is_err())
+            && archive_identity(&ArchiveParser::new(output)).is_err())
     {
         anyhow::bail!(
             "Refusing to replace '{}': choose an empty directory or an existing X archive.",
             output.display()
         );
     }
-    if args
-        .zip_file
-        .canonicalize()?
-        .starts_with(output.canonicalize()?)
-    {
+    let root = output.canonicalize()?;
+    for (kind, path) in [("database", get_db_path(cli)), ("index", get_index_path(cli))] {
+        if path.try_exists()? && path.canonicalize()?.starts_with(&root) {
+            anyhow::bail!(
+                "Replacing '{}' would remove the configured {kind} at '{}'. Choose another extraction directory.",
+                output.display(),
+                path.display()
+            );
+        }
+    }
+    if args.zip_file.canonicalize()?.starts_with(&root) {
         anyhow::bail!(
             "The source ZIP is inside '{}'. Choose another output directory.",
             output.display()
@@ -1329,20 +1357,8 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
     }
 
     let parser = ArchiveParser::new(archive_path);
-    let mut manifest = parser.parse_manifest()?;
-    let account = parser.parse_account().context("Reading account.js")?;
+    let (manifest, account) = archive_identity(&parser)?;
     let profile = parser.parse_profile().context("Reading profile.js")?;
-    if let Some(account) = &account {
-        if manifest.account_id.is_empty() {
-            manifest.account_id.clone_from(&account.account_id);
-        } else if !account.account_id.is_empty() && manifest.account_id != account.account_id {
-            anyhow::bail!("Account IDs in manifest.js and account.js disagree");
-        }
-    }
-    anyhow::ensure!(
-        !manifest.account_id.trim().is_empty(),
-        "Archive has no account ID in manifest.js or account.js"
-    );
 
     let threads = if args.jobs > 0 {
         args.jobs
