@@ -402,6 +402,10 @@ mod search_inference {
         embedding[0] = 1.0;
         storage.store_embedding_with_model("42", "like", &embedding, None, slot)?;
         storage.set_embedding_model(slot, model)?;
+        storage.set_meta(
+            &format!("embedding_pipeline.{slot}"),
+            xf::storage::EMBEDDING_PIPELINE_REVISION,
+        )?;
         storage.set_primary_embedding_model_id(slot)?;
         Ok(dir)
     }
@@ -534,6 +538,70 @@ mod search_inference {
                 .map(|result| result.id)
                 .collect(),
         )
+    }
+
+    #[test]
+    fn daemon_query_inputs_preserve_retrieval_roles_for_every_search_tier() -> anyhow::Result<()> {
+        for (model, dimension, expected) in [
+            ("multilingual-e5-small", 384, "query: needle"),
+            ("nomic-embed-text-v1.5", 768, "search_query: needle"),
+            ("all-MiniLM-L6-v2", 384, "needle"),
+        ] {
+            for (slot, flags) in [
+                ("default", vec!["--mode", "semantic"]),
+                ("fast", vec!["--fast-only"]),
+                ("quality", vec!["--quality-only"]),
+            ] {
+                let dir = fixture(slot, model, dimension)?;
+                let mut vector = vec![0.0; dimension];
+                vector[0] = 1.0;
+                let stub = respond_once(
+                    &dir,
+                    Response::Embeddings {
+                        vectors: vec![vector],
+                    },
+                )?;
+                let output = command(&dir).args(flags).output()?;
+                assert_eq!(result_ids(&output)?, ["42"]);
+                assert!(matches!(
+                    stub.join().expect("daemon stub panicked")?,
+                    Request::Embed { texts, model: requested, dims: Some(dims) }
+                        if requested == model && dims == dimension && texts == [expected]
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_retrieval_indexes_require_reindexing_before_inference() -> anyhow::Result<()> {
+        for (model, dimension) in [
+            ("multilingual-e5-small", 384),
+            ("nomic-embed-text-v1.5", 768),
+            ("static-retrieval-mrl-en-v1", 1024),
+        ] {
+            for (slot, flags) in [
+                ("default", vec!["--mode", "semantic"]),
+                ("fast", vec!["--fast-only"]),
+                ("quality", vec!["--quality-only"]),
+            ] {
+                let dir = fixture(slot, model, dimension)?;
+                let storage = Storage::open(dir.path().join("archive.db"))?;
+                storage.set_meta(&format!("embedding_pipeline.{slot}"), "legacy")?;
+                drop(storage);
+
+                let output = command(&dir)
+                    .env("XF_DAEMON", "false")
+                    .args(flags)
+                    .output()?;
+                assert!(!output.status.success(), "Legacy {slot} index was accepted");
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert!(error.contains("xf index"), "{error}");
+                assert!(error.contains(model), "{error}");
+                assert!(error.contains(slot), "{error}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1785,54 +1853,54 @@ async fn test_protocol_version_mismatch_rejected() {
 
     let daemon = DaemonProcess::spawn().await.expect("spawn daemon");
 
-    // Connect directly to socket
-    let mut stream = UnixStream::connect(&daemon.socket_path)
-        .await
-        .expect("connect to socket");
+    // Reject both the legacy inference semantics and an unknown future version.
+    for version in [1, 99] {
+        let mut stream = UnixStream::connect(&daemon.socket_path)
+            .await
+            .expect("connect to socket");
 
-    // Create an envelope with wrong protocol version
-    let bad_envelope = Envelope {
-        version: 99, // Wrong version (current is 1)
-        id: 1,
-        payload: rmp_serde::to_vec(&Request::Health).expect("serialize request"),
-    };
+        let bad_envelope = Envelope {
+            version,
+            id: 1,
+            payload: rmp_serde::to_vec(&Request::Health).expect("serialize request"),
+        };
 
-    let bytes = rmp_serde::to_vec(&bad_envelope).expect("serialize envelope");
+        let bytes = rmp_serde::to_vec(&bad_envelope).expect("serialize envelope");
 
-    // Write length-prefixed message
-    stream
-        .write_u32(bytes.len() as u32)
-        .await
-        .expect("write length");
-    stream.write_all(&bytes).await.expect("write payload");
+        stream
+            .write_u32(bytes.len() as u32)
+            .await
+            .expect("write length");
+        stream.write_all(&bytes).await.expect("write payload");
 
-    // Read response
-    let len = stream.read_u32().await.expect("read response length");
-    let mut buf = vec![0u8; len as usize];
-    stream.read_exact(&mut buf).await.expect("read response");
+        let len = stream.read_u32().await.expect("read response length");
+        let mut buf = vec![0u8; len as usize];
+        stream.read_exact(&mut buf).await.expect("read response");
 
-    let response_envelope: Envelope = rmp_serde::from_slice(&buf).expect("decode envelope");
-    let response: Response =
-        rmp_serde::from_slice(&response_envelope.payload).expect("decode response");
+        let response_envelope: Envelope = rmp_serde::from_slice(&buf).expect("decode envelope");
+        let response: Response =
+            rmp_serde::from_slice(&response_envelope.payload).expect("decode response");
 
-    match response {
-        Response::Error { code, message } => {
-            assert_eq!(
-                code,
-                error_codes::VERSION_MISMATCH,
-                "Expected VERSION_MISMATCH error code"
-            );
-            assert!(
-                message.contains("version"),
-                "Error message should mention version: {message}"
-            );
-            tracing::info!(
-                code,
-                message = message.as_str(),
-                "Version mismatch error received"
-            );
+        match response {
+            Response::Error { code, message } => {
+                assert_eq!(
+                    code,
+                    error_codes::VERSION_MISMATCH,
+                    "Expected VERSION_MISMATCH error code for protocol {version}"
+                );
+                assert!(
+                    message.contains("version"),
+                    "Error message should mention version: {message}"
+                );
+                tracing::info!(
+                    code,
+                    version,
+                    message = message.as_str(),
+                    "Version mismatch error received"
+                );
+            }
+            _ => panic!("Expected Error response, got {response:?}"),
         }
-        _ => panic!("Expected Error response, got {response:?}"),
     }
 }
 

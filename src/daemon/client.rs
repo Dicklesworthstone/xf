@@ -317,7 +317,8 @@ impl DaemonClient {
 
         if resp_envelope.version != PROTOCOL_VERSION {
             anyhow::bail!(
-                "protocol version mismatch: got {}, expected {PROTOCOL_VERSION}",
+                "protocol version mismatch: got {}, expected {PROTOCOL_VERSION}; \
+                 stop the daemon with its original xf binary, then start it with the current binary",
                 resp_envelope.version
             );
         }
@@ -664,6 +665,60 @@ impl Default for InferenceMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_daemon_embeddings_are_rejected() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let socket = dir.path().join("legacy-daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let mut client = DaemonClient::with_config(ClientConfig {
+            max_retries: 0,
+            request_timeout: Duration::from_secs(1),
+            ..ClientConfig::default()
+                .with_socket_path(socket)
+                .without_auto_spawn()
+        });
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut bytes = vec![0; stream.read_u32().await? as usize];
+            stream.read_exact(&mut bytes).await?;
+            let request: Envelope = rmp_serde::from_slice(&bytes)?;
+            assert_eq!(request.version, PROTOCOL_VERSION);
+            assert!(matches!(request.to_request()?, Request::Embed { .. }));
+
+            // Valid dimensions and finite unit vectors cannot establish whether
+            // an old backend used the current normalization semantics.
+            let mut response = Envelope::from_response(
+                request.id,
+                &Response::Embeddings {
+                    vectors: vec![vec![0.6, 0.8]],
+                },
+            )?;
+            response.version = 1;
+            let bytes = rmp_serde::to_vec(&response)?;
+            stream.write_u32(u32::try_from(bytes.len())?).await?;
+            stream.write_all(&bytes).await?;
+            anyhow::Ok(())
+        });
+
+        let error = client
+            .embed(
+                &["search_query: rust"],
+                Some("nomic-embed-text-v1.5"),
+                Some(2),
+            )
+            .await
+            .expect_err("legacy vectors must not enter the current embedding space");
+        assert!(
+            error
+                .to_string()
+                .contains("protocol version mismatch: got 1")
+        );
+        assert!(error.to_string().contains("original xf binary"));
+        server.await??;
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[tokio::test]

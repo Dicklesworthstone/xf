@@ -1127,6 +1127,27 @@ Queries and non-post content retain the normalization pipeline:
 
 This ensures semantically equivalent text produces identical embeddings.
 
+### Model Input Conventions and Upgrades
+
+[E5](https://huggingface.co/intfloat/multilingual-e5-small) retrieval uses `query: `
+for searches and `passage: ` for archived documents.
+[Nomic v1.5](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5) uses
+`search_query: ` and `search_document: `. xf supplies these
+instructions in local and daemon inference and counts their tokens when splitting
+documents. Stored archive text and chunk byte offsets retain the original content.
+Nomic vectors are centered and normalized at their native dimension before any
+MRL projection; reduced vectors are normalized again after projection.
+
+When upgrading from versions that generated unprefixed or truncated embeddings,
+rerun your existing `xf index` command with the same model, dimensions, and tier
+options. Affected vectors are regenerated and published atomically, then reused on
+later imports; `--force` is unnecessary. Search detects older E5, Nomic, and Static
+MRL index generations and requests this rebuild before using their vectors. If a
+daemon is running, stop it with
+`xf daemon stop` **before replacing the older binary**, then start the updated
+daemon with `xf daemon start`. An older daemon reports a protocol-version mismatch
+to the updated client until it is restarted.
+
 ## Real-World Recipes
 
 Here are practical examples for common tasks:

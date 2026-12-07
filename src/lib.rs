@@ -300,7 +300,7 @@ pub fn generate_embeddings(storage: &Storage, show_progress: bool) -> Result<()>
 /// Panics only if the progress bar template is invalid (a programming error).
 #[allow(clippy::too_many_lines)]
 pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConfig) -> Result<()> {
-    use crate::canonicalize::{canonicalize_for_embedding, content_hash};
+    use crate::canonicalize::canonicalize_for_embedding;
     use crate::embedder::Embedder;
     use colored::Colorize;
     use indicatif::{ProgressBar, ProgressStyle};
@@ -472,7 +472,7 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
             }
 
             // Compute content hash for deduplication
-            let hash = content_hash(&canonical);
+            let hash = embedding_content_hash(embedder, &canonical);
 
             // Skip if this doc already has the same content hash.
             if let Some(existing_hash) = existing_hashes_by_doc
@@ -668,6 +668,41 @@ pub(crate) fn stored_model_matches_target(
     Ok(true)
 }
 
+/// Hash the model's complete document input and include the MRL pipeline
+/// revision. Rebuild vectors generated without retrieval instructions, complete
+/// token windows, or normalized coordinates even when the archive is unchanged.
+/// Models unaffected by those corrections retain their existing reuse hashes.
+pub(crate) fn embedding_content_hash(
+    embedder: &dyn crate::embedder::Embedder,
+    text: &str,
+) -> [u8; 32] {
+    let input = crate::embedder::embedding_input(
+        embedder.model_name(),
+        text,
+        crate::embedder::EmbeddingPurpose::Document,
+    );
+    let revision: &[u8] =
+        if crate::model_registry::ModelRegistry::canonical_embedder_name(embedder.model_name())
+            == Some(crate::model_registry::EMBEDDER_NOMIC_V15)
+        {
+            // Centering changes Nomic's vector space independently of its
+            // prompt. A legacy document may literally contain that prompt.
+            b"\xffxf:nomic-retrieval-layer-norm:v1\0"
+        } else if embedder.supports_mrl() {
+            b"\xffxf:mrl-normalized-windows:v1\0"
+        } else {
+            return crate::canonicalize::content_hash(input.as_ref());
+        };
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    // The non-UTF-8 prefix cannot alias the bytes of an older plain-text hash.
+    context.update(revision);
+    context.update(input.as_bytes());
+    let digest = context.finish();
+    let mut hash = [0; 32];
+    hash.copy_from_slice(digest.as_ref());
+    hash
+}
+
 /// Keep the batch path for short messages, but never let canonicalization or
 /// model truncation discard the tail of a long document of any archive type.
 pub(crate) fn document_needs_chunks(
@@ -708,7 +743,7 @@ pub(crate) fn embed_document_chunks(
         .map(|range| {
             (
                 range.clone(),
-                crate::canonicalize::content_hash(&text[range.clone()]),
+                embedding_content_hash(embedder, &text[range.clone()]),
             )
         })
         .collect();
@@ -756,10 +791,8 @@ pub(crate) fn embed_hashed_documents(
     documents
         .par_iter()
         .map(|(doc_id, canonical, hash)| {
-            let input =
-                crate::fastembed_embedder::prepare_document_text(embedder.model_name(), canonical);
             let embedding = embedder
-                .embed(&input)
+                .embed_document(canonical)
                 .map_err(|e| anyhow::anyhow!("Cannot embed document {doc_id}: {e}"))?;
             validate_generated_embedding(&embedding, embedder.dimension(), doc_id)?;
             Ok((*hash, embedding))
@@ -792,7 +825,7 @@ fn generate_embeddings_for_model(
     config: &EmbeddingConfig,
     model_id: &str,
 ) -> Result<()> {
-    use crate::canonicalize::{canonicalize_for_embedding, content_hash};
+    use crate::canonicalize::canonicalize_for_embedding;
     use crate::embedder::Embedder;
     use colored::Colorize;
     use indicatif::{ProgressBar, ProgressStyle};
@@ -884,7 +917,7 @@ fn generate_embeddings_for_model(
                 }
                 continue;
             }
-            let hash = content_hash(&canonical);
+            let hash = embedding_content_hash(embedder, &canonical);
             if let Some(existing_hash) = existing_hashes_by_doc
                 .get(doc_id)
                 .and_then(|by_type| by_type.get(*doc_type))
@@ -1075,12 +1108,13 @@ mod tests {
     use crate::model::{DirectMessage, DmConversation, GrokMessage};
     use anyhow::Result;
     use chrono::{DateTime, Duration, TimeZone, Utc};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration as StdDuration;
 
     type EmbedBatch = Vec<(String, String, Vec<f32>, Option<[u8; 32]>)>;
 
     #[test]
-    fn gemma_ingestion_prompts_documents_and_keeps_source_chunk_hashes() -> Result<()> {
+    fn gemma_ingestion_prompts_documents_and_keeps_source_chunk_offsets() -> Result<()> {
         use crate::embedder::EmbedderResult;
         use std::sync::Mutex;
 
@@ -1090,7 +1124,7 @@ mod tests {
                 self.0.lock().unwrap().push(input.to_string());
                 Ok(vec![1.0])
             }
-            fn id(&self) -> &str {
+            fn id(&self) -> &'static str {
                 crate::model_registry::EMBEDDER_EMBEDDINGGEMMA_300M
             }
             fn dimension(&self) -> usize {
@@ -1106,7 +1140,8 @@ mod tests {
 
         let model = RecordingGemma(Mutex::default());
         let storage = Storage::open_memory()?;
-        let hash = content_hash("short");
+        let hash = content_hash("title: none | text: short");
+        assert_eq!(super::embedding_content_hash(&model, "short"), hash);
         let rows = super::embed_hashed_documents(&model, &[("doc".into(), "short".into(), hash)])?;
         assert_eq!(rows[0].0, hash);
         let text = "firstsecond";
@@ -1124,8 +1159,8 @@ mod tests {
             "tweet",
             "quality",
             &[
-                (0..5, content_hash("first")),
-                (5..11, content_hash("second"))
+                (0..5, content_hash("title: none | text: first")),
+                (5..11, content_hash("title: none | text: second"))
             ],
             1,
         )?);
@@ -1166,6 +1201,307 @@ mod tests {
         fn is_semantic(&self) -> bool {
             true
         }
+    }
+
+    #[derive(Default)]
+    struct CountingMrlEmbedder {
+        calls: AtomicUsize,
+    }
+
+    impl Embedder for CountingMrlEmbedder {
+        fn embed(&self, _text: &str) -> crate::embedder::EmbedderResult<Vec<f32>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.truncate_embedding(&[0.3, 0.4, 0.866_025_4], 2)
+        }
+
+        fn dimension(&self) -> usize {
+            2
+        }
+
+        fn id(&self) -> &'static str {
+            "fixture-mrl"
+        }
+
+        fn is_semantic(&self) -> bool {
+            true
+        }
+
+        fn supports_mrl(&self) -> bool {
+            true
+        }
+    }
+
+    struct RetrievalEmbedder {
+        name: &'static str,
+        mrl: bool,
+        inputs: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Embedder for RetrievalEmbedder {
+        fn embed(&self, text: &str) -> crate::embedder::EmbedderResult<Vec<f32>> {
+            self.inputs.lock().unwrap().push(text.to_string());
+            Ok(vec![0.0, 1.0])
+        }
+
+        fn dimension(&self) -> usize {
+            2
+        }
+
+        fn id(&self) -> &str {
+            self.name
+        }
+
+        fn is_semantic(&self) -> bool {
+            true
+        }
+
+        fn supports_mrl(&self) -> bool {
+            self.mrl
+        }
+    }
+
+    #[test]
+    fn retrieval_instructions_rebuild_old_vectors_once_in_every_slot() -> Result<()> {
+        let text = "The archived café and 中文 text remain unchanged.";
+        let legacy_mrl = CountingMrlEmbedder::default();
+        for (name, prefix, mrl) in [
+            ("multilingual-e5-small", "passage: ", false),
+            ("nomic-embed-text-v1.5", "search_document: ", true),
+        ] {
+            // Nomic must also invalidate the previous MRL repair's hash, not
+            // just the original unversioned hash of the plain document text.
+            let old_hash = if mrl {
+                super::embedding_content_hash(&legacy_mrl, text)
+            } else {
+                content_hash(text)
+            };
+            let prepared = format!("{prefix}{text}");
+            for model_id in ["default", "fast", "quality"] {
+                let storage = Storage::open_memory()?;
+                let model = RetrievalEmbedder {
+                    name,
+                    mrl,
+                    inputs: std::sync::Mutex::default(),
+                };
+                let new_hash = super::embedding_content_hash(&model, text);
+                assert_ne!(new_hash, old_hash);
+                if !mrl {
+                    assert_eq!(new_hash, content_hash(&prepared));
+                }
+
+                storage.set_embedding_model(model_id, name)?;
+                let old_chunks = [(0..text.len(), old_hash)];
+                storage.store_document_chunks(
+                    "post",
+                    "tweet",
+                    model_id,
+                    &old_chunks,
+                    &[vec![1.0, 0.0]],
+                )?;
+                let generation = storage.get_embedding_generation(model_id)?;
+                let stage = storage.stage_embedding_slot(model_id, true)?;
+                assert_eq!(
+                    super::embed_document_chunks(
+                        stage.storage(),
+                        &model,
+                        "post",
+                        "tweet",
+                        text,
+                        model_id,
+                    )?,
+                    1
+                );
+                assert_eq!(
+                    model.inputs.lock().unwrap().as_slice(),
+                    std::slice::from_ref(&prepared)
+                );
+                assert!(storage.document_chunks_match(
+                    "post",
+                    "tweet",
+                    model_id,
+                    &old_chunks,
+                    2
+                )?);
+                assert_eq!(storage.get_embedding_generation(model_id)?, generation);
+
+                storage.publish_embedding_slot(stage, model_id, name)?;
+                assert!(storage.document_chunks_match(
+                    "post",
+                    "tweet",
+                    model_id,
+                    &[(0..text.len(), new_hash)],
+                    2,
+                )?);
+                assert_eq!(storage.get_embedding("post", "tweet")?.unwrap(), [0.0, 1.0]);
+                assert_ne!(storage.get_embedding_generation(model_id)?, generation);
+
+                let next_stage = storage.stage_embedding_slot(model_id, true)?;
+                assert_eq!(
+                    super::embed_document_chunks(
+                        next_stage.storage(),
+                        &model,
+                        "post",
+                        "tweet",
+                        text,
+                        model_id,
+                    )?,
+                    0
+                );
+                assert_eq!(model.inputs.lock().unwrap().len(), 1);
+            }
+
+            // Short non-tweet documents use the separate hashed-document path.
+            let model = RetrievalEmbedder {
+                name,
+                mrl,
+                inputs: std::sync::Mutex::default(),
+            };
+            let expected_hash = super::embedding_content_hash(&model, text);
+            let documents = [("message".to_string(), text.to_string(), expected_hash)];
+            let generated = super::embed_hashed_documents(&model, &documents)?;
+            assert_eq!(generated, vec![(expected_hash, vec![0.0, 1.0])]);
+            assert_eq!(*model.inputs.lock().unwrap(), [prepared]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nomic_layer_norm_revision_excludes_legacy_literal_prefix_cache_hits() -> Result<()> {
+        let text = "body containing café and 中文";
+        let prepared = format!("search_document: {text}");
+        let legacy_mrl = CountingMrlEmbedder::default();
+        let legacy_prefixed_hash = super::embedding_content_hash(&legacy_mrl, &prepared);
+        let storage = Storage::open_memory()?;
+        // This old archived document literally started with the new prefix.
+        // Its raw input equals the new document's prepared input, but it was
+        // embedded before the full-vector LayerNorm correction.
+        storage.store_embeddings_batch_with_model(
+            &[(
+                "legacy".to_string(),
+                "like".to_string(),
+                vec![1.0, 0.0],
+                Some(legacy_prefixed_hash),
+            )],
+            "default",
+        )?;
+        assert_eq!(
+            storage
+                .load_embeddings_by_hashes_for_model(&[legacy_prefixed_hash], "default")?
+                .len(),
+            1
+        );
+        for name in ["nomic-embed-text-v1.5", "NOMIC-AI/NOMIC-EMBED-TEXT-V1.5"] {
+            // The model's normalization revision is independent of whether
+            // the caller asks for its native or a truncated representation.
+            for mrl in [false, true] {
+                let model = RetrievalEmbedder {
+                    name,
+                    mrl,
+                    inputs: std::sync::Mutex::default(),
+                };
+                let current_hash = super::embedding_content_hash(&model, text);
+                assert_ne!(current_hash, content_hash(text));
+                assert_ne!(current_hash, content_hash(&prepared));
+                assert_ne!(
+                    current_hash,
+                    super::embedding_content_hash(&legacy_mrl, text)
+                );
+                assert_ne!(current_hash, legacy_prefixed_hash);
+                assert!(
+                    storage
+                        .load_embeddings_by_hashes_for_model(&[current_hash], "default")?
+                        .is_empty()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mrl_hash_revision_preserves_other_models_and_distinguishes_legacy_vectors() {
+        let hash_model = HashEmbedder::default();
+        let semantic_model = FailingEmbedder {
+            missing_batch: false,
+        };
+        let mrl_model = CountingMrlEmbedder::default();
+        for text in ["", "identical archived text", "Unicode é 🦀\0body"] {
+            let legacy = content_hash(text);
+            assert_eq!(super::embedding_content_hash(&hash_model, text), legacy);
+            assert_eq!(super::embedding_content_hash(&semantic_model, text), legacy);
+            assert_ne!(super::embedding_content_hash(&mrl_model, text), legacy);
+        }
+    }
+
+    #[test]
+    fn legacy_mrl_chunks_are_regenerated_atomically_then_reused() -> Result<()> {
+        let text = "The archived text, model and chunk boundaries are unchanged.";
+        let legacy_chunks = [(0..text.len(), content_hash(text))];
+        for model_id in ["default", "fast", "quality"] {
+            let storage = Storage::open_memory()?;
+            let model = CountingMrlEmbedder::default();
+            storage.set_embedding_model(model_id, model.model_name())?;
+            storage.store_document_chunks(
+                "post",
+                "tweet",
+                model_id,
+                &legacy_chunks,
+                &[vec![0.3, 0.4]],
+            )?;
+            let legacy_vector = storage.get_embedding("post", "tweet")?.unwrap();
+            let legacy_generation = storage.get_embedding_generation(model_id)?;
+
+            let stage = storage.stage_embedding_slot(model_id, true)?;
+            let replaced = super::embed_document_chunks(
+                stage.storage(),
+                &model,
+                "post",
+                "tweet",
+                text,
+                model_id,
+            )?;
+            assert_eq!(
+                replaced, 1,
+                "legacy vectors must not pass the unchanged-text cache check"
+            );
+            assert_eq!(model.calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                storage.get_embedding("post", "tweet")?.unwrap(),
+                legacy_vector
+            );
+            assert_eq!(
+                storage.get_embedding_generation(model_id)?,
+                legacy_generation
+            );
+            assert!(storage.document_chunks_match("post", "tweet", model_id, &legacy_chunks, 2)?);
+
+            storage.publish_embedding_slot(stage, model_id, model.model_name())?;
+            let repaired = storage.get_embedding("post", "tweet")?.unwrap();
+            assert!((crate::embedder::dot_product(&repaired, &repaired) - 1.0).abs() < 0.001);
+            assert_ne!(repaired, legacy_vector);
+            assert_ne!(
+                storage.get_embedding_generation(model_id)?,
+                legacy_generation
+            );
+
+            let next_stage = storage.stage_embedding_slot(model_id, true)?;
+            assert_eq!(
+                super::embed_document_chunks(
+                    next_stage.storage(),
+                    &model,
+                    "post",
+                    "tweet",
+                    text,
+                    model_id,
+                )?,
+                0
+            );
+            assert_eq!(
+                model.calls.load(Ordering::Relaxed),
+                1,
+                "repaired vectors should reuse the next import"
+            );
+        }
+        Ok(())
     }
 
     #[test]

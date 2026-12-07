@@ -318,7 +318,7 @@ impl EmbeddingPass<'_> {
         model_name: &str,
         use_semantic: bool,
     ) -> anyhow::Result<()> {
-        use crate::canonicalize::{canonicalize_for_embedding, content_hash};
+        use crate::canonicalize::canonicalize_for_embedding;
         use crate::embedder::Embedder;
         use crate::hash_embedder::HashEmbedder;
         use crate::model_registry::{EmbedderConfig as RegistryConfig, ModelRegistry};
@@ -419,7 +419,7 @@ impl EmbeddingPass<'_> {
                     completed_docs += 1;
                     continue;
                 }
-                let hash = content_hash(&canonical);
+                let hash = crate::embedding_content_hash(embedder, &canonical);
                 if let Some(existing_hash) = existing_hashes_by_doc
                     .get(doc_id)
                     .and_then(|by_type| by_type.get(*doc_type))

@@ -19,6 +19,10 @@ use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf};
 use tracing::info;
 
 const SCHEMA_VERSION: i32 = 8;
+
+/// Input preparation and vector geometry used by newly published embeddings.
+pub const EMBEDDING_PIPELINE_REVISION: &str = "retrieval-v2";
+
 // SQLite default limit on host parameters is usually 999 or 32766.
 // We use a safe batch size to avoid "too many SQL variables" errors.
 const SQLITE_BATCH_SIZE: usize = 900;
@@ -676,6 +680,10 @@ impl Storage {
         format!("embedding_model.{model_id}")
     }
 
+    fn embedding_pipeline_meta_key(model_id: &str) -> String {
+        format!("embedding_pipeline.{model_id}")
+    }
+
     /// Record which embedder model produced the embeddings stored under
     /// `model_id` (e.g. "default", "fast", "quality").
     ///
@@ -689,6 +697,12 @@ impl Storage {
         let tx = self.conn.unchecked_transaction()?;
         if self.get_embedding_model(model_id)?.as_deref() != Some(model_name) {
             self.set_meta(&Self::embedding_model_meta_key(model_id), model_name)?;
+            // Changing a label does not regenerate its vectors. Only a
+            // completed publication can certify the current pipeline.
+            tx.execute(
+                "DELETE FROM meta WHERE key = ?",
+                params![Self::embedding_pipeline_meta_key(model_id)],
+            )?;
             self.invalidate_embedding_generation(model_id)?;
         }
         tx.commit()?;
@@ -703,6 +717,16 @@ impl Storage {
     /// Returns an error if the database query fails.
     pub fn get_embedding_model(&self, model_id: &str) -> Result<Option<String>> {
         self.get_meta(&Self::embedding_model_meta_key(model_id))
+    }
+
+    /// Pipeline revision recorded when this slot was successfully published.
+    /// Legacy vectors have no revision until they are regenerated and published.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the metadata query fails.
+    pub fn get_embedding_pipeline_revision(&self, model_id: &str) -> Result<Option<String>> {
+        self.get_meta(&Self::embedding_pipeline_meta_key(model_id))
     }
 
     /// Identity of the vectors currently stored in one slot.
@@ -887,6 +911,10 @@ impl Storage {
         stage.storage.copy_embedding_slot_into(&tx, model_id)?;
         self.set_meta(&Self::embedding_model_meta_key(model_id), model_name)?;
         self.set_meta(&format!("embedding_generation.{model_id}"), &generation)?;
+        self.set_meta(
+            &Self::embedding_pipeline_meta_key(model_id),
+            EMBEDDING_PIPELINE_REVISION,
+        )?;
         if let Some(id) = job_id {
             self.complete_embedding_job(id)?;
         }
@@ -6796,6 +6824,69 @@ mod tests {
     }
 
     #[test]
+    fn embedding_pipeline_revision_requires_publication_for_each_slot() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        storage.store_tweets(&[create_test_tweet("post", "original body")])?;
+        let slots = ["default", "fast", "quality"];
+        for model_id in slots {
+            assert_eq!(storage.get_embedding_pipeline_revision(model_id)?, None);
+            storage.set_embedding_model(model_id, "current-model")?;
+            assert_eq!(storage.get_embedding_pipeline_revision(model_id)?, None);
+            let stage = storage.stage_embedding_slot(model_id, false)?;
+            stage.storage().store_embedding_with_model(
+                "post",
+                "tweet",
+                &[1.0, 0.0],
+                None,
+                model_id,
+            )?;
+            assert_eq!(storage.get_embedding_pipeline_revision(model_id)?, None);
+            storage.publish_embedding_slot(stage, model_id, "current-model")?;
+            assert_eq!(
+                storage
+                    .get_embedding_pipeline_revision(model_id)?
+                    .as_deref(),
+                Some(EMBEDDING_PIPELINE_REVISION)
+            );
+            storage.set_embedding_model(model_id, "current-model")?;
+            assert_eq!(
+                storage
+                    .get_embedding_pipeline_revision(model_id)?
+                    .as_deref(),
+                Some(EMBEDDING_PIPELINE_REVISION)
+            );
+        }
+
+        // Content invalidation removes obsolete vectors without changing the
+        // pipeline that produced all surviving vectors in those slots.
+        storage.store_tweets(&[create_test_tweet("post", "changed body")])?;
+        for model_id in slots {
+            assert_eq!(storage.embedding_count_for_model(model_id)?, 0);
+            assert_eq!(
+                storage
+                    .get_embedding_pipeline_revision(model_id)?
+                    .as_deref(),
+                Some(EMBEDDING_PIPELINE_REVISION)
+            );
+        }
+
+        for model_id in slots {
+            let other_revisions: Vec<_> = slots
+                .iter()
+                .map(|slot| Ok((*slot, storage.get_embedding_pipeline_revision(slot)?)))
+                .collect::<Result<_>>()?;
+            storage.set_embedding_model(model_id, "replacement-model")?;
+            assert_eq!(storage.get_embedding_pipeline_revision(model_id)?, None);
+            for (other, revision) in other_revisions {
+                if other != model_id {
+                    assert_eq!(storage.get_embedding_pipeline_revision(other)?, revision);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn embedding_publication_replaces_only_the_selected_slot() -> Result<()> {
         let storage = Storage::open_memory()?;
         storage.store_embedding("obsolete", "like", &[1.0, 0.0], None)?;
@@ -6842,6 +6933,7 @@ mod tests {
         let storage = Storage::open_memory()?;
         storage.store_embedding("old", "tweet", &[1.0, 0.0], None)?;
         storage.set_embedding_model("default", "old-model")?;
+        storage.set_meta("embedding_pipeline.default", "previous-pipeline")?;
         let before = storage.load_all_embeddings_raw_filtered(Some("default"))?;
         let generation = storage.get_embedding_generation("default")?;
         storage.conn.execute_batch(
@@ -6865,6 +6957,12 @@ mod tests {
         assert_eq!(
             storage.get_embedding_model("default")?.as_deref(),
             Some("old-model")
+        );
+        assert_eq!(
+            storage
+                .get_embedding_pipeline_revision("default")?
+                .as_deref(),
+            Some("previous-pipeline")
         );
         Ok(())
     }
@@ -7666,6 +7764,7 @@ mod tests {
         assert_eq!(stopped.error_message.as_deref(), Some("Cancelled"));
         assert_eq!(stopped.completed_docs, 0);
         assert_eq!(storage.embedding_count_for_model("fast")?, 0);
+        assert_eq!(storage.get_embedding_pipeline_revision("fast")?, None);
 
         assert!(storage.claim_embedding_job(quality, 2, &jobs.archive_id)?);
         let stage = storage.stage_embedding_slot("quality", false)?;
@@ -7680,6 +7779,7 @@ mod tests {
             })?
         );
         assert!(storage.embedding_job_is_running(replacement)?);
+        assert_eq!(storage.get_embedding_pipeline_revision("quality")?, None);
         Ok(())
     }
 
@@ -7687,6 +7787,8 @@ mod tests {
     fn job_publication_commits_vectors_generation_pointer_and_status_together() -> Result<()> {
         let storage = Storage::open_memory()?;
         storage.set_primary_embedding_model_id("default")?;
+        storage.set_embedding_model("fast", "old-model")?;
+        storage.set_meta("embedding_pipeline.fast", "previous-pipeline")?;
         let submission = storage.submit_embedding_jobs("db", &["fast"], 1)?;
         let id = submission.job_ids[0];
         assert!(storage.claim_embedding_job(id, 1, &submission.archive_id)?);
@@ -7701,6 +7803,10 @@ mod tests {
             )?;
             let generation = stage.storage().ensure_embedding_generation("fast")?;
             let published = storage.publish_embedding_job_slot(stage, "fast", "test", id, || {
+                assert_eq!(
+                    storage.get_embedding_pipeline_revision("fast")?.as_deref(),
+                    Some(EMBEDDING_PIPELINE_REVISION)
+                );
                 storage.set_primary_embedding_model_id("fast")?;
                 anyhow::ensure!(!fail, "simulated cache installation failure");
                 Ok(())
@@ -7710,11 +7816,19 @@ mod tests {
                 assert!(storage.embedding_job_is_running(id)?);
                 assert_eq!(storage.primary_embedding_model_id()?, "default");
                 assert_eq!(storage.embedding_count_for_model("fast")?, 0);
+                assert_eq!(
+                    storage.get_embedding_pipeline_revision("fast")?.as_deref(),
+                    Some("previous-pipeline")
+                );
             } else {
                 assert!(published?);
                 assert_eq!(storage.get_embedding_generation("fast")?, Some(generation));
                 assert_eq!(storage.embedding_count_for_model("fast")?, 1);
                 assert_eq!(storage.primary_embedding_model_id()?, "fast");
+                assert_eq!(
+                    storage.get_embedding_pipeline_revision("fast")?.as_deref(),
+                    Some(EMBEDDING_PIPELINE_REVISION)
+                );
                 assert_eq!(
                     storage.get_embedding_job(id)?.unwrap().status,
                     EmbeddingJobStatus::Completed

@@ -389,7 +389,10 @@ mod wire_format_tests {
     #[test]
     fn test_envelope_version_field() {
         let envelope = Envelope::from_request(1, &Request::Health).unwrap();
-        assert_eq!(envelope.version, 1, "Current protocol version should be 1");
+        assert_eq!(
+            envelope.version, 2,
+            "Retrieval instructions and Nomic normalization require protocol 2"
+        );
     }
 
     #[test]

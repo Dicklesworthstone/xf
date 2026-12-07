@@ -27,13 +27,14 @@
 //! A model recorded for one pass must never determine another pass's query
 //! embedder, even when their vectors have the same dimension.
 
-use crate::embedder::Embedder;
+use crate::embedder::{Embedder, EmbedderError, EmbedderResult, EmbeddingPurpose, embedding_input};
 use crate::fastembed_embedder::FastEmbedder;
 use crate::hash_embedder::HashEmbedder;
 use crate::model_registry::{
-    EMBEDDER_HASH_FNV1A_384, EMBEDDER_MINILM_L6_V2, EmbedderConfig, ModelRegistry,
+    EMBEDDER_E5_SMALL, EMBEDDER_HASH_FNV1A_384, EMBEDDER_MINILM_L6_V2, EMBEDDER_NOMIC_V15,
+    EMBEDDER_STATIC_MRL_EN_V1, EmbedderConfig, ModelRegistry,
 };
-use crate::storage::Storage;
+use crate::storage::{EMBEDDING_PIPELINE_REVISION, Storage};
 use anyhow::Context as _;
 
 /// Inference for a resolved query model. Local weights are loaded on demand and
@@ -70,8 +71,6 @@ impl QueryInference {
             .context("Missing query embedding dimension")?;
         let is_semantic =
             ModelRegistry::canonical_name(&self.config.model) != Some(EMBEDDER_HASH_FNV1A_384);
-        // Both the daemon protocol and the local model consume the prepared text.
-        let input = crate::fastembed_embedder::prepare_query_text(&self.config.model, text);
         if require_daemon || (prefer_daemon && is_semantic) {
             let client_cfg = crate::daemon::ClientConfig::default();
             let mut client = crate::daemon::DaemonClient::with_config(if require_daemon {
@@ -84,6 +83,9 @@ impl QueryInference {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
+                    // The daemon's generic Embed request accepts raw model
+                    // inputs. Send the same query instruction as local inference.
+                    let input = embedding_input(&self.config.model, text, EmbeddingPurpose::Query);
                     let mut vectors = rt.block_on(client.embed(
                         &[input.as_ref()],
                         Some(&self.config.model),
@@ -113,7 +115,7 @@ impl QueryInference {
             Some(embedder) => embedder,
             slot @ None => slot.insert(ModelRegistry::new().cached_embedder(&self.config)?),
         };
-        let embedding = local.embed(&input)?;
+        let embedding = local.embed_query(text)?;
         validate_query_embedding(&embedding, dimension)?;
         Ok(embedding)
     }
@@ -177,9 +179,10 @@ pub struct ResolvedQueryEmbedder {
     pub embedder: Box<dyn Embedder>,
     /// Human-readable description of how (and why) it was chosen.
     pub detail: String,
-    /// True when a semantic embedder was expected (the index holds semantic
-    /// embeddings) but the hash embedder had to be used instead. Results
-    /// will be severely degraded and callers MUST surface this loudly.
+    /// True when the expected semantic embedder cannot be used. Callers MUST
+    /// surface `detail` loudly. Model-loading failures may use a hash fallback;
+    /// incompatible stored pipelines instead return an embedder that refuses
+    /// inference so invalid vector comparisons cannot proceed.
     pub degraded: bool,
     /// True when the index itself was built with hash embeddings (so hash
     /// query embedding is correct, but no true semantic search is possible).
@@ -194,6 +197,32 @@ impl std::fmt::Debug for ResolvedQueryEmbedder {
             .field("degraded", &self.degraded)
             .field("hash_index", &self.hash_index)
             .finish()
+    }
+}
+
+/// Preserve the legacy resolver's return type without allowing a failed
+/// compatibility check to substitute hash vectors for a semantic index.
+struct UnavailableQueryEmbedder {
+    model: String,
+    dimension: usize,
+    reason: String,
+}
+
+impl Embedder for UnavailableQueryEmbedder {
+    fn embed(&self, _text: &str) -> EmbedderResult<Vec<f32>> {
+        Err(EmbedderError::Unavailable(self.reason.clone()))
+    }
+
+    fn dimension(&self) -> usize {
+        self.dimension
+    }
+
+    fn id(&self) -> &str {
+        &self.model
+    }
+
+    fn is_semantic(&self) -> bool {
+        true
     }
 }
 
@@ -292,6 +321,32 @@ pub fn plan_query_embedder_for_model(
     QueryEmbedderPlan::HashIndex { recorded: false }
 }
 
+/// Only these models changed document instructions or MRL processing. Legacy
+/// indexes from unaffected models retain their existing query behavior.
+fn ensure_current_embedding_pipeline(
+    storage: &Storage,
+    model_id: &str,
+    model: &str,
+) -> anyhow::Result<()> {
+    let canonical = ModelRegistry::canonical_embedder_name(model);
+    if !matches!(
+        canonical,
+        Some(EMBEDDER_E5_SMALL | EMBEDDER_NOMIC_V15 | EMBEDDER_STATIC_MRL_EN_V1)
+    ) {
+        return Ok(());
+    }
+    let revision = storage.get_embedding_pipeline_revision(model_id)?;
+    anyhow::ensure!(
+        revision.as_deref() == Some(EMBEDDING_PIPELINE_REVISION),
+        "The {model_id} index for '{}' uses an incompatible embedding pipeline ({}); \
+         rerun 'xf index <archive>' with the same model, dimensions, and tier options \
+         before semantic search",
+        canonical.unwrap_or(model),
+        revision.as_deref().unwrap_or("unversioned"),
+    );
+    Ok(())
+}
+
 /// Resolve a tier's query model and dimension without loading model weights.
 ///
 /// Daemon clients use this plan before attempting inference, so a warm daemon
@@ -300,7 +355,8 @@ pub fn plan_query_embedder_for_model(
 /// # Errors
 ///
 /// Returns an error if the configured model differs from the recorded model,
-/// the tier's model cannot be determined, or the metadata query fails.
+/// the tier's model cannot be determined, its embedding pipeline needs a
+/// rebuild, or the metadata query fails.
 pub fn tier_query_config(
     storage: &Storage,
     model_id: &str,
@@ -330,6 +386,7 @@ pub fn tier_query_config(
     };
     let canonical = ModelRegistry::canonical_name(&model)
         .ok_or_else(|| anyhow::anyhow!("unknown embedder: {model}"))?;
+    ensure_current_embedding_pipeline(storage, model_id, canonical)?;
     let mut cfg = EmbedderConfig::new(canonical);
     cfg.dimensions = Some(dimension);
     cfg.show_progress = false;
@@ -355,8 +412,9 @@ pub fn tier_query_embedder(
 
 /// Resolve the default query embedder for search.
 ///
-/// Never fails: on any error the hash embedder is returned with `degraded`
-/// set so callers can warn loudly instead of silently returning noise.
+/// Never fails: model-loading errors return a hash fallback marked `degraded`.
+/// Incompatible stored pipelines return an unavailable embedder instead, so
+/// callers cannot compare query vectors with obsolete document vectors.
 #[must_use]
 pub fn resolve_query_embedder(storage: &Storage) -> ResolvedQueryEmbedder {
     resolve_query_embedder_for_model(storage, DEFAULT_MODEL_ID)
@@ -384,6 +442,24 @@ fn resolve_plan(
 ) -> ResolvedQueryEmbedder {
     match plan {
         QueryEmbedderPlan::LoadModel { model, source } => {
+            if let Err(error) = ensure_current_embedding_pipeline(storage, model_id, &model) {
+                let detail = error.to_string();
+                let dimension = storage
+                    .sample_embedding(model_id)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |embedding| embedding.len());
+                return ResolvedQueryEmbedder {
+                    embedder: Box::new(UnavailableQueryEmbedder {
+                        model,
+                        dimension,
+                        reason: detail.clone(),
+                    }),
+                    detail,
+                    degraded: true,
+                    hash_index: false,
+                };
+            }
             let registry = ModelRegistry::new();
             let mut cfg = EmbedderConfig::new(&model);
             cfg.show_progress = false;
@@ -456,6 +532,68 @@ fn resolve_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_query_inference_uses_the_models_query_instruction_once() -> anyhow::Result<()> {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingEmbedder {
+            model: &'static str,
+            inputs: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Embedder for RecordingEmbedder {
+            fn embed(&self, text: &str) -> crate::embedder::EmbedderResult<Vec<f32>> {
+                self.inputs.lock().unwrap().push(text.to_string());
+                Ok(vec![1.0, 0.0])
+            }
+
+            fn dimension(&self) -> usize {
+                2
+            }
+
+            fn id(&self) -> &str {
+                self.model
+            }
+
+            fn is_semantic(&self) -> bool {
+                true
+            }
+        }
+
+        for (model, expected) in [
+            ("multilingual-e5-small", "query: vélo 自転車 🦀"),
+            ("intfloat/multilingual-e5-small", "query: vélo 自転車 🦀"),
+            ("nomic-embed-text-v1.5", "search_query: vélo 自転車 🦀"),
+            (
+                "nomic-ai/nomic-embed-text-v1.5",
+                "search_query: vélo 自転車 🦀",
+            ),
+            (
+                "embeddinggemma-300m",
+                "task: search result | query: vélo 自転車 🦀",
+            ),
+            (
+                "google/embeddinggemma-300m",
+                "task: search result | query: vélo 自転車 🦀",
+            ),
+            ("all-MiniLM-L6-v2", "vélo 自転車 🦀"),
+        ] {
+            let inputs = Arc::new(Mutex::new(Vec::new()));
+            let mut config = EmbedderConfig::new(model);
+            config.dimensions = Some(2);
+            let mut inference = QueryInference {
+                config,
+                local: Some(Box::new(RecordingEmbedder {
+                    model,
+                    inputs: Arc::clone(&inputs),
+                })),
+            };
+            assert_eq!(inference.embed("vélo 自転車 🦀", false, false)?, [1.0, 0.0]);
+            assert_eq!(*inputs.lock().unwrap(), [expected]);
+        }
+        Ok(())
+    }
 
     fn temp_storage() -> (tempfile::TempDir, Storage) {
         let dir = tempfile::tempdir().expect("create tempdir");
@@ -593,6 +731,105 @@ mod tests {
         let config = tier_query_config(&storage, "fast", Some("fnv1a"), None, 256).unwrap();
         assert_eq!(config.model, EMBEDDER_HASH_FNV1A_384);
         assert_eq!(config.dimensions, Some(256));
+    }
+
+    #[test]
+    fn affected_indexes_require_current_publication_before_query_inference() -> anyhow::Result<()> {
+        for model_id in ["default", "fast", "quality"] {
+            for (model, canonical) in [
+                (EMBEDDER_E5_SMALL, EMBEDDER_E5_SMALL),
+                ("INTFLOAT/MULTILINGUAL-E5-SMALL", EMBEDDER_E5_SMALL),
+                (EMBEDDER_NOMIC_V15, EMBEDDER_NOMIC_V15),
+                ("nomic-ai/nomic-embed-text-v1.5", EMBEDDER_NOMIC_V15),
+                (EMBEDDER_STATIC_MRL_EN_V1, EMBEDDER_STATIC_MRL_EN_V1),
+                (
+                    "sentence-transformers/static-retrieval-mrl-en-v1",
+                    EMBEDDER_STATIC_MRL_EN_V1,
+                ),
+            ] {
+                let storage = Storage::open_memory()?;
+                // An explicit model cannot bypass the guard for old metadata.
+                assert!(tier_query_config(&storage, model_id, Some(model), None, 2).is_err());
+                storage.store_embedding_with_model("post", "tweet", &[0.6, 0.8], None, model_id)?;
+                storage.set_embedding_model(model_id, model)?;
+                let error = tier_query_config(&storage, model_id, None, None, 2)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(model_id), "{error}");
+                assert!(error.contains(canonical), "{error}");
+                assert!(error.contains("xf index"), "{error}");
+
+                storage.set_meta(&format!("embedding_pipeline.{model_id}"), "legacy-v1")?;
+                assert!(tier_query_config(&storage, model_id, None, None, 2).is_err());
+
+                let stage = storage.stage_embedding_slot(model_id, false)?;
+                stage.storage().store_embedding_with_model(
+                    "post",
+                    "tweet",
+                    &[0.8, 0.6],
+                    None,
+                    model_id,
+                )?;
+                storage.publish_embedding_slot(stage, model_id, model)?;
+                let config = tier_query_config(&storage, model_id, None, None, 2)?;
+                assert_eq!(config.model, canonical);
+                assert_eq!(config.dimensions, Some(2));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_models_keep_legacy_query_planning_without_revision_metadata() -> anyhow::Result<()>
+    {
+        for model_id in ["default", "fast", "quality"] {
+            for model in [
+                "hash",
+                EMBEDDER_MINILM_L6_V2,
+                "bge-small-en-v1.5",
+                "potion-retrieval-32M",
+                "potion-multilingual-128M",
+                "embeddinggemma-300m",
+            ] {
+                let storage = Storage::open_memory()?;
+                storage.set_embedding_model(model_id, model)?;
+                assert_eq!(storage.get_embedding_pipeline_revision(model_id)?, None);
+                let config = tier_query_config(&storage, model_id, None, None, 384)?;
+                assert_eq!(
+                    Some(config.model.as_str()),
+                    ModelRegistry::canonical_name(model)
+                );
+            }
+        }
+        // A future/custom model is not presumed to have changed its vector
+        // space; normal model-resolution validation still applies separately.
+        ensure_current_embedding_pipeline(&Storage::open_memory()?, "default", "custom-model")?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_resolver_cannot_return_hash_vectors_for_obsolete_semantic_indexes()
+    -> anyhow::Result<()> {
+        for model_id in ["default", "fast", "quality"] {
+            for model in [
+                EMBEDDER_E5_SMALL,
+                EMBEDDER_NOMIC_V15,
+                EMBEDDER_STATIC_MRL_EN_V1,
+            ] {
+                let storage = Storage::open_memory()?;
+                storage.store_embedding_with_model("post", "tweet", &[0.6, 0.8], None, model_id)?;
+                storage.set_embedding_model(model_id, model)?;
+                let resolved = resolve_query_embedder_for_model(&storage, model_id);
+                assert!(resolved.degraded);
+                assert!(!resolved.hash_index);
+                assert_eq!(resolved.embedder.model_name(), model);
+                assert_eq!(resolved.embedder.dimension(), 2);
+                assert!(resolved.detail.contains("xf index"));
+                assert!(resolved.embedder.embed_query("rust").is_err());
+                assert!(resolved.embedder.embed_batch(&["rust"]).is_err());
+            }
+        }
+        Ok(())
     }
 
     #[test]

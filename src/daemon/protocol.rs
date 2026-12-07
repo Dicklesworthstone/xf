@@ -4,13 +4,16 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Protocol version. Increment on breaking changes.
-pub const PROTOCOL_VERSION: u8 = 1;
+/// Protocol version. Increment on breaking wire or inference semantics changes.
+///
+/// Version 2 requires normalized MRL vectors and full-vector Nomic centering.
+/// Version 1 peers can return incompatible vectors despite identical framing.
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// Envelope wrapping all messages for versioning and request correlation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Envelope {
-    /// Protocol version (always 1 for now).
+    /// Protocol version; peers must use the same inference semantics.
     pub version: u8,
     /// Client request ID for response correlation.
     pub id: u64,

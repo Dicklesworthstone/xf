@@ -656,6 +656,89 @@ mod tests {
         }
     }
 
+    /// A bounded model that fails instead of silently truncating its input.
+    struct WindowedMrlEmbedder;
+
+    impl Embedder for WindowedMrlEmbedder {
+        fn document_chunks(&self, text: &str) -> EmbedderResult<Vec<std::ops::Range<usize>>> {
+            if text == "chunk-error" {
+                return Err(EmbedderError::InvalidInput(
+                    "fixture chunk error".to_string(),
+                ));
+            }
+            crate::embedder::overlapping_chunks(text, |chunk| Ok(chunk.chars().count() <= 8))
+        }
+
+        fn embed(&self, text: &str) -> EmbedderResult<Vec<f32>> {
+            if text.chars().count() > 8 {
+                return Err(EmbedderError::InvalidInput(
+                    "fixture token limit exceeded".to_string(),
+                ));
+            }
+            let signal = if text.contains('Ω') { 1.0 } else { 0.0 };
+            let mut vector = vec![signal, 1.0, 1.0, 1.0];
+            crate::embedder::l2_normalize(&mut vector);
+            Ok(vector)
+        }
+
+        fn dimension(&self) -> usize {
+            4
+        }
+
+        fn id(&self) -> &'static str {
+            "windowed-mrl"
+        }
+
+        fn is_semantic(&self) -> bool {
+            true
+        }
+
+        fn supports_mrl(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn mrl_truncation_keeps_single_and_batch_vectors_normalized() {
+        let model = TruncateEmbedder::new(Box::new(WindowedMrlEmbedder), 2).unwrap();
+        let texts = ["plain", "tail Ω"];
+        let batch = model.embed_batch(&texts).unwrap();
+        for (text, vector) in texts.into_iter().zip(batch) {
+            assert_eq!(vector, model.embed(text).unwrap());
+            assert_eq!(vector.len(), 2);
+            assert!((crate::embedder::dot_product(&vector, &vector) - 1.0).abs() < 1e-6);
+        }
+        assert_eq!(model.embed("plain").unwrap(), vec![0.0, 1.0]);
+        let truncated_zero = model.inner.truncate_embedding(&[0.0; 4], 2).unwrap();
+        assert_eq!(truncated_zero, vec![0.0; 2]);
+        assert!(model.inner.truncate_embedding(&[0.6, 0.8], 3).is_err());
+    }
+
+    #[test]
+    fn mrl_document_indexing_preserves_model_windows_and_searchable_tails() -> anyhow::Result<()> {
+        let storage = crate::Storage::open_memory()?;
+        let model = TruncateEmbedder::new(Box::new(WindowedMrlEmbedder), 2)?;
+        let text = format!("{}tail Ω", "α🦀 middle ".repeat(12));
+        for kind in ["tweet", "dm"] {
+            assert!(crate::document_needs_chunks(&model, "long", kind, &text)?);
+            let count =
+                crate::embed_document_chunks(&storage, &model, "long", kind, &text, "default")?;
+            assert!(count > 1);
+            crate::embed_document_chunks(&storage, &model, "plain", kind, "plain", "default")?;
+        }
+        let index = crate::vector::InMemoryVectorIndex::load_from_storage(&storage)?;
+        let query = model.embed("Ω")?;
+        for kind in ["tweet", "dm"] {
+            let hits = index.search_top_k(&query, 2, Some(&[kind]));
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits[0].doc_id, "long");
+            assert_eq!(hits[1].doc_id, "plain");
+            assert!(hits[0].score > hits[1].score);
+        }
+        assert!(model.document_chunks("chunk-error").is_err());
+        Ok(())
+    }
+
     #[test]
     fn test_truncate_embedder_rejects_oversized_dimension() {
         let inner: Box<dyn Embedder> = Box::new(MockMrlEmbedder { dim: 384 });

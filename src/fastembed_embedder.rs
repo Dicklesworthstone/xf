@@ -29,7 +29,7 @@ use fastembed::{
     UserDefinedEmbeddingModel,
 };
 
-use crate::embedder::{Embedder, EmbedderError, EmbedderResult, l2_normalize};
+use crate::embedder::{Embedder, EmbedderError, EmbedderResult, normalize_embedding};
 use asupersync::Cx;
 use asupersync::runtime::{Runtime, RuntimeBuilder};
 use frankensearch_core::Embedder as FrankensearchEmbedder;
@@ -38,39 +38,28 @@ use frankensearch_embed::FastEmbedEmbedder as FsFastEmbedder;
 /// Format an archive document for the selected model's retrieval task.
 #[must_use]
 pub fn prepare_document_text<'a>(model_name: &str, text: &'a str) -> Cow<'a, str> {
-    retrieval_input(model_name, text, "title: none | text: ")
+    crate::embedder::embedding_input(
+        model_name,
+        text,
+        crate::embedder::EmbeddingPurpose::Document,
+    )
 }
 
 /// Format a search query for the selected model's retrieval task.
 #[must_use]
 pub fn prepare_query_text<'a>(model_name: &str, text: &'a str) -> Cow<'a, str> {
-    retrieval_input(model_name, text, "task: search result | query: ")
-}
-
-fn is_embeddinggemma(model_name: &str) -> bool {
-    model_name.eq_ignore_ascii_case(crate::model_registry::EMBEDDER_EMBEDDINGGEMMA_300M)
-        || model_name.eq_ignore_ascii_case("google/embeddinggemma-300m")
-}
-
-fn retrieval_input<'a>(model_name: &str, text: &'a str, prefix: &str) -> Cow<'a, str> {
-    if !text.is_empty() && is_embeddinggemma(model_name) {
-        Cow::Owned(format!("{prefix}{text}"))
-    } else {
-        Cow::Borrowed(text)
-    }
+    crate::embedder::embedding_input(model_name, text, crate::embedder::EmbeddingPurpose::Query)
 }
 
 fn truncate_transformer(
-    model_name: &str,
+    _model_name: &str,
     supports_mrl: bool,
     vector: &[f32],
     dimension: usize,
 ) -> EmbedderResult<Vec<f32>> {
-    let mut result = crate::embedder::truncate_mrl_prefix(supports_mrl, vector, dimension)?;
-    if is_embeddinggemma(model_name) {
-        l2_normalize(&mut result);
-    }
-    Ok(result)
+    // Full outputs already received their model-specific normalization. Every
+    // MRL model needs the retained coordinates normalized again after slicing.
+    crate::embedder::truncate_mrl_prefix(supports_mrl, vector, dimension)
 }
 
 /// Directory name where model files are stored.
@@ -560,9 +549,8 @@ impl Embedder for FastEmbedModelEmbedder {
             EmbedderError::Internal(format!("cannot disable tokenizer truncation: {e}"))
         })?;
         tokenizer.with_padding(None);
-        crate::embedder::overlapping_chunks(text, |chunk| {
-            let input = prepare_document_text(&self.model_name, chunk);
-            let encoded = tokenizer.encode(&*input, true).map_err(|e| {
+        crate::embedder::document_chunks_with_prompt(text, self.model_name(), |input| {
+            let encoded = tokenizer.encode(input, true).map_err(|e| {
                 EmbedderError::InvalidInput(format!("cannot tokenize document chunk: {e}"))
             })?;
             Ok(encoded.len() <= limit)
@@ -589,7 +577,7 @@ impl Embedder for FastEmbedModelEmbedder {
             .next()
             .ok_or_else(|| EmbedderError::Internal("no embedding returned".to_string()))?;
 
-        l2_normalize(&mut embedding);
+        normalize_embedding(self.model_name(), &mut embedding);
         Ok(embedding)
     }
 
@@ -622,7 +610,7 @@ impl Embedder for FastEmbedModelEmbedder {
         };
 
         for embedding in &mut embeddings {
-            l2_normalize(embedding);
+            normalize_embedding(self.model_name(), embedding);
         }
 
         let mut result = vec![Vec::new(); texts.len()];
@@ -690,6 +678,30 @@ mod tests {
             truncate_transformer(gemma, true, &[0.0; 3], 2).unwrap(),
             [0.0; 2]
         );
+    }
+
+    #[test]
+    fn transformer_retrieval_helpers_share_prompts_and_normalized_mrl() {
+        for (model, query_prefix, document_prefix) in [
+            ("intfloat/multilingual-e5-small", "query: ", "passage: "),
+            (
+                "nomic-ai/nomic-embed-text-v1.5",
+                "search_query: ",
+                "search_document: ",
+            ),
+        ] {
+            assert_eq!(prepare_query_text(model, "星"), format!("{query_prefix}星"));
+            assert_eq!(
+                prepare_document_text(model, "星"),
+                format!("{document_prefix}星")
+            );
+        }
+        let nomic = crate::model_registry::EMBEDDER_NOMIC_V15;
+        let mut full = [1.0, 2.0, 3.0, 4.0];
+        normalize_embedding(nomic, &mut full);
+        let reduced = truncate_transformer(nomic, true, &full, 2).unwrap();
+        assert!((reduced[0] + 0.948_683_3).abs() < 1e-6);
+        assert!((reduced[1] + 0.316_227_76).abs() < 1e-6);
     }
 
     #[test]

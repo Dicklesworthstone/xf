@@ -381,6 +381,10 @@ impl std::fmt::Debug for StaticMrlEmbedder {
 }
 
 impl Embedder for StaticMrlEmbedder {
+    fn document_chunks(&self, text: &str) -> EmbedderResult<Vec<std::ops::Range<usize>>> {
+        crate::embedder::token_limited_chunks(text, self.tokenizer.clone(), self.max_seq_len)
+    }
+
     fn embed(&self, text: &str) -> EmbedderResult<Vec<f32>> {
         if text.is_empty() {
             return Err(EmbedderError::InvalidInput("empty text".to_string()));
@@ -452,10 +456,10 @@ impl Embedder for StaticMrlEmbedder {
     }
 
     fn truncate_embedding(&self, embedding: &[f32], target_dim: usize) -> EmbedderResult<Vec<f32>> {
-        if target_dim == 0 || target_dim > self.native_dims {
+        if target_dim == 0 || target_dim > self.native_dims || target_dim > embedding.len() {
             return Err(EmbedderError::InvalidInput(format!(
-                "invalid target_dim {target_dim}: must be 1..={}",
-                self.native_dims
+                "invalid target_dim {target_dim}: must be 1..={} for this embedding",
+                self.native_dims.min(embedding.len())
             )));
         }
 
