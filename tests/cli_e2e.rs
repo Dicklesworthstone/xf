@@ -2460,6 +2460,13 @@ fn tweet_replies_only_includes_immediate_children_even_when_parent_is_missing() 
 #[test]
 fn indexing_bookmarks_before_text_sources_resolves_both_tweets_and_likes() {
     let (_archive, archive_path) = create_minimal_archive();
+    // The only text for the liked bookmark is in a later part of this export.
+    fs::write(archive_path.join("data/like-part1.js"), SAMPLE_LIKES).unwrap();
+    fs::write(
+        archive_path.join("data/like.js"),
+        r#"window.YTD.like.part0 = [{"like":{"tweetId":"9876543210987654322"}}]"#,
+    )
+    .unwrap();
     fs::write(
         archive_path.join("data/bookmark.js"),
         r#"window.YTD.bookmark.part0 = [

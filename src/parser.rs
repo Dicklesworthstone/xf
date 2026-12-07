@@ -481,7 +481,7 @@ impl ArchiveParser {
     pub fn parse_likes(&self) -> Result<Vec<Like>> {
         info!("Parsing likes...");
 
-        let mut likes = self.parse_searchable_records(&["like", "likes"], |item| {
+        let records = self.parse_searchable_records(&["like", "likes"], |item| {
             let like = &item["like"];
             Ok(Like {
                 tweet_id: Self::required_id(like, "tweetId")?.to_string(),
@@ -489,8 +489,31 @@ impl ArchiveParser {
                 expanded_url: like["expandedUrl"].as_str().map(String::from),
             })
         })?;
-        let mut seen_ids = HashSet::new();
-        likes.retain(|like| seen_ids.insert(like.tweet_id.clone()));
+        let mut likes: Vec<Like> = Vec::new();
+        let mut positions = HashMap::new();
+        for like in records {
+            match positions.entry(like.tweet_id.clone()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(likes.len());
+                    likes.push(like);
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let existing = &mut likes[*entry.get()];
+                    // Preserve first-seen order and each first nonempty field.
+                    // An ID-only copy must not hide text present in another part.
+                    for (stored, incoming) in [
+                        (&mut existing.full_text, like.full_text),
+                        (&mut existing.expanded_url, like.expanded_url),
+                    ] {
+                        if stored.as_deref().is_none_or(str::is_empty)
+                            && incoming.as_deref().is_some_and(|value| !value.is_empty())
+                        {
+                            *stored = incoming;
+                        }
+                    }
+                }
+            }
+        }
 
         info!("Parsed {} likes", likes.len());
         Ok(likes)
@@ -1919,15 +1942,18 @@ mod tests {
             &data_dir,
             "like.js",
             &serde_json::json!([
-                {"like": {"tweetId": "one", "fullText": "Original", "expandedUrl": "https://x.com/u/status/one"}}
+                {"like": {"tweetId": "one", "fullText": "Original"}},
+                {"like": {"tweetId": "two", "fullText": ""}},
+                {"like": {"tweetId": "whitespace", "fullText": " "}}
             ]),
         );
         write_data_part(
             &data_dir,
             "like-part1.js",
             &serde_json::json!([
-                {"like": {"tweetId": "one", "fullText": "Duplicate"}},
-                {"like": {"tweetId": "two", "fullText": "From part"}}
+                {"like": {"tweetId": "one", "fullText": "Duplicate", "expandedUrl": "https://x.com/u/status/one"}},
+                {"like": {"tweetId": "two", "fullText": "From part"}},
+                {"like": {"tweetId": "whitespace", "fullText": "Later"}}
             ]),
         );
         write_data_part(
@@ -1940,15 +1966,17 @@ mod tests {
 
         let parser = ArchiveParser::new(temp_dir.path());
         let likes = parser.parse_likes().unwrap();
-        assert_eq!(likes.len(), 3);
+        assert_eq!(likes.len(), 4);
         assert_eq!(likes[0].full_text.as_deref(), Some("Original"));
         assert_eq!(
             likes[0].expanded_url.as_deref(),
             Some("https://x.com/u/status/one")
         );
         assert_eq!(likes[1].tweet_id, "two");
-        assert_eq!(likes[2].tweet_id, "three");
-        assert_eq!(likes[2].full_text, None);
+        assert_eq!(likes[1].full_text.as_deref(), Some("From part"));
+        assert_eq!(likes[2].full_text.as_deref(), Some(" "));
+        assert_eq!(likes[3].tweet_id, "three");
+        assert_eq!(likes[3].full_text, None);
     }
 
     #[test]
