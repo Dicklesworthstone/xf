@@ -377,6 +377,10 @@ pub struct ListArgs {
     #[arg(default_value = "files")]
     pub what: ListTarget,
 
+    /// List conversations containing this exact archived participant ID
+    #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub participant: Option<String>,
+
     /// Limit number of items
     #[arg(long, short = 'n', default_value = "50")]
     pub limit: usize,

@@ -562,6 +562,7 @@ enum Command {
     },
     List {
         target: ListTarget,
+        participant: Option<String>,
     },
     Refine {
         filter: String,
@@ -1266,8 +1267,8 @@ impl ReplSession {
             Command::Search { query } => {
                 self.run_search(&query)?;
             }
-            Command::List { target } => {
-                self.run_list(target)?;
+            Command::List { target, participant } => {
+                self.run_list(target, participant.as_deref())?;
             }
             Command::Refine { filter } => {
                 self.run_refine(&filter)?;
@@ -1570,7 +1571,6 @@ impl ReplSession {
 
         let mut results = match self.search_mode {
             _ if scope.message_ids.as_deref().is_some_and(HashSet::is_empty) => Vec::new(),
-            _ if scope.message_ids.as_ref().is_some_and(|ids| ids.is_empty()) => Vec::new(),
             SearchMode::Lexical => lexical_results,
             SearchMode::Semantic | SearchMode::Hybrid => {
                 self.execute_semantic_or_hybrid(query, &scope, lexical_results, index_current)?
@@ -2126,7 +2126,7 @@ impl ReplSession {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn run_list(&self, target: ListTarget) -> Result<()> {
+    fn run_list(&self, target: ListTarget, participant: Option<&str>) -> Result<()> {
         debug!(?target, "Listing items");
         match target {
             ListTarget::Tweets => {
@@ -2252,7 +2252,9 @@ impl ReplSession {
                 }
             }
             ListTarget::Conversations => {
-                let rooms = self.storage.get_dm_conversation_summaries(Some(self.page_size))?;
+                let rooms = self
+                    .storage
+                    .list_dm_conversation_summaries(participant, Some(self.page_size))?;
                 println!("{} DM conversations shown", format_number_usize(rooms.len()));
                 for room in rooms {
                     let name = room.name.map(|n| format!("  {n}")).unwrap_or_default();
@@ -2631,7 +2633,25 @@ fn parse_command(input: &str) -> Result<Command> {
         "list" | "l" => {
             let target = parts.get(1).copied().unwrap_or("tweets");
             let target = parse_list_target(target)?;
-            Ok(Command::List { target })
+            let participant = if parts.len() > 2 {
+                anyhow::ensure!(
+                    matches!(target, ListTarget::Conversations),
+                    "--participant is only supported by list conversations"
+                );
+                let tokens = refine_tokens(input)?;
+                let id = match &tokens[2..] {
+                    [flag, id] if flag == "--participant" => Some(id.as_str()),
+                    [arg] => arg.strip_prefix("--participant="),
+                    _ => None,
+                };
+                let id = id
+                    .filter(|id| !id.is_empty())
+                    .context("Usage: list conversations --participant ID")?;
+                Some(id.to_owned())
+            } else {
+                None
+            };
+            Ok(Command::List { target, participant })
         }
         "refine" | "r" => {
             let filter = input.trim_start()[parts[0].len()..].trim().to_string();
@@ -2990,6 +3010,7 @@ fn print_help(command: Option<&str>) {
             println!(
                 "  Targets: tweets, likes, dms, conversations, followers, following, blocks, mutes"
             );
+            println!("  Example: list conversations --participant 42");
             println!("  Example: list tweets");
         }
         Some("refine" | "r") => {
@@ -3116,7 +3137,8 @@ mod tests {
         assert!(matches!(
             cmd,
             Command::List {
-                target: ListTarget::Tweets
+                target: ListTarget::Tweets,
+                participant: None
             }
         ));
     }
@@ -3127,7 +3149,8 @@ mod tests {
         assert!(matches!(
             cmd,
             Command::List {
-                target: ListTarget::Likes
+                target: ListTarget::Likes,
+                participant: None
             }
         ));
     }
@@ -3138,7 +3161,8 @@ mod tests {
         assert!(matches!(
             cmd,
             Command::List {
-                target: ListTarget::Dms
+                target: ListTarget::Dms,
+                participant: None
             }
         ));
     }
@@ -3149,31 +3173,36 @@ mod tests {
         assert!(matches!(
             parse_command("list favorites").unwrap(),
             Command::List {
-                target: ListTarget::Likes
+                target: ListTarget::Likes,
+                participant: None
             }
         ));
         assert!(matches!(
             parse_command("list dm").unwrap(),
             Command::List {
-                target: ListTarget::Dms
+                target: ListTarget::Dms,
+                participant: None
             }
         ));
         assert!(matches!(
             parse_command("list convos").unwrap(),
             Command::List {
-                target: ListTarget::Conversations
+                target: ListTarget::Conversations,
+                participant: None
             }
         ));
         assert!(matches!(
             parse_command("list blocked").unwrap(),
             Command::List {
-                target: ListTarget::Blocks
+                target: ListTarget::Blocks,
+                participant: None
             }
         ));
         assert!(matches!(
             parse_command("list muted").unwrap(),
             Command::List {
-                target: ListTarget::Mutes
+                target: ListTarget::Mutes,
+                participant: None
             }
         ));
     }
@@ -4336,13 +4365,15 @@ mod tests {
         assert!(matches!(
             parse_command("list bookmarks").unwrap(),
             Command::List {
-                target: ListTarget::Bookmarks
+                target: ListTarget::Bookmarks,
+                participant: None
             }
         ));
         assert!(matches!(
             parse_command("list grok").unwrap(),
             Command::List {
-                target: ListTarget::Grok
+                target: ListTarget::Grok,
+                participant: None
             }
         ));
         assert!(matches!(

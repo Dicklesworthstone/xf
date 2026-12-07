@@ -737,6 +737,69 @@ fn two_tier_search_runs_only_the_requested_vector_pass() {
 }
 
 #[test]
+fn list_conversations_matches_archived_participants_before_the_limit() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    let storage = Storage::open(&db).unwrap();
+    // A legacy direct-conversation row stores a comma-separated member list.
+    // An event-only group records its members exclusively in metadata.
+    storage.connection().execute_batch(
+        r#"INSERT INTO dm_conversations (conversation_id, participant_ids, message_count, last_message_at)
+           VALUES ('unrelated-room', '420,9', 1, '2025-02-01T00:00:00Z'),
+                  ('direct-room', '8,42', 1, '2025-01-01T00:00:00Z'),
+                  ('event-room', '', 0, NULL);
+           INSERT INTO dm_group_metadata (conversation_id, details_json)
+           VALUES ('event-room', '{"latest_name":null,"participant_ids":["42","7"]}');"#,
+    ).unwrap();
+    drop(storage);
+    let command = || xf_cmd_with_isolated_models(&db, &index);
+    let ids = |participant: &str, limit: &str| {
+        let output = command()
+            .args([
+                "list",
+                "conversations",
+                "--participant",
+                participant,
+                "--limit",
+                limit,
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Vec<xf::model::DmConversationSummary>>(&output.stdout)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.conversation_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids("42", "1"), ["direct-room"]);
+    assert_eq!(ids("42", "2"), ["direct-room", "event-room"]);
+    assert_eq!(ids("420", "2"), ["unrelated-room"]);
+    assert!(ids("4", "2").is_empty());
+    assert!(ids("42", "0").is_empty());
+    command()
+        .args(["list", "tweets", "--participant", "42"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("list conversations"));
+    command()
+        .args(["shell", "--no-history", "--page-size", "1"])
+        .write_stdin("list conversations --participant 42\nquit\n")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("direct-room"))
+        .stdout(predicate::str::contains("unrelated-room").not())
+        .stdout(predicate::str::contains("event-room").not());
+}
+
+#[test]
 fn conversation_search_restricts_each_ranking_before_pagination() {
     let room = "room'42-with-an-exact-long-id";
     let message = |id: &str| serde_json::json!({"messageCreate": {

@@ -3352,6 +3352,38 @@ impl Storage {
         self.collect_records(DmConversationSummary::LIST_QUERY, limit)
     }
 
+    /// List conversations in archive order, matching the exact participant ID before the limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the listing query or a conversation record cannot be read.
+    pub fn list_dm_conversation_summaries(
+        &self,
+        participant_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<DmConversationSummary>> {
+        let Some(participant_id) = participant_id else {
+            return self.get_dm_conversation_summaries(limit);
+        };
+        let mut stmt = self
+            .conn
+            .prepare_cached(DmConversationSummary::LIST_QUERY)?;
+        let mut rows = stmt.query([-1])?;
+        let mut matches = Vec::new();
+        while matches.len() < limit.unwrap_or(usize::MAX) {
+            let Some(row) = rows.next()? else { break };
+            let summary = DmConversationSummary::read(row)?;
+            if summary
+                .participant_ids
+                .iter()
+                .any(|id| id == participant_id)
+            {
+                matches.push(summary);
+            }
+        }
+        Ok(matches)
+    }
+
     /// Get all followers, optionally limited.
     ///
     /// # Errors

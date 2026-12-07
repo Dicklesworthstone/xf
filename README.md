@@ -620,7 +620,7 @@ xf tweet 1234567890 --thread
 
 Browse indexed records (`tweets`, `likes`, `dms`, `conversations`, `bookmarks`, `grok`, `account`, `followers`, `following`, `blocks`, `mutes`, `files`, `types`).
 
-`xf list conversations` shows the latest archived group name and all participants seen in messages or membership events, including former members. Groups with only membership or rename events have a message count of zero. Re-index your archive to add these details to an existing database.
+`xf list conversations` shows the latest archived group name and all participants seen in messages or membership events, including former members. Use `xf list conversations --participant 42 --limit 5` to list the five most recent conversations containing that exact archived user ID. Groups with only membership or rename events have a message count of zero. Re-index your archive to add these details to an existing database.
 
 ```bash
 xf list tweets --limit 20
@@ -678,7 +678,7 @@ Quoted text can contain spaces and literal pipes. A failed refinement leaves the
 
 The shell retains the complete final ranking, including matches beyond the first page. `more`, `refine`, `export`, and numbered references use that snapshot; background quality work cannot reorder it after the search returns.
 
-Use `:conversation <id>` to search the DMs in one archived conversation across all four modes. `list conversations` shows full IDs, message counts, and archived group names. A conversation with no messages returns an empty result in every mode, including when models are unavailable. The prompt displays the active conversation. Changing the filter clears the previous result selection and pages. Use `:conversation all` to clear the filter.
+Use `:conversation <id>` to search the DMs in one archived conversation across all four modes. `list conversations` shows full IDs, message counts, and archived group names. Add `--participant ID` to find conversations with a particular user. A conversation with no messages returns an empty result in every mode, including when models are unavailable. The prompt displays the active conversation. Changing the filter clears the previous result selection and pages. Use `:conversation all` to clear the filter.
 
 Use `context 3` to read the full archived DM conversation or tweet thread for result 3 in chronological order. The `>` marker identifies the selected result. After `show 3`, `context` opens the same conversation or thread. Use `more` to continue paging through the search results.
 

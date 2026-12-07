@@ -4196,6 +4196,10 @@ fn print_list_machine_output<T: Serialize>(
 
 #[allow(clippy::too_many_lines)]
 fn cmd_list(cli: &Cli, args: &cli::ListArgs, output: &Output) -> Result<()> {
+    anyhow::ensure!(
+        args.participant.is_none() || matches!(args.what, ListTarget::Conversations),
+        "--participant is only supported by list conversations"
+    );
     let db_path = get_db_path(cli);
 
     if matches!(args.what, ListTarget::Files) {
@@ -4363,7 +4367,8 @@ fn cmd_list(cli: &Cli, args: &cli::ListArgs, output: &Output) -> Result<()> {
             }
         }
         ListTarget::Conversations => {
-            let conversations = storage.get_dm_conversation_summaries(limit)?;
+            let conversations =
+                storage.list_dm_conversation_summaries(args.participant.as_deref(), limit)?;
             if print_list_machine_output(cli, &conversations, output)? {
                 return Ok(());
             }
