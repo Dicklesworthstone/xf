@@ -374,6 +374,7 @@ pub fn render_repl_help(output: &Output) {
         println!("  refine <filter> - Filter current results (r)");
         println!("  more            - Show next page of results (m)");
         println!("  show <number>   - Show full result details");
+        println!("  context [n]     - Read the DM conversation or tweet thread around a result");
         println!("  export [format] - Export results as json/csv (e)");
         println!("  stats           - Show archive statistics");
         return;
@@ -396,6 +397,7 @@ pub fn render_repl_help(output: &Output) {
                 ":mode <mode>",
                 "Switch search mode (hybrid|lexical|semantic)",
             ),
+            ("context [n]", "Read a DM conversation or tweet thread"),
             (":history", "Show search history"),
             (":status", "Show archive and index status"),
             (":clear", "Clear screen"),
@@ -425,6 +427,7 @@ pub fn render_repl_help(output: &Output) {
                 ":mode <mode>",
                 "Switch search mode (hybrid|lexical|semantic)",
             ),
+            ("context [n]", "Read a DM conversation or tweet thread"),
             (":history", "Show search history"),
             (":status", "Show archive and index status"),
             (":clear", "Clear screen"),
@@ -491,6 +494,7 @@ pub struct ReplSession {
     history_entries: Vec<HistoryEntry>,
     last_results: Vec<SearchResult>,
     last_query: Option<String>,
+    result_generation: Option<String>,
     history_path: Option<PathBuf>,
     prompt_context: PromptContext,
     /// Current offset for pagination
@@ -529,6 +533,9 @@ enum Command {
     More,
     Show {
         index: usize,
+    },
+    Context {
+        index: Option<usize>,
     },
     Export {
         format: ExportFormat,
@@ -730,9 +737,9 @@ fn refine_tokens(input: &str) -> Result<Vec<String>> {
 
 /// Commands available in the REPL for completion.
 const COMMANDS: &[&str] = &[
-    "search", "s", "list", "l", "refine", "r", "more", "m", "show", "export", "e", "stats", "set",
-    "mode", ":mode", "history", ":history", "clear", ":clear", "status", ":status", "limit",
-    ":limit", "type", ":type", "help", ":help", "h", "?", "quit", ":quit", "exit", "q",
+    "search", "s", "list", "l", "refine", "r", "more", "m", "show", "context", "export", "e",
+    "stats", "set", "mode", ":mode", "history", ":history", "clear", ":clear", "status", ":status",
+    "limit", ":limit", "type", ":type", "help", ":help", "h", "?", "quit", ":quit", "exit", "q",
 ];
 
 /// List targets for completion.
@@ -892,7 +899,7 @@ impl XfCompleter {
         let prefix_lower = prefix.to_lowercase();
         // Only primary commands, not aliases
         let topics = [
-            "search", "list", "refine", "more", "show", "export", "stats", "quit",
+            "search", "list", "refine", "more", "show", "context", "export", "stats", "quit",
         ];
         topics
             .iter()
@@ -1005,6 +1012,7 @@ pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConf
         history_entries: Vec::new(),
         last_results: Vec::new(),
         last_query: None,
+        result_generation: None,
         history_path,
         prompt_context: PromptContext::Normal,
         current_offset: 0,
@@ -1139,6 +1147,9 @@ impl ReplSession {
             }
             Command::Show { index } => {
                 self.run_show(index)?;
+            }
+            Command::Context { index } => {
+                self.run_context(index, &mut std::io::stdout().lock())?;
             }
             Command::Export { format } => {
                 self.run_export(format)?;
@@ -1365,6 +1376,7 @@ impl ReplSession {
             duration_ms,
         });
         self.last_results = results;
+        self.result_generation = source_generation;
         self.last_query = Some(query.to_string());
         self.current_offset = 0;
         self.next_offset = self.page_size.min(count);
@@ -1972,6 +1984,80 @@ impl ReplSession {
         Ok(())
     }
 
+    fn run_context(&mut self, index: Option<usize>, out: &mut impl Write) -> Result<()> {
+        let position = match index {
+            Some(number) => number.checked_sub(1).context("Result numbers start at 1")?,
+            None => self
+                .last_selected
+                .context("Choose a search result with 'context <number>' or 'show <number>'")?,
+        };
+        let result = self
+            .last_results
+            .get(position)
+            .context("Result number is outside the cached search results")?;
+        // Context comes from SQLite now, whereas the numbered selection can be
+        // an old snapshot. Validate after the read and before any output.
+        let check_generation = || -> Result<()> {
+            anyhow::ensure!(
+                self.storage.lexical_generation()? == self.result_generation,
+                "Archive changed since the cached search; run the search again for current context"
+            );
+            Ok(())
+        };
+        self.prompt_context = match result.result_type {
+            crate::SearchResultType::DirectMessage => {
+                let conversation = result
+                    .metadata
+                    .get("conversation_id")
+                    .and_then(|id| id.as_str())
+                    .context("DM result has no conversation ID")?;
+                let messages = self.storage.get_conversation_messages(conversation)?;
+                check_generation()?;
+                anyhow::ensure!(
+                    messages.iter().any(|m| m.id == result.id),
+                    "Selected message is missing from the archived conversation"
+                );
+                writeln!(out, "Conversation {conversation}")?;
+                for message in messages {
+                    let marker = if message.id == result.id { ">" } else { " " };
+                    writeln!(
+                        out,
+                        "{marker} {}  {} → {}  [{}]\n  {}",
+                        message.created_at.to_rfc3339(),
+                        message.sender_id,
+                        message.recipient_id,
+                        message.id,
+                        message.text
+                    )?;
+                }
+                PromptContext::InConversation(conversation.to_string())
+            }
+            crate::SearchResultType::Tweet => {
+                let thread = self.storage.get_tweet_thread(&result.id)?;
+                check_generation()?;
+                anyhow::ensure!(
+                    !thread.is_empty(),
+                    "Selected tweet is missing from the archive"
+                );
+                writeln!(out, "Tweet thread for {}", result.id)?;
+                for tweet in thread {
+                    let marker = if tweet.id == result.id { ">" } else { " " };
+                    writeln!(
+                        out,
+                        "{marker} {}  [{}]\n  {}",
+                        tweet.created_at.to_rfc3339(),
+                        tweet.id,
+                        tweet.full_text
+                    )?;
+                }
+                PromptContext::WithResults(self.last_results.len())
+            }
+            _ => anyhow::bail!("Context is available for tweets and direct messages"),
+        };
+        self.last_selected = Some(position);
+        Ok(())
+    }
+
     fn run_export(&self, format: ExportFormat) -> Result<()> {
         if self.last_results.is_empty() {
             println!("{}", "No results to export. Run a search first.".yellow());
@@ -2066,6 +2152,15 @@ fn parse_command(input: &str) -> Result<Command> {
                 .parse()
                 .map_err(|_| anyhow::anyhow!("Invalid number: {idx_str}"))?;
             Ok(Command::Show { index })
+        }
+        "context" => {
+            anyhow::ensure!(parts.len() <= 2, "Usage: context [result-number]");
+            let index = parts
+                .get(1)
+                .map(|arg| arg.parse::<usize>())
+                .transpose()
+                .context("Usage: context [result-number]")?;
+            Ok(Command::Context { index })
         }
         "export" | "e" => {
             let fmt = parts.get(1).copied().unwrap_or("json");
@@ -2408,6 +2503,12 @@ fn print_help(command: Option<&str>) {
             println!("  Show full details of a result by its number");
             println!("  Example: show 1");
         }
+        Some("context") => {
+            println!("{}", "context [result-number]".cyan());
+            println!("  Read the archived conversation or tweet thread in chronological order.");
+            println!("  Without a number, use the last result selected by show or context.");
+            println!("  The > marker identifies the selected result.");
+        }
         Some("export" | "e") => {
             println!("{}", "export [format]".cyan());
             println!("  Export current search results");
@@ -2444,6 +2545,7 @@ fn print_help(command: Option<&str>) {
             println!("  refine <filter> - filter current results (r)");
             println!("  more            - show next page of results (m)");
             println!("  show <number>   - show full result details");
+            println!("  context [n]     - read a DM conversation or tweet thread");
             println!("  export [format] - export results as json/csv (e)");
             println!("  stats           - show archive statistics");
             println!("  set <n> <val>   - set a named variable");
@@ -3741,6 +3843,7 @@ mod tests {
                 rerank_score: None,
             }],
             last_query: None,
+            result_generation: None,
             history_path: None,
             prompt_context: PromptContext::Normal,
             current_offset: 0,
@@ -3757,6 +3860,112 @@ mod tests {
         ));
         let rendered = session.format_prompt();
         assert!(rendered.contains("[dm:conv_123]"));
+    }
+
+    #[test]
+    fn context_follows_selected_dm_and_tweet_without_replacing_the_ranking() -> Result<()> {
+        use crate::model::{DirectMessage, DmConversation};
+        let stamp = "2025-01-02T00:00:00Z";
+        let mut storage = Storage::open_memory()?;
+        let parent = sample_stats_tweet(
+            "parent",
+            "2025-01-01T00:00:00Z",
+            "previous post",
+            0,
+            0,
+            &[],
+            &[],
+        );
+        let mut child = sample_stats_tweet("same-id", stamp, "needle tweet", 0, 0, &[], &[]);
+        child.in_reply_to_status_id = Some(parent.id.clone());
+        storage.store_tweets(&[child.clone(), parent])?;
+        let dm = |id: &str, text: &str, day: i64| DirectMessage {
+            id: id.into(),
+            conversation_id: "chat".into(),
+            sender_id: "a".into(),
+            recipient_id: "b".into(),
+            created_at: DateTime::from_timestamp(day * 86400, 0).unwrap(),
+            text: text.into(),
+            urls: Vec::new(),
+            media_urls: Vec::new(),
+        };
+        storage.store_dm_conversations(&[DmConversation {
+            conversation_id: "chat".into(),
+            messages: vec![
+                dm("after", "tomorrow", 3),
+                dm("same-id", "needle dm", 2),
+                dm("before", "yesterday", 1),
+            ],
+        }])?;
+        let mut session = make_stats_test_session(storage);
+        session.search_mode = SearchMode::Lexical;
+        session.page_size = 1;
+        session.run_search("needle")?;
+        let ranking = result_keys(&session.last_results);
+        assert_eq!(ranking.len(), 2);
+        let dm_pos = ranking
+            .iter()
+            .position(|row| row.1 == crate::SearchResultType::DirectMessage)
+            .unwrap();
+        let tweet_pos = 1 - dm_pos;
+        assert!(session.run_context(None, &mut Vec::new()).is_err());
+        let mut output = Vec::new();
+        session.run_context(Some(dm_pos + 1), &mut output)?;
+        let transcript = String::from_utf8(output)?;
+        assert!(transcript.contains("Conversation chat"));
+        assert!(transcript.contains("> 1970-01-03T00:00:00+00:00  a → b  [same-id]"));
+        assert!(transcript.find("yesterday").unwrap() < transcript.find("needle dm").unwrap());
+        assert!(transcript.find("needle dm").unwrap() < transcript.find("tomorrow").unwrap());
+        assert!(!transcript.contains("previous post"));
+        assert_eq!(session.last_selected, Some(dm_pos));
+        session.run_show(tweet_pos + 1)?;
+        let mut output = Vec::new();
+        session.run_context(None, &mut output)?;
+        let thread = String::from_utf8(output)?;
+        assert!(thread.contains("> 2025-01-02T00:00:00+00:00  [same-id]"));
+        assert!(thread.find("previous post").unwrap() < thread.find("needle tweet").unwrap());
+        assert!(!thread.contains("needle dm"));
+        assert_eq!(result_keys(&session.last_results), ranking);
+        assert_eq!((session.current_offset, session.next_offset), (0, 1));
+
+        child.full_text = "changed tweet".into();
+        session.storage.store_tweets(&[child])?;
+        let mut output = Vec::new();
+        let error = session
+            .run_context(Some(dm_pos + 1), &mut output)
+            .unwrap_err();
+        assert!(error.to_string().contains("Archive changed"));
+        assert!(output.is_empty());
+        assert_eq!(session.last_selected, Some(tweet_pos));
+        Ok(())
+    }
+
+    #[test]
+    fn context_rejects_invalid_or_unsupported_selections() -> Result<()> {
+        assert!(matches!(
+            parse_command("context")?,
+            Command::Context { index: None }
+        ));
+        assert!(matches!(
+            parse_command("context 2")?,
+            Command::Context { index: Some(2) }
+        ));
+        assert!(parse_command("context one").is_err());
+        assert!(parse_command("context 1 2").is_err());
+        let mut session = make_stats_test_session(Storage::open_memory()?);
+        session.last_results.push(refinement_result(
+            "like",
+            crate::SearchResultType::Like,
+            "2025-01-01T00:00:00Z",
+            serde_json::json!({}),
+        ));
+        for index in [0, 1, 2] {
+            let mut out = Vec::new();
+            assert!(session.run_context(Some(index), &mut out).is_err());
+            assert!(session.last_selected.is_none());
+            assert!(out.is_empty());
+        }
+        Ok(())
     }
 
     #[test]
@@ -3806,6 +4015,7 @@ mod tests {
             history_entries: Vec::new(),
             last_results: Vec::new(),
             last_query: None,
+            result_generation: None,
             history_path: None,
             prompt_context: PromptContext::Normal,
             current_offset: 0,
@@ -4744,6 +4954,7 @@ mod tests {
             history_entries: Vec::new(),
             last_results: Vec::new(),
             last_query: None,
+            result_generation: None,
             history_path: None,
             prompt_context: PromptContext::Normal,
             current_offset: 0,

@@ -2634,8 +2634,7 @@ impl Storage {
                     media_urls: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
                 })
             })?
-            .filter_map(std::result::Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(messages)
     }
@@ -5480,6 +5479,24 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].id, "dm1");
         assert_eq!(messages[1].id, "dm2");
+    }
+
+    #[test]
+    fn conversation_context_reports_an_unreadable_message() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        storage.store_dm_conversations(&[DmConversation {
+            conversation_id: "test_conv".into(),
+            messages: vec![
+                create_test_dm("ok", "readable"),
+                create_test_dm("bad", "archived"),
+            ],
+        }])?;
+        storage.conn.execute(
+            "UPDATE direct_messages SET text = X'FF' WHERE id = 'bad'",
+            [],
+        )?;
+        assert!(storage.get_conversation_messages("test_conv").is_err());
+        Ok(())
     }
 
     #[test]
