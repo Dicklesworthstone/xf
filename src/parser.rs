@@ -56,6 +56,7 @@ const TWEET_MEDIA_DIRS: &[&str] = &[
     "tweets_media",
     "tweet_media",
     "community_tweet_media",
+    "twitter_circle_tweet_media",
     "deleted_tweets_media",
 ];
 
@@ -572,7 +573,7 @@ impl ArchiveParser {
             .iter()
             .filter_map(|m| {
                 Some(UserMention {
-                    id: m["id_str"].as_str()?.to_string(),
+                    id: Self::status_id(m, "id_str", "id").filter(|id| !id.trim().is_empty())?,
                     screen_name: m["screen_name"].as_str()?.to_string(),
                     name: m["name"].as_str().map(String::from),
                 })
@@ -621,7 +622,7 @@ impl ArchiveParser {
             .iter()
             .filter_map(|m| {
                 Some(TweetMedia {
-                    id: m["id_str"].as_str()?.to_string(),
+                    id: Self::status_id(m, "id_str", "id").filter(|id| !id.trim().is_empty())?,
                     media_type: m["type"].as_str().unwrap_or("photo").to_string(),
                     url: m["media_url_https"]
                         .as_str()
@@ -2748,6 +2749,51 @@ mod tests {
         assert_eq!(media[1].id, "media456");
         assert_eq!(media[1].media_type, "video");
         assert_eq!(media[1].url, "https://pbs.twimg.com/media/456.mp4");
+    }
+
+    #[test]
+    fn circle_media_and_mentions_survive_directory_and_zip_imports_with_unsuffixed_ids() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        let folder = data.join("twitter_circle_tweet_media");
+        std::fs::create_dir_all(&folder).unwrap();
+        let relative = Path::new("twitter_circle_tweet_media/42-circle.jpg");
+        std::fs::write(data.join(relative), b"photo").unwrap();
+        write_part(
+            &data,
+            "twitter-circle-tweet.js",
+            &serde_json::json!([{"tweet":{
+                "id":"42", "created_at":"Fri Jan 09 15:12:21 +0000 2026", "full_text":"Circle photo",
+                "entities":{
+                    "user_mentions":[{"id":9007199254740993_u64,"screen_name":"friend"}],
+                    "media":[{"id":"9007199254740995","type":"photo","media_url":"https://pbs.twimg.com/media/circle.jpg","ext_alt_text":"A circle of friends"}]
+                },
+                "extended_entities":{"media":[{"id":9007199254740995_u64,"type":"photo","media_url_https":"https://pbs.twimg.com/media/circle.jpg"}]}
+            }}]),
+        );
+        let directory_tweets = ArchiveParser::new(archive.path()).parse_tweets().unwrap();
+        std::fs::remove_file(data.join(relative)).unwrap();
+        let mut files = TweetMediaFiles::default();
+        files.register(relative);
+        let zip_tweets = ArchiveParser::new(archive.path())
+            .with_zip_media(files)
+            .parse_tweets()
+            .unwrap();
+        for tweets in [directory_tweets, zip_tweets] {
+            let tweet = &tweets[0];
+            assert_eq!(tweet.user_mentions.len(), 1);
+            assert_eq!(tweet.user_mentions[0].id, "9007199254740993");
+            assert_eq!(tweet.media.len(), 1);
+            assert_eq!(tweet.media[0].id, "9007199254740995");
+            assert_eq!(
+                tweet.media[0].alt_text.as_deref(),
+                Some("A circle of friends")
+            );
+            assert_eq!(
+                tweet.media[0].local_path.as_deref(),
+                Some("data/twitter_circle_tweet_media/42-circle.jpg")
+            );
+        }
     }
 
     #[test]
