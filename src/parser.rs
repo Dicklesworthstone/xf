@@ -4,8 +4,9 @@
 //! Files are formatted as: `window.YTD.<datatype>.part0 = [...]`
 
 use crate::model::{
-    Account, ArchiveInfo, Block, Bookmark, DirectMessage, DmConversation, Follower, Following,
-    GrokMessage, Like, Mute, Profile, Tweet, TweetMedia, TweetUrl, UserMention,
+    Account, ArchiveInfo, Block, Bookmark, DirectMessage, DmArchive, DmConversation,
+    DmGroupDetails, Follower, Following, GrokMessage, Like, Mute, Profile, Tweet, TweetMedia,
+    TweetUrl, UserMention,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -495,9 +496,15 @@ impl ArchiveParser {
     ///
     /// Returns an error if the direct messages file cannot be read or parsed.
     pub fn parse_direct_messages(&self) -> Result<Vec<DmConversation>> {
+        Ok(self.parse_dm_archive()?.conversations)
+    }
+
+    /// Parse message bodies and observed group names and participants in one pass.
+    pub fn parse_dm_archive(&self) -> Result<DmArchive> {
         info!("Parsing direct messages...");
 
         let mut conversations: HashMap<String, Vec<DirectMessage>> = HashMap::new();
+        let mut groups = std::collections::BTreeMap::<String, DmGroupDetails>::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
         let mut invalid_messages = Vec::new();
 
@@ -531,8 +538,15 @@ impl ArchiveParser {
                             context()
                         );
                         let Some(mc) = message.get("messageCreate") else {
-                            // Joining, leaving, reactions, and other conversation
-                            // events have no searchable body of their own.
+                            if let Some(details) = Self::parse_dm_group_event(message) {
+                                groups
+                                    .entry(conversation_id.to_string())
+                                    .or_default()
+                                    .merge(details);
+                                conversations
+                                    .entry(conversation_id.to_string())
+                                    .or_default();
+                            }
                             continue;
                         };
                         let id = Self::required_id(mc, "id")
@@ -582,7 +596,44 @@ impl ArchiveParser {
             output.len(),
             total_messages
         );
-        Ok(output)
+        Ok(DmArchive {
+            conversations: output,
+            groups,
+        })
+    }
+
+    fn parse_dm_group_event(message: &Value) -> Option<DmGroupDetails> {
+        let mut details = DmGroupDetails::default();
+        let (event, members_field) = if let Some(rename) = message.get("conversationNameUpdate") {
+            details.latest_name = rename["createdAt"]
+                .as_str()
+                .and_then(Self::parse_iso_date)
+                .zip(rename["name"].as_str().map(str::to_owned));
+            (rename, None)
+        } else if let Some(join) = message.get("joinConversation") {
+            (join, Some("participantsSnapshot"))
+        } else {
+            let event = message
+                .get("participantsJoin")
+                .or_else(|| message.get("participantsLeave"))?;
+            (event, Some("userIds"))
+        };
+        if let Some(members_field) = members_field {
+            details.participant_ids.extend(
+                Self::as_array_or_empty(&event[members_field])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+        if let Some(actor) = event["initiatingUserId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+        {
+            details.participant_ids.insert(actor.to_owned());
+        }
+        (details.latest_name.is_some() || !details.participant_ids.is_empty()).then_some(details)
     }
 
     fn parse_direct_message(

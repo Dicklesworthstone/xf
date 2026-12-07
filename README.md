@@ -613,7 +613,9 @@ xf tweet 1234567890 --thread
 
 ### `xf list <target>`
 
-Browse indexed records (`tweets`, `likes`, `dms`, `bookmarks`, `grok`, `account`, `followers`, `following`, `blocks`, `mutes`, `files`, `types`).
+Browse indexed records (`tweets`, `likes`, `dms`, `conversations`, `bookmarks`, `grok`, `account`, `followers`, `following`, `blocks`, `mutes`, `files`, `types`).
+
+`xf list conversations` shows the latest archived group name and all participants seen in messages or membership events, including former members. Groups with only membership or rename events have a message count of zero. Re-index your archive to add these details to an existing database.
 
 ```bash
 xf list tweets --limit 20

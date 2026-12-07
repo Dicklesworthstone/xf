@@ -10,7 +10,7 @@ use xf::{ArchiveParser, DataType};
 pub(super) enum Collection {
     Tweets(Vec<xf::Tweet>),
     Likes(Vec<xf::Like>),
-    Dms(Vec<xf::DmConversation>),
+    Dms(xf::DmArchive),
     Grok(Vec<xf::GrokMessage>),
     Bookmarks(Vec<xf::Bookmark>),
     Followers(Vec<xf::Follower>),
@@ -24,7 +24,7 @@ impl Collection {
         Ok(match kind {
             DataType::Tweet => Self::Tweets(parser.parse_tweets()?),
             DataType::Like => Self::Likes(parser.parse_likes()?),
-            DataType::Dm => Self::Dms(parser.parse_direct_messages()?),
+            DataType::Dm => Self::Dms(parser.parse_dm_archive()?),
             DataType::Grok => Self::Grok(parser.parse_grok_messages()?),
             DataType::Bookmark => Self::Bookmarks(parser.parse_bookmarks(&HashMap::new())?),
             DataType::Follower => Self::Followers(parser.parse_followers()?),

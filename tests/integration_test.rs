@@ -199,6 +199,47 @@ fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Re
 }
 
 #[test]
+fn group_conversations_keep_names_and_observed_members_across_imports_and_repair()
+-> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data)?;
+    let path = data.join("direct-messages-group-part1.js");
+    std::fs::write(&path, include_str!("fixtures/group-dm-events.js"))?;
+    let parser = ArchiveParser::new(dir.path());
+    let mut storage = Storage::open_memory()?;
+    let archive = parser.parse_dm_archive()?;
+    assert_eq!(storage.store_dm_archive(&archive)?, 1);
+
+    // An older partial archive has one additional historical member but no bodies.
+    std::fs::write(
+        &path,
+        r#"window.YTD.direct_messages_group.part1 = [
+        {"dmConversation":{"conversationId":"room-1","messages":[
+            {"conversationNameUpdate":{"initiatingUserId":"600","name":"Old name","createdAt":"2026-01-12T08:00:00Z"}},
+            {"participantsJoin":{"initiatingUserId":"100","userIds":["600"],"createdAt":"2026-01-09T17:00:00Z"}}
+        ]}}
+    ];"#,
+    )?;
+    let partial = parser.parse_dm_archive()?;
+    for _ in 0..2 {
+        assert_eq!(storage.store_dm_archive(&partial)?, 0);
+    }
+    storage.rebuild_dm_conversations()?;
+    let listed = storage.get_dm_conversation_summaries(None)?;
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].name.as_deref(), Some("Archive [team]"));
+    assert_eq!(listed[0].participant_ids, ["100", "200", "300", "600"]);
+    assert_eq!(listed[0].message_count, 1);
+    assert_eq!(listed[1].conversation_id, "room-2");
+    assert_eq!(listed[1].participant_ids, ["400", "500"]);
+    assert_eq!(listed[1].message_count, 0);
+    assert!(listed[1].first_message_at.is_none());
+    assert_eq!(storage.search_dms("archived", 5)?.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn test_storage_and_retrieval() {
     let temp_dir = TempDir::new().unwrap();
     let archive_path = create_test_archive(&temp_dir);

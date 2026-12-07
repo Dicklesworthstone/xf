@@ -7,8 +7,9 @@ pub use records::ArchiveRecord;
 
 use crate::doctor::{CheckCategory, CheckStatus, HealthCheck, TableStat};
 use crate::model::{
-    Account, ArchiveInfo, ArchiveStats, Block, Bookmark, DirectMessage, DmConversation,
-    DmConversationSummary, Follower, Following, GrokMessage, Like, Mute, Profile, Tweet,
+    Account, ArchiveInfo, ArchiveStats, Block, Bookmark, DirectMessage, DmArchive, DmConversation,
+    DmConversationSummary, DmGroupDetails, Follower, Following, GrokMessage, Like, Mute, Profile,
+    Tweet,
 };
 use crate::{format_bytes_i64, format_number};
 use anyhow::{Context, Result};
@@ -21,7 +22,7 @@ use std::path::Path;
 use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf};
 use tracing::info;
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 /// Input preparation and vector geometry used by newly published embeddings.
 pub const EMBEDDING_PIPELINE_REVISION: &str = "retrieval-v2";
@@ -1180,6 +1181,11 @@ impl Storage {
                 last_message_at TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS dm_group_metadata (
+                conversation_id TEXT PRIMARY KEY REFERENCES dm_conversations(conversation_id),
+                details_json TEXT NOT NULL
+            );
+
             -- Direct Messages
             CREATE TABLE IF NOT EXISTS direct_messages (
                 id TEXT PRIMARY KEY,
@@ -1558,6 +1564,19 @@ impl Storage {
     ///
     /// Returns an error if any conversation or message insert fails.
     pub fn store_dm_conversations(&mut self, conversations: &[DmConversation]) -> Result<usize> {
+        self.store_dm_records(conversations, None)
+    }
+
+    /// Store messages and group lifecycle metadata from the same archive snapshot.
+    pub fn store_dm_archive(&mut self, archive: &DmArchive) -> Result<usize> {
+        self.store_dm_records(&archive.conversations, Some(&archive.groups))
+    }
+
+    fn store_dm_records(
+        &mut self,
+        conversations: &[DmConversation],
+        groups: Option<&std::collections::BTreeMap<String, DmGroupDetails>>,
+    ) -> Result<usize> {
         let tx = self.conn.savepoint()?;
         let mut message_count = 0;
         let mut invalidated_slots = HashSet::new();
@@ -1615,7 +1634,7 @@ impl Storage {
                         FROM direct_messages WHERE conversation_id = ?1
                         UNION
                         SELECT recipient_id AS participant_id
-                        FROM direct_messages WHERE conversation_id = ?1
+                        FROM direct_messages WHERE conversation_id = ?1 AND recipient_id != 'group'
                         ORDER BY participant_id
                     )
                 ), ''),
@@ -1672,6 +1691,21 @@ impl Storage {
             // Summaries must describe the merged messages, including prior imports.
             for conversation_id in affected_conversations {
                 summary_stmt.execute(params![conversation_id])?;
+            }
+            if let Some(groups) = groups {
+                let mut read = tx.prepare(
+                    "SELECT details_json FROM dm_group_metadata WHERE conversation_id = ?",
+                )?;
+                let mut write = tx.prepare("INSERT INTO dm_group_metadata (conversation_id, details_json) VALUES (?, ?)
+                    ON CONFLICT(conversation_id) DO UPDATE SET details_json = excluded.details_json")?;
+                for (id, incoming) in groups {
+                    let existing: Option<String> = read.query_row([id], |r| r.get(0)).optional()?;
+                    let mut merged = incoming.clone();
+                    if let Some(existing) = existing {
+                        merged.merge(serde_json::from_str(&existing)?);
+                    }
+                    write.execute(params![id, serde_json::to_string(&merged)?])?;
+                }
             }
         }
         Self::invalidate_embedding_slots(&tx, &invalidated_slots)?;
@@ -2147,25 +2181,27 @@ impl Storage {
             INSERT OR REPLACE INTO dm_conversations
                 (conversation_id, participant_ids, message_count, first_message_at, last_message_at)
             SELECT
-                dm.conversation_id,
+                rooms.conversation_id,
                 (
                     SELECT group_concat(participant_id, ',')
                     FROM (
                         SELECT sender_id AS participant_id
                         FROM direct_messages dm2
-                        WHERE dm2.conversation_id = dm.conversation_id
+                        WHERE dm2.conversation_id = rooms.conversation_id
                         UNION
                         SELECT recipient_id AS participant_id
                         FROM direct_messages dm3
-                        WHERE dm3.conversation_id = dm.conversation_id
+                        WHERE dm3.conversation_id = rooms.conversation_id AND dm3.recipient_id != 'group'
                         ORDER BY participant_id
                     )
                 ) AS participant_ids,
-                COUNT(*) AS message_count,
+                COUNT(dm.id) AS message_count,
                 MIN(created_at) AS first_message_at,
                 MAX(created_at) AS last_message_at
-            FROM direct_messages dm
-            GROUP BY dm.conversation_id
+            FROM (SELECT conversation_id FROM direct_messages
+                  UNION SELECT conversation_id FROM dm_group_metadata) rooms
+            LEFT JOIN direct_messages dm USING (conversation_id)
+            GROUP BY rooms.conversation_id
             ",
             [],
         )?;
@@ -2174,6 +2210,7 @@ impl Storage {
             "
             DELETE FROM dm_conversations
             WHERE conversation_id NOT IN (SELECT DISTINCT conversation_id FROM direct_messages)
+              AND conversation_id NOT IN (SELECT conversation_id FROM dm_group_metadata)
             ",
             [],
         )?;
@@ -3184,32 +3221,43 @@ impl Storage {
         limit: Option<usize>,
     ) -> Result<Vec<DmConversationSummary>> {
         const QUERY: &str = r"SELECT conversation_id, participant_ids, message_count,
-                   first_message_at, last_message_at
+                   first_message_at, last_message_at, details_json
                 FROM dm_conversations
-                ORDER BY last_message_at DESC LIMIT ?";
+                LEFT JOIN dm_group_metadata USING (conversation_id)
+                ORDER BY last_message_at DESC, conversation_id LIMIT ?";
         let limit_param: i64 = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
 
         let mut stmt = self.conn.prepare_cached(QUERY)?;
-        let summaries = stmt
-            .query_map([limit_param], |row| {
-                let participants: String = row.get(1)?;
-                let participant_ids = participants
+        let mut summaries = Vec::new();
+        let mut rows = stmt.query([limit_param])?;
+        while let Some(row) = rows.next()? {
+            let mut details: DmGroupDetails = row
+                .get::<_, Option<String>>(5)?
+                .map(|json| serde_json::from_str(&json))
+                .transpose()?
+                .unwrap_or_default();
+            let participants: Option<String> = row.get(1)?;
+            details.participant_ids.extend(
+                participants
+                    .as_deref()
+                    .unwrap_or_default()
                     .split(',')
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
-
-                Ok(DmConversationSummary {
-                    conversation_id: row.get(0)?,
-                    participant_ids,
-                    message_count: row.get(2)?,
-                    first_message_at: parse_rfc3339_opt(row.get::<_, Option<String>>(3)?),
-                    last_message_at: parse_rfc3339_opt(row.get::<_, Option<String>>(4)?),
-                })
-            })?
-            .filter_map(std::result::Result::ok)
-            .collect();
+                    .filter(|id| !id.is_empty() && *id != "group")
+                    .map(str::to_owned),
+            );
+            summaries.push(DmConversationSummary {
+                conversation_id: row.get(0)?,
+                name: details
+                    .latest_name
+                    .map(|(_, name)| name)
+                    .filter(|name| !name.is_empty()),
+                participant_ids: details.participant_ids.into_iter().collect(),
+                message_count: row.get(2)?,
+                first_message_at: parse_rfc3339_opt(row.get::<_, Option<String>>(3)?),
+                last_message_at: parse_rfc3339_opt(row.get::<_, Option<String>>(4)?),
+            });
+        }
 
         Ok(summaries)
     }
@@ -5181,10 +5229,7 @@ mod tests {
             let summary = &summaries[0];
             assert_eq!(summary.conversation_id, "group_conv");
             assert_eq!(summary.message_count, 4);
-            assert_eq!(
-                summary.participant_ids.join(","),
-                "alice,bob,carol,dave,group"
-            );
+            assert_eq!(summary.participant_ids.join(","), "alice,bob,carol,dave");
             assert_eq!(summary.first_message_at, Some(first_time));
             assert_eq!(
                 summary.last_message_at,

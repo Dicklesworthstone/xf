@@ -1604,12 +1604,13 @@ fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
                     output,
                 );
             }
-            Collection::Dms(convos) => {
+            Collection::Dms(archive) => {
                 pb.set_message("DMs");
+                let convos = &archive.conversations;
                 let msg_count: usize = convos.iter().map(|c| c.messages.len()).sum();
-                storage.store_dm_conversations(&convos)?;
+                storage.store_dm_archive(&archive)?;
                 if !rebuild_lexical_index {
-                    search_engine.index_dms(&mut writer, &convos)?;
+                    search_engine.index_dms(&mut writer, convos)?;
                 }
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
@@ -4213,6 +4214,11 @@ fn cmd_list(cli: &Cli, args: &cli::ListArgs, output: &Output) -> Result<()> {
                 format_number_usize(conversations.len())
             ));
             for convo in &conversations {
+                if let Some(name) = &convo.name
+                    && !output.is_quiet()
+                {
+                    output.print_data(&format!("Group {name:?}"));
+                }
                 let participants = if convo.participant_ids.is_empty() {
                     "[unknown]".to_string()
                 } else {

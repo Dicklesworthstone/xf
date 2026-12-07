@@ -74,10 +74,37 @@ pub struct DmConversation {
     pub messages: Vec<DirectMessage>,
 }
 
+/// Direct messages and the group metadata carried by separate archive events.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DmArchive {
+    pub conversations: Vec<DmConversation>,
+    pub groups: std::collections::BTreeMap<String, DmGroupDetails>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DmGroupDetails {
+    /// Timestamp and value of the most recent archived rename.
+    pub latest_name: Option<(DateTime<Utc>, String)>,
+    /// All participants observed in membership events, including former members.
+    pub participant_ids: std::collections::BTreeSet<String>,
+}
+
+impl DmGroupDetails {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.participant_ids.extend(other.participant_ids);
+        // The name breaks equal-timestamp ties consistently across archive imports.
+        if other.latest_name > self.latest_name {
+            self.latest_name = other.latest_name;
+        }
+    }
+}
+
 /// Summary information for a DM conversation
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DmConversationSummary {
     pub conversation_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
     pub participant_ids: Vec<String>,
     pub message_count: i64,
     pub first_message_at: Option<DateTime<Utc>>,
