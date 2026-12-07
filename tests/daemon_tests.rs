@@ -747,7 +747,7 @@ mod model_manager_tests {
 
     #[test]
     fn test_model_manager_hash_embedder() {
-        let mut manager = ModelManager::new(4);
+        let manager = ModelManager::new(4);
         // Hash embedder is always available (no ML model needed)
         let result = manager.get_embedder("hash");
         assert!(result.is_ok());
@@ -756,7 +756,7 @@ mod model_manager_tests {
 
     #[test]
     fn test_model_manager_hash_embedder_cached() {
-        let mut manager = ModelManager::new(4);
+        let manager = ModelManager::new(4);
         // Load once
         manager.get_embedder("hash").unwrap();
         assert_eq!(manager.total_models(), 1);
@@ -768,7 +768,7 @@ mod model_manager_tests {
 
     #[test]
     fn test_model_manager_none_reranker() {
-        let mut manager = ModelManager::new(4);
+        let manager = ModelManager::new(4);
         // "none" reranker should return None without loading anything
         let result = manager.get_reranker("none");
         assert!(result.is_ok());
@@ -778,7 +778,7 @@ mod model_manager_tests {
 
     #[test]
     fn test_model_manager_empty_reranker() {
-        let mut manager = ModelManager::new(4);
+        let manager = ModelManager::new(4);
         // Empty string should return None like "none"
         let result = manager.get_reranker("");
         assert!(result.is_ok());
@@ -788,7 +788,7 @@ mod model_manager_tests {
 
     #[test]
     fn test_model_manager_unknown_embedder() {
-        let mut manager = ModelManager::new(4);
+        let manager = ModelManager::new(4);
         let result = manager.get_embedder("nonexistent-model-xyz");
         assert!(result.is_err());
         assert_eq!(manager.total_models(), 0);
@@ -796,7 +796,7 @@ mod model_manager_tests {
 
     #[test]
     fn test_model_manager_unload_all() {
-        let mut manager = ModelManager::new(4);
+        let manager = ModelManager::new(4);
         manager.get_embedder("hash").unwrap();
         assert_eq!(manager.total_models(), 1);
 

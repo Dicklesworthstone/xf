@@ -2899,7 +2899,7 @@ async fn test_single_model_loading_and_status() {
     // Check status shows the loaded model
     let status = client.status().await.expect("status check");
     assert_eq!(status.models.len(), 1, "should have exactly 1 model loaded");
-    assert_eq!(status.models[0].name, "hash");
+    assert_eq!(status.models[0].name, "hash-fnv1a-384");
     assert_eq!(status.models[0].model_type, "embedder");
     assert!(
         status.models[0].requests_served >= 1,

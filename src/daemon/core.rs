@@ -209,7 +209,7 @@ struct DaemonCounters {
 
 /// Shared daemon state.
 struct DaemonState {
-    models: ModelManager,
+    models: Arc<ModelManager>,
     start_time: Instant,
     last_request: Instant,
     counters: Arc<DaemonCounters>,
@@ -234,7 +234,7 @@ impl DaemonState {
     fn with_memory_limit(max_models: usize, memory_limit_mb: u64) -> Self {
         let now = Instant::now();
         Self {
-            models: ModelManager::new(max_models),
+            models: Arc::new(ModelManager::new(max_models)),
             start_time: now,
             last_request: now,
             counters: Arc::new(DaemonCounters {
@@ -272,36 +272,59 @@ impl DaemonState {
         self.last_request = Instant::now();
     }
 
-    /// Evict loaded models if system memory pressure is high or process RSS exceeds `memory_limit_mb`.
-    ///
-    /// Returns the number of models evicted.
-    fn enforce_memory_pressure(&mut self) -> usize {
-        if self.models.total_models() == 0 {
-            return 0;
+    /// Sample policy under the state lock; model destruction happens after
+    /// releasing that lock, together with acquisition on a blocking worker.
+    fn memory_pressure(&mut self) -> MemoryPressure {
+        MemoryPressure {
+            rss_mb: get_process_rss_mb(),
+            system_pressure: self.memory_monitor.is_under_pressure(),
+            memory_limit_mb: self.memory_limit_mb,
+            available_mb: self.memory_monitor.available_mb(),
         }
-        let rss_mb = get_process_rss_mb();
-        let system_pressure = self.memory_monitor.is_under_pressure();
-        self.check_and_evict_under_pressure(rss_mb, system_pressure)
     }
 
-    /// Evict idle models under pressure, preserving handles used by active requests.
-    #[allow(clippy::cast_precision_loss)]
+    #[cfg(test)]
+    fn enforce_memory_pressure(&mut self) -> usize {
+        self.memory_pressure().evict_idle(&self.models)
+    }
+
+    #[cfg(test)]
     fn check_and_evict_under_pressure(&mut self, rss_mb: f64, system_pressure: bool) -> usize {
-        let loaded = self.models.total_models();
-        if loaded == 0 {
+        MemoryPressure {
+            rss_mb,
+            system_pressure,
+            memory_limit_mb: self.memory_limit_mb,
+            available_mb: self.memory_monitor.available_mb(),
+        }
+        .evict_idle(&self.models)
+    }
+}
+
+struct MemoryPressure {
+    rss_mb: f64,
+    system_pressure: bool,
+    memory_limit_mb: u64,
+    available_mb: u64,
+}
+
+impl MemoryPressure {
+    /// Preserve active and loading models when enforcing the memory policy.
+    #[allow(clippy::cast_precision_loss)]
+    fn evict_idle(self, models: &ModelManager) -> usize {
+        if models.total_models() == 0 {
             return 0;
         }
 
-        let rss_exceeded = self.memory_limit_mb > 0 && rss_mb > self.memory_limit_mb as f64;
+        let rss_exceeded = self.memory_limit_mb > 0 && self.rss_mb > self.memory_limit_mb as f64;
 
-        if rss_exceeded || system_pressure {
-            let evicted = self.models.evict_idle();
+        if rss_exceeded || self.system_pressure {
+            let evicted = models.evict_idle();
             tracing::warn!(
-                rss_mb,
+                rss_mb = self.rss_mb,
                 memory_limit_mb = self.memory_limit_mb,
-                available_mb = self.memory_monitor.available_mb(),
+                available_mb = self.available_mb,
                 evicted_models = evicted,
-                retained_models = loaded - evicted,
+                retained_models = models.total_models(),
                 "evicting idle daemon models due to memory pressure"
             );
             return evicted;
@@ -577,7 +600,8 @@ impl ModelDaemon {
         // Accepted requests have finished enqueueing before the sender is dropped.
         drop(self.state.lock().await.worker_handle.take());
         let drained = worker.await;
-        self.state.lock().await.models.unload_all();
+        let models = Arc::clone(&self.state.lock().await.models);
+        models.unload_all();
         drop(ownership);
         drained?;
         Ok(())
@@ -733,6 +757,18 @@ async fn run_inference(operation: impl FnOnce() -> Response + Send + 'static) ->
     }
 }
 
+/// Clone the shared cache and sample memory policy without holding daemon state
+/// during model eviction, loading, or inference. Call only on a blocking worker.
+fn models_for_inference(state: &Arc<Mutex<DaemonState>>) -> Arc<ModelManager> {
+    let (models, pressure) = {
+        let mut state = state.blocking_lock();
+        state.touch();
+        (Arc::clone(&state.models), state.memory_pressure())
+    };
+    pressure.evict_idle(&models);
+    models
+}
+
 /// Handle a decoded request.
 #[allow(clippy::too_many_lines)]
 async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Response {
@@ -749,18 +785,11 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
         Request::Embed { texts, model, dims } => {
             let state = Arc::clone(state);
             run_inference(move || {
-                let embedder = {
-                    let mut s = state.blocking_lock();
-                    s.touch();
-                    s.enforce_memory_pressure();
-                    match s.models.get_embedder(&model) {
-                        Ok(embedder) => embedder,
-                        Err(error) => {
-                            return Response::error(
-                                error_codes::MODEL_LOAD_FAILED,
-                                error.to_string(),
-                            );
-                        }
+                let models = models_for_inference(&state);
+                let embedder = match models.get_embedder(&model) {
+                    Ok(embedder) => embedder,
+                    Err(error) => {
+                        return Response::error(error_codes::MODEL_LOAD_FAILED, error.to_string());
                     }
                 };
                 let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
@@ -808,24 +837,17 @@ async fn handle_request(request: Request, state: &Arc<Mutex<DaemonState>>) -> Re
         } => {
             let state = Arc::clone(state);
             run_inference(move || {
-                let reranker = {
-                    let mut s = state.blocking_lock();
-                    s.touch();
-                    s.enforce_memory_pressure();
-                    match s.models.get_reranker(&model) {
-                        Ok(Some(reranker)) => reranker,
-                        Ok(None) => {
-                            return Response::error(
-                                error_codes::UNKNOWN_MODEL,
-                                "reranker 'none' selected",
-                            );
-                        }
-                        Err(error) => {
-                            return Response::error(
-                                error_codes::MODEL_LOAD_FAILED,
-                                error.to_string(),
-                            );
-                        }
+                let models = models_for_inference(&state);
+                let reranker = match models.get_reranker(&model) {
+                    Ok(Some(reranker)) => reranker,
+                    Ok(None) => {
+                        return Response::error(
+                            error_codes::UNKNOWN_MODEL,
+                            "reranker 'none' selected",
+                        );
+                    }
+                    Err(error) => {
+                        return Response::error(error_codes::MODEL_LOAD_FAILED, error.to_string());
                     }
                 };
                 let doc_refs: Vec<&str> = documents.iter().map(String::as_str).collect();
@@ -1055,6 +1077,144 @@ mod tests {
         fn max_length(&self) -> usize {
             512
         }
+    }
+
+    async fn check_cold_load_controls(
+        state: &Arc<Mutex<DaemonState>>,
+        started: &tokio::sync::Notify,
+    ) -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(2), started.notified()).await?;
+        let health = tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_request(Request::Health, state),
+        )
+        .await?;
+        anyhow::ensure!(matches!(
+            health,
+            Response::Health {
+                models_loaded: 0,
+                ..
+            }
+        ));
+        let status = tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_request(Request::Status, state),
+        )
+        .await?;
+        anyhow::ensure!(matches!(status, Response::Status { models, .. } if models.is_empty()));
+
+        // A different model can finish loading and serving a request
+        // while the first loader is still explicitly gated.
+        let warm = tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_request(
+                Request::Embed {
+                    texts: vec!["other query".into()],
+                    model: "hash".into(),
+                    dims: None,
+                },
+                state,
+            ),
+        )
+        .await?;
+        anyhow::ensure!(matches!(warm, Response::Embeddings { vectors } if vectors.len() == 1));
+
+        let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("archive.db");
+        let storage = crate::storage::Storage::open(&db_path)?;
+        storage.submit_embedding_jobs("archive.db", &["default"], 1)?;
+        let cancelled = tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_request(
+                Request::CancelEmbeddingJob {
+                    db_path: db_path.to_string_lossy().into_owned(),
+                    model_id: None,
+                },
+                state,
+            ),
+        )
+        .await?;
+        anyhow::ensure!(matches!(
+            cancelled,
+            Response::JobCancelled { cancelled_count: 1 }
+        ));
+        let shutdown = tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_request(Request::Shutdown, state),
+        )
+        .await?;
+        anyhow::ensure!(matches!(shutdown, Response::Shutdown { ok: true }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cold_model_loading_keeps_controls_and_other_models_responsive() -> anyhow::Result<()> {
+        use crate::embedder::{Embedder, EmbedderError};
+        use crate::reranker::{HashReranker, Reranker, RerankerError};
+
+        for reranking in [false, true] {
+            let (release, receiver) = std::sync::mpsc::channel();
+            let gate = Arc::new(BlockingModel {
+                started: tokio::sync::Notify::new(),
+                release: std::sync::Mutex::new(receiver),
+            });
+            let embed_gate = Arc::clone(&gate);
+            let rerank_gate = Arc::clone(&gate);
+            let models = ModelManager::with_loaders(
+                4,
+                move |name| {
+                    if name == "cold-model" {
+                        embed_gate
+                            .wait_for_release()
+                            .map_err(EmbedderError::Unavailable)?;
+                    }
+                    Ok(Arc::new(crate::hash_embedder::HashEmbedder::default())
+                        as Arc<dyn Embedder>)
+                },
+                move |name| {
+                    if name == "cold-model" {
+                        rerank_gate
+                            .wait_for_release()
+                            .map_err(RerankerError::Unavailable)?;
+                    }
+                    Ok(Some(Arc::new(HashReranker::new()) as Arc<dyn Reranker>))
+                },
+            );
+            let mut initial = DaemonState::with_memory_limit(4, 0);
+            initial.memory_monitor = MemoryMonitor::new(0.99);
+            initial.models = Arc::new(models);
+            let state = Arc::new(Mutex::new(initial));
+            let request = if reranking {
+                Request::Rerank {
+                    query: "archive".into(),
+                    documents: vec!["archive message".into()],
+                    model: "cold-model".into(),
+                }
+            } else {
+                Request::Embed {
+                    texts: vec!["archive message".into()],
+                    model: "cold-model".into(),
+                    dims: None,
+                }
+            };
+            let inference_state = Arc::clone(&state);
+            let inference =
+                tokio::spawn(async move { handle_request(request, &inference_state).await });
+            let controls = check_cold_load_controls(&state, &gate.started).await;
+            let load_still_blocked = !inference.is_finished();
+            // Always release the loader, including when a responsiveness check
+            // fails, so the test does not leave a blocked runtime worker.
+            let _ = release.send(());
+            let completed = tokio::time::timeout(Duration::from_secs(2), inference).await;
+            controls?;
+            anyhow::ensure!(load_still_blocked, "Cold load was released early");
+            match completed?? {
+                Response::Embeddings { vectors } => assert_eq!(vectors.len(), 1),
+                Response::Scores { scores } => assert_eq!(scores.len(), 1),
+                response => panic!("Cold load failed after release: {response:?}"),
+            }
+        }
+        Ok(())
     }
 
     // A current-thread runtime makes executor starvation observable. The
@@ -1475,7 +1635,7 @@ mod tests {
 
         // Load a model first
         {
-            let mut s = state.lock().await;
+            let s = state.lock().await;
             s.models.get_embedder("hash").unwrap();
         }
 
@@ -1726,7 +1886,7 @@ mod tests {
     async fn test_handle_request_embed_evicts_under_memory_pressure() {
         let state = Arc::new(Mutex::new(DaemonState::with_memory_limit(4, 1)));
         {
-            let mut s = state.lock().await;
+            let s = state.lock().await;
             s.models.get_embedder("hash").unwrap();
             // Second hit bumps requests_served to 2
             s.models.get_embedder("hash").unwrap();

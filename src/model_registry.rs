@@ -455,7 +455,9 @@ impl ModelRegistry {
         }
     }
 
-    fn canonical_reranker_name(name: &str) -> Option<&'static str> {
+    /// Resolve a reranker alias to its canonical registry key.
+    #[must_use]
+    pub fn canonical_reranker_name(name: &str) -> Option<&'static str> {
         let lower = name.to_lowercase();
         match lower.as_str() {
             "none" | "off" => Some(RERANKER_NONE),
