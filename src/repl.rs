@@ -507,6 +507,7 @@ pub struct ReplSession {
     last_results: Vec<SearchResult>,
     last_query: Option<String>,
     result_generation: Option<String>,
+    result_dates_from_index: bool,
     history_path: Option<PathBuf>,
     prompt_context: PromptContext,
     /// Current offset for pagination
@@ -616,7 +617,7 @@ struct RefineArgs {
 }
 
 impl RefineArgs {
-    fn apply(self, results: &mut Vec<SearchResult>) -> Result<()> {
+    fn date_bounds(&self) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
         let parse_date = |value: Option<&str>, end, flag| {
             value
                 .map(|value| {
@@ -632,6 +633,15 @@ impl RefineArgs {
             since.zip(until).is_none_or(|(start, end)| start <= end),
             "--since must be before or equal to --until"
         );
+        Ok((since, until))
+    }
+
+    fn apply(
+        self,
+        results: &mut Vec<SearchResult>,
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+    ) {
         crate::search_results::apply_search_filters(
             results,
             since,
@@ -668,7 +678,6 @@ impl RefineArgs {
         if !text.is_empty() {
             results.retain(|result| result.text.to_lowercase().contains(&text));
         }
-        Ok(())
     }
 }
 
@@ -1052,6 +1061,7 @@ pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConf
         last_results: Vec::new(),
         last_query: None,
         result_generation: None,
+        result_dates_from_index: false,
         history_path,
         prompt_context: PromptContext::Normal,
         current_offset: 0,
@@ -1459,6 +1469,7 @@ impl ReplSession {
         });
         self.last_results = results;
         self.result_generation = source_generation;
+        self.result_dates_from_index = index_current;
         self.last_query = Some(query.to_string());
         self.current_offset = 0;
         self.next_offset = self.page_size.min(count);
@@ -2212,6 +2223,7 @@ impl ReplSession {
         use clap::Parser as _;
 
         let args = RefineArgs::try_parse_from(refine_tokens(filter)?)?;
+        let (since, until) = args.date_bounds()?;
         if self.last_results.is_empty() {
             warn!("No cached results to refine");
             println!("{}", "No results to refine. Run a search first.".yellow());
@@ -2219,7 +2231,25 @@ impl ReplSession {
         }
 
         let original_count = self.last_results.len();
-        args.apply(&mut self.last_results)?;
+        if self.result_dates_from_index && (since.is_some() || until.is_some()) {
+            let corrections = crate::search_results::archive_timestamp_corrections(
+                &self.storage,
+                &self.last_results,
+                since,
+                until,
+                false,
+            )?;
+            if !corrections.is_empty() {
+                anyhow::ensure!(
+                    self.storage.lexical_generation()? == self.result_generation,
+                    "Archive changed since the cached search; run the search again for precise date refinement"
+                );
+                for (position, timestamp) in corrections {
+                    self.last_results[position].created_at = timestamp;
+                }
+            }
+        }
+        args.apply(&mut self.last_results, since, until);
         let count = self.last_results.len();
         debug!(original = original_count, filtered = count, filter = %filter, "Refined results");
         self.current_offset = 0;
@@ -4227,6 +4257,7 @@ mod tests {
             }],
             last_query: None,
             result_generation: None,
+            result_dates_from_index: false,
             history_path: None,
             prompt_context: PromptContext::Normal,
             current_offset: 0,
@@ -4411,6 +4442,7 @@ mod tests {
             last_results: Vec::new(),
             last_query: None,
             result_generation: None,
+            result_dates_from_index: false,
             history_path: None,
             prompt_context: PromptContext::Normal,
             current_offset: 0,
@@ -5267,6 +5299,79 @@ mod tests {
     }
 
     #[test]
+    fn shell_refines_same_second_messages_at_archive_precision() -> Result<()> {
+        use crate::model::{DirectMessage, DmConversation};
+        let conv = DmConversation {
+            conversation_id: "chat".into(),
+            messages: [("early", 100), ("equal", 500), ("late", 900)]
+                .into_iter()
+                .map(|(id, ms)| DirectMessage {
+                    id: id.into(),
+                    conversation_id: "chat".into(),
+                    sender_id: "alice".into(),
+                    recipient_id: "bob".into(),
+                    text: "needle".into(),
+                    created_at: DateTime::parse_from_rfc3339(&format!(
+                        "2025-01-01T10:00:00.{ms:03}Z"
+                    ))
+                    .unwrap()
+                    .with_timezone(&Utc),
+                    urls: Vec::new(),
+                    media_urls: Vec::new(),
+                })
+                .collect(),
+        };
+        let filter = "--since 2025-01-01T10:00:00.500Z --until 2025-01-01T10:00:00.500Z";
+        for indexed in [false, true] {
+            let mut session = make_stats_test_session(Storage::open_memory()?);
+            session
+                .storage
+                .store_dm_conversations(std::slice::from_ref(&conv))?;
+            if indexed {
+                let engine = SearchEngine::open_memory()?;
+                let mut writer = engine.writer(15_000_000)?;
+                engine.index_dms(&mut writer, std::slice::from_ref(&conv))?;
+                engine.commit_for_storage(&mut writer, &session.storage)?;
+                drop(writer);
+                session.search = Some(engine);
+            }
+            session.search_mode = SearchMode::Lexical;
+            session.page_size = 1;
+            session.run_search("needle")?;
+            assert_eq!(session.last_results.len(), 3);
+            session.run_refine(filter)?;
+            assert_eq!(session.last_results.len(), 1);
+            assert_eq!(session.last_results[0].id, "equal");
+            assert_eq!(
+                session.last_results[0].created_at.timestamp_subsec_millis(),
+                500
+            );
+            session.run_search("needle")?;
+            session.run_show(2)?;
+            let before = serde_json::to_value(&session.last_results)?;
+            let mut changed = conv.clone();
+            changed.messages[0].text = "revised".into();
+            session.storage.store_dm_conversations(&[changed])?;
+            if indexed {
+                assert!(
+                    session
+                        .run_refine(filter)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Archive changed")
+                );
+                assert_eq!(serde_json::to_value(&session.last_results)?, before);
+                assert_eq!(session.last_selected, Some(1));
+                assert_eq!((session.current_offset, session.next_offset), (0, 1));
+            } else {
+                session.run_refine(filter)?;
+                assert_eq!(session.last_results[0].id, "equal");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn repl_refinement_combines_types_inclusive_dates_text_and_reply_filters() -> Result<()> {
         use crate::SearchResultType::{Bookmark, DirectMessage, Like, Tweet};
 
@@ -5836,6 +5941,7 @@ mod tests {
             last_results: Vec::new(),
             last_query: None,
             result_generation: None,
+            result_dates_from_index: false,
             history_path: None,
             prompt_context: PromptContext::Normal,
             current_offset: 0,

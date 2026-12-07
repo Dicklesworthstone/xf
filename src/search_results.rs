@@ -22,9 +22,10 @@
 //! card.render(&output);
 //! ```
 
+use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -49,6 +50,80 @@ pub fn is_reply(result: &SearchResult) -> bool {
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|value| !value.is_empty())
         })
+}
+
+/// Tantivy stores whole seconds. Only rows at a filter boundary or tied for
+/// chronological sorting need their archive timestamp to decide this page.
+///
+/// # Errors
+///
+/// Returns an error if an indexed document or its archived timestamp cannot be read.
+pub fn archive_timestamp_corrections(
+    storage: &crate::Storage,
+    results: &[SearchResult],
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    sort_by_date: bool,
+) -> anyhow::Result<Vec<(usize, DateTime<Utc>)>> {
+    let mut seconds = HashSet::new();
+    if let Some(start) = since.filter(|time| time.timestamp_subsec_nanos() > 0) {
+        seconds.insert(start.timestamp());
+    }
+    if let Some(end) = until {
+        seconds.insert(end.timestamp());
+    }
+    let dated = |row: &SearchResult| {
+        !matches!(
+            row.result_type,
+            SearchResultType::Like | SearchResultType::Bookmark
+        )
+    };
+    if sort_by_date {
+        let mut seen = HashSet::new();
+        for row in results.iter().filter(|row| dated(row)) {
+            let second = row.created_at.timestamp();
+            if !seen.insert(second) {
+                seconds.insert(second);
+            }
+        }
+    }
+    if seconds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let positions: Vec<_> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            dated(row)
+                && row.created_at.timestamp_subsec_nanos() == 0
+                && seconds.contains(&row.created_at.timestamp())
+        })
+        .map(|(position, _)| position)
+        .collect();
+    let mut corrections = Vec::with_capacity(positions.len());
+    for batch in positions.chunks(128) {
+        let lookups = batch
+            .iter()
+            .map(|&i| {
+                let row = &results[i];
+                let kind = match row.result_type {
+                    SearchResultType::Tweet => "tweet",
+                    SearchResultType::DirectMessage => "dm",
+                    SearchResultType::GrokMessage => "grok",
+                    SearchResultType::Like | SearchResultType::Bookmark => unreachable!(),
+                };
+                crate::search::DocLookup::with_type(&row.id, kind)
+            })
+            .collect::<Vec<_>>();
+        let archived = storage.get_search_results_by_ids(&lookups)?;
+        for (&i, row) in batch.iter().zip(archived) {
+            let timestamp = row
+                .context("Indexed document missing from archive")?
+                .created_at;
+            corrections.push((i, timestamp));
+        }
+    }
+    Ok(corrections)
 }
 
 /// Apply the common CLI and REPL date and reply filters in place.
