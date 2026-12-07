@@ -310,8 +310,6 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
     // Type alias for embedding records: (doc_id, doc_type, embedding, content_hash)
     type EmbedRecord = (String, String, Vec<f32>, Option<[u8; 32]>);
 
-    const EMBED_CHUNK_SIZE: usize = 1000;
-
     // Two-tier mode: run two separate embedding passes
     if config.two_tier {
         if config.show_progress {
@@ -397,63 +395,9 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
         ));
     }
 
-    // Fetch all collections first to pre-allocate
-    let tweets = storage.get_all_tweets(None)?;
-    let likes = storage.get_all_likes(None)?;
-    let dms = storage.get_all_dms(None)?;
-    let grok_msgs = storage.get_all_grok_messages(None)?;
-    let bookmarks = storage.get_all_bookmarks(None)?;
-
-    // Pre-allocate with known capacity
-    let capacity = tweets.len() + likes.len() + dms.len() + grok_msgs.len() + bookmarks.len();
-    let mut docs: Vec<(String, String, &'static str)> = Vec::with_capacity(capacity);
-
-    // Tweets
-    for tweet in &tweets {
-        docs.push((tweet.id.clone(), tweet.full_text.clone(), "tweet"));
-    }
-
-    // Likes (only if they have text)
-    for like in &likes {
-        if let Some(ref text) = like.full_text {
-            if !text.is_empty() {
-                docs.push((like.tweet_id.clone(), text.clone(), "like"));
-            }
-        }
-    }
-
-    // DMs
-    for dm in &dms {
-        if !dm.text.is_empty() {
-            docs.push((dm.id.clone(), dm.text.clone(), "dm"));
-        }
-    }
-
-    // Grok messages
-    for msg in &grok_msgs {
-        if !msg.message.is_empty() {
-            // Use same doc_id format as Tantivy indexing (search.rs:344-350)
-            let doc_id = format!(
-                "{}_{}_{}_{}",
-                msg.chat_id,
-                msg.created_at.timestamp(),
-                msg.created_at.timestamp_subsec_nanos(),
-                msg.sender
-            );
-            docs.push((doc_id, msg.message.clone(), "grok"));
-        }
-    }
-
-    // Bookmarks (only if they have text)
-    for bm in &bookmarks {
-        if let Some(ref text) = bm.full_text {
-            if !text.is_empty() {
-                docs.push((format!("bm_{}", bm.tweet_id), text.clone(), "bookmark"));
-            }
-        }
-    }
-
-    if docs.is_empty() {
+    let document_count = u64::try_from(storage.embeddable_document_count()?)
+        .map_err(|_| anyhow::anyhow!("Invalid embeddable document count"))?;
+    if document_count == 0 {
         staged_storage.clear_embeddings()?;
         storage.publish_embedding_slot(stage, "default", &target_embedding_model_name(config))?;
         if config.show_progress {
@@ -481,7 +425,7 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
 
     // Create progress bar
     let pb = if config.show_progress {
-        let pb = ProgressBar::new(docs.len() as u64);
+        let pb = ProgressBar::new(document_count);
         let style = ProgressStyle::default_bar()
             .template("  {spinner:.green} [{bar:40.cyan/blue}] {pos}/{len} ({eta})")
             .unwrap_or_else(|_| ProgressStyle::default_bar())
@@ -497,11 +441,12 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
     let mut reused_count = 0;
     let mut skipped_count = 0;
 
-    for chunk in docs.chunks(EMBED_CHUNK_SIZE) {
+    let mut documents = storage.embedding_documents();
+    while let Some(chunk) = documents.next_batch()? {
         let mut batch: Vec<EmbedRecord> = Vec::new();
         let mut candidates: Vec<(String, &'static str, String, [u8; 32])> = Vec::new();
 
-        for (doc_id, text, doc_type) in chunk {
+        for (doc_id, text, doc_type) in &chunk {
             if document_needs_chunks(embedder, doc_id, doc_type, text)? {
                 stored_count += embed_document_chunks(
                     staged_storage,
@@ -853,7 +798,6 @@ fn generate_embeddings_for_model(
     use std::time::Instant;
 
     type EmbedRecord = (String, String, Vec<f32>, Option<[u8; 32]>);
-    const EMBED_CHUNK_SIZE: usize = 1000;
     let embed_start = Instant::now();
 
     let embedder_box = indexing_embedder(config)?;
@@ -863,52 +807,9 @@ fn generate_embeddings_for_model(
     let stage = storage.stage_embedding_slot(model_id, true)?;
     let staged_storage = stage.storage();
 
-    // Fetch all documents
-    let tweets = storage.get_all_tweets(None)?;
-    let likes = storage.get_all_likes(None)?;
-    let dms = storage.get_all_dms(None)?;
-    let grok_msgs = storage.get_all_grok_messages(None)?;
-    let bookmarks = storage.get_all_bookmarks(None)?;
-
-    let capacity = tweets.len() + likes.len() + dms.len() + grok_msgs.len() + bookmarks.len();
-    let mut docs: Vec<(String, String, &'static str)> = Vec::with_capacity(capacity);
-
-    for tweet in &tweets {
-        docs.push((tweet.id.clone(), tweet.full_text.clone(), "tweet"));
-    }
-    for like in &likes {
-        if let Some(ref text) = like.full_text {
-            if !text.is_empty() {
-                docs.push((like.tweet_id.clone(), text.clone(), "like"));
-            }
-        }
-    }
-    for dm in &dms {
-        if !dm.text.is_empty() {
-            docs.push((dm.id.clone(), dm.text.clone(), "dm"));
-        }
-    }
-    for msg in &grok_msgs {
-        if !msg.message.is_empty() {
-            let doc_id = format!(
-                "{}_{}_{}_{}",
-                msg.chat_id,
-                msg.created_at.timestamp(),
-                msg.created_at.timestamp_subsec_nanos(),
-                msg.sender
-            );
-            docs.push((doc_id, msg.message.clone(), "grok"));
-        }
-    }
-    for bm in &bookmarks {
-        if let Some(ref text) = bm.full_text {
-            if !text.is_empty() {
-                docs.push((format!("bm_{}", bm.tweet_id), text.clone(), "bookmark"));
-            }
-        }
-    }
-
-    if docs.is_empty() {
+    let document_count = u64::try_from(storage.embeddable_document_count()?)
+        .map_err(|_| anyhow::anyhow!("Invalid embeddable document count"))?;
+    if document_count == 0 {
         staged_storage.clear_embeddings()?;
         storage.publish_embedding_slot(stage, model_id, &target_embedding_model_name(config))?;
         if config.show_progress {
@@ -938,7 +839,7 @@ fn generate_embeddings_for_model(
     }
 
     let pb = if config.show_progress {
-        let pb = ProgressBar::new(docs.len() as u64);
+        let pb = ProgressBar::new(document_count);
         let style = ProgressStyle::default_bar()
             .template("    {spinner:.green} [{bar:40.cyan/blue}] {pos}/{len} ({per_sec:.cyan} docs/sec) [{elapsed_precise}] ETA: {eta}")
             .unwrap_or_else(|_| ProgressStyle::default_bar())
@@ -953,11 +854,12 @@ fn generate_embeddings_for_model(
     let mut reused_count = 0;
     let mut skipped_count = 0;
 
-    for chunk in docs.chunks(EMBED_CHUNK_SIZE) {
+    let mut documents = storage.embedding_documents();
+    while let Some(chunk) = documents.next_batch()? {
         let mut batch: Vec<EmbedRecord> = Vec::new();
         let mut candidates: Vec<(String, &'static str, String, [u8; 32])> = Vec::new();
 
-        for (doc_id, text, doc_type) in chunk {
+        for (doc_id, text, doc_type) in &chunk {
             if document_needs_chunks(embedder, doc_id, doc_type, text)? {
                 stored_count += embed_document_chunks(
                     staged_storage,

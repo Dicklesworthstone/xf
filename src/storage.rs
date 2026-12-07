@@ -86,6 +86,80 @@ impl EmbeddingStage<'_> {
     }
 }
 
+/// Identifier, source text and archive document type.
+type EmbeddingDocument = (String, String, &'static str);
+
+/// Read one page at a time without holding a `SQLite` read transaction during inference.
+pub(crate) struct EmbeddingDocuments<'a> {
+    storage: &'a Storage,
+    source: usize,
+    next_rowid: i64,
+}
+
+impl EmbeddingDocuments<'_> {
+    pub(crate) fn next_batch(&mut self) -> Result<Option<Vec<EmbeddingDocument>>> {
+        const BATCH_SIZE: usize = 1000;
+        // Scan rowids directly so later pages never walk earlier rows again.
+        const SOURCES: &[(&str, &str)] = &[
+            (
+                "tweet",
+                "SELECT rowid, id, full_text FROM tweets
+                       WHERE rowid >= ?1 ORDER BY rowid LIMIT ?2",
+            ),
+            (
+                "like",
+                "SELECT rowid, tweet_id, full_text FROM likes
+                      WHERE rowid >= ?1 AND full_text != '' ORDER BY rowid LIMIT ?2",
+            ),
+            (
+                "dm",
+                "SELECT rowid, id, text FROM direct_messages
+                    WHERE rowid >= ?1 AND text != '' ORDER BY rowid LIMIT ?2",
+            ),
+            (
+                "grok",
+                "SELECT rowid, chat_id, message, created_at, sender FROM grok_messages
+                      WHERE rowid >= ?1 AND message != '' ORDER BY rowid LIMIT ?2",
+            ),
+            (
+                "bookmark",
+                "SELECT rowid, 'bm_' || tweet_id, full_text FROM bookmarks
+                          WHERE rowid >= ?1 AND full_text != '' ORDER BY rowid LIMIT ?2",
+            ),
+        ];
+        while let Some(&(kind, query)) = SOURCES.get(self.source) {
+            let mut stmt = self.storage.conn.prepare_cached(query)?;
+            let mut rows = stmt.query(params![self.next_rowid, i64::try_from(BATCH_SIZE)?])?;
+            let mut page = Vec::new();
+            let mut last = self.next_rowid;
+            while let Some(row) = rows.next()? {
+                last = row.get(0)?;
+                let mut id: String = row.get(1)?;
+                if kind == "grok" {
+                    let time = parse_rfc3339_or_epoch(row.get(3)?);
+                    let sender: String = row.get(4)?;
+                    id = format!(
+                        "{id}_{}_{}_{sender}",
+                        time.timestamp(),
+                        time.timestamp_subsec_nanos()
+                    );
+                }
+                page.push((id, row.get(2)?, kind));
+            }
+            if page.len() == BATCH_SIZE && last < i64::MAX {
+                self.next_rowid = last + 1;
+            } else {
+                self.source += 1;
+                self.next_rowid = i64::MIN;
+            }
+            if !page.is_empty() {
+                return Ok(Some(page));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// Embedding record: (doc_id, doc_type, embedding, content_hash).
 type EmbeddingRecord = (String, String, Vec<f32>, Option<[u8; 32]>);
 
@@ -1742,6 +1816,14 @@ impl Storage {
         ";
 
         Ok(self.conn.query_row(query, [], |row| row.get(0))?)
+    }
+
+    pub(crate) const fn embedding_documents(&self) -> EmbeddingDocuments<'_> {
+        EmbeddingDocuments {
+            storage: self,
+            source: 0,
+            next_rowid: i64::MIN,
+        }
     }
 
     /// Count the documents the embedding worker will visit, before chunking.
@@ -4639,6 +4721,40 @@ mod tests {
             Some(generation.as_str())
         );
         assert!(storage.connection().is_autocommit());
+        Ok(())
+    }
+
+    #[test]
+    fn embedding_pages_visit_each_typed_document_once() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        storage.conn.execute_batch(
+            "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<1000)
+             INSERT INTO likes(rowid,tweet_id,full_text)
+             SELECT n,CAST(n AS TEXT),'liked' FROM ids;
+             INSERT INTO likes(rowid,tweet_id,full_text) VALUES (9223372036854775807,'last','end');
+             INSERT INTO likes(tweet_id,full_text) VALUES ('missing',NULL),('empty','');
+             INSERT INTO bookmarks(tweet_id,full_text) VALUES ('1','saved'),('ignored',NULL);
+             INSERT INTO grok_messages(chat_id,message,sender,created_at)
+             VALUES ('c_1','answer','user_2','1970-01-01T00:00:01.000000123Z');",
+        )?;
+        let mut documents = storage.embedding_documents();
+        let mut seen = HashSet::new();
+        let mut sizes = Vec::new();
+        while let Some(batch) = documents.next_batch()? {
+            sizes.push(batch.len());
+            for (id, text, kind) in batch {
+                assert!(seen.insert((id, text, kind)));
+            }
+        }
+        assert_eq!(sizes, [1000, 1, 1, 1]);
+        assert_eq!(
+            i64::try_from(seen.len())?,
+            storage.embeddable_document_count()?
+        );
+        assert!(seen.contains(&("last".into(), "end".into(), "like")));
+        assert!(seen.contains(&("bm_1".into(), "saved".into(), "bookmark")));
+        assert!(seen.contains(&("c_1_1_123_user_2".into(), "answer".into(), "grok")));
+        assert!(documents.next_batch()?.is_none());
         Ok(())
     }
 

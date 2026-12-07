@@ -325,7 +325,6 @@ impl EmbeddingPass<'_> {
         use std::collections::{HashMap, HashSet};
 
         type EmbedRecord = (String, String, Vec<f32>, Option<[u8; 32]>);
-        const EMBED_CHUNK_SIZE: usize = 1000;
         const PROGRESS_UPDATE_INTERVAL: usize = 100;
 
         let Self {
@@ -359,56 +358,6 @@ impl EmbeddingPass<'_> {
 
         let staged_storage = stage.storage();
 
-        // Fetch all documents
-        let tweets = storage.get_all_tweets(None)?;
-        let likes = storage.get_all_likes(None)?;
-        let dms = storage.get_all_dms(None)?;
-        let grok_msgs = storage.get_all_grok_messages(None)?;
-        let bookmarks = storage.get_all_bookmarks(None)?;
-
-        let capacity = tweets.len() + likes.len() + dms.len() + grok_msgs.len() + bookmarks.len();
-        let mut docs: Vec<(String, String, &'static str)> = Vec::with_capacity(capacity);
-
-        for tweet in &tweets {
-            docs.push((tweet.id.clone(), tweet.full_text.clone(), "tweet"));
-        }
-        for like in &likes {
-            if let Some(ref text) = like.full_text {
-                if !text.is_empty() {
-                    docs.push((like.tweet_id.clone(), text.clone(), "like"));
-                }
-            }
-        }
-        for dm in &dms {
-            if !dm.text.is_empty() {
-                docs.push((dm.id.clone(), dm.text.clone(), "dm"));
-            }
-        }
-        for msg in &grok_msgs {
-            if !msg.message.is_empty() {
-                let doc_id = format!(
-                    "{}_{}_{}_{}",
-                    msg.chat_id,
-                    msg.created_at.timestamp(),
-                    msg.created_at.timestamp_subsec_nanos(),
-                    msg.sender
-                );
-                docs.push((doc_id, msg.message.clone(), "grok"));
-            }
-        }
-        for bm in &bookmarks {
-            if let Some(ref text) = bm.full_text {
-                if !text.is_empty() {
-                    docs.push((format!("bm_{}", bm.tweet_id), text.clone(), "bookmark"));
-                }
-            }
-        }
-
-        if docs.is_empty() {
-            staged_storage.clear_embeddings()?;
-            return self.publish_index(stage, embedder.model_name());
-        }
-
         let embed_cfg = crate::EmbeddingConfig {
             show_progress: false,
             use_semantic,
@@ -439,7 +388,8 @@ impl EmbeddingPass<'_> {
         let mut completed_docs: i64 = 0;
         let mut last_progress_update = 0;
 
-        for chunk in docs.chunks(EMBED_CHUNK_SIZE) {
+        let mut documents = storage.embedding_documents();
+        while let Some(chunk) = documents.next_batch()? {
             // Check cancellation
             if !storage.embedding_job_is_running(job_id)? {
                 return Ok(());
