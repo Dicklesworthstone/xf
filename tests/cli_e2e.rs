@@ -185,6 +185,23 @@ fn parse_stats_json(output: &std::process::Output) -> Value {
     serde_json::from_str(json_slice).expect(&parse_message)
 }
 
+fn parse_operation_report(output: &std::process::Output) -> Value {
+    assert!(
+        output.status.success(),
+        "archive operation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Parse the entire stream: a progress line, welcome banner, or second
+    // completion record must fail the machine-output contract.
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "expected exactly one JSON report: {error}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
 fn extract_stat_value(output: &str, label: &str) -> Option<String> {
     output.lines().find_map(|line| {
         let line = line.trim_end();
@@ -522,6 +539,167 @@ fn test_cli_no_args() {
 // =============================================================================
 // Index Command Tests
 // =============================================================================
+
+#[test]
+fn index_machine_output_reports_committed_totals_without_progress() {
+    let (_archive, archive_path) = create_minimal_archive();
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+
+    for (format, verbosity) in [
+        ("json", "--verbose"),
+        ("jsonl", "--quiet"),
+        ("json-pretty", "--verbose"),
+    ] {
+        let output = xf_cmd_with_isolated_models(&db, &index)
+            .arg("index")
+            .arg(&archive_path)
+            .args(["--no-embeddings", "--format", format, verbosity])
+            .output()
+            .unwrap();
+        let report = parse_operation_report(&output);
+        assert_eq!(report["operation"], "index");
+        assert_eq!(
+            report["archive_path"],
+            archive_path.to_string_lossy().as_ref()
+        );
+        assert_eq!(report["database_path"], db.to_string_lossy().as_ref());
+        assert_eq!(report["index_path"], index.to_string_lossy().as_ref());
+        assert_eq!(report["account_id"], "999999999");
+        assert_eq!(report["username"], "test_user");
+        assert_eq!(report["embeddings"]["status"], "skipped");
+        assert_eq!(report["documents_indexed"], 5);
+        assert_eq!(report["stats"]["tweets_count"], 3);
+        assert_eq!(report["stats"]["likes_count"], 2);
+        assert_eq!(report["stats"]["followers_count"], 3);
+        assert!(report["elapsed_ms"].as_u64().is_some());
+        assert_eq!(SearchEngine::open(&index).unwrap().doc_count(), 5);
+        if format == "jsonl" {
+            assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 1);
+        }
+    }
+
+    fs::write(archive_path.join("data/like.js"), "invalid archive data").unwrap();
+    xf_cmd_with_isolated_models(&db, &index)
+        .arg("index")
+        .arg(&archive_path)
+        .args(["--no-embeddings", "--format", "json", "--verbose"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty());
+    assert_eq!(SearchEngine::open(&index).unwrap().doc_count(), 5);
+}
+
+#[test]
+fn index_machine_output_marks_synchronous_embeddings_completed() {
+    let (_archive, archive_path) = create_minimal_archive();
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    let output = xf_cmd_with_isolated_models(&db, &index)
+        .arg("index")
+        .arg(&archive_path)
+        .args([
+            "--model",
+            "hash",
+            "--sync-embeddings",
+            "--format",
+            "json",
+            "--verbose",
+        ])
+        .output()
+        .unwrap();
+    let report = parse_operation_report(&output);
+    assert_eq!(report["operation"], "index");
+    assert_eq!(report["embeddings"]["status"], "completed");
+    assert!(report["embeddings"].get("job_id").is_none());
+    assert_eq!(report["documents_indexed"], 5);
+    let storage = Storage::open_existing(&db).unwrap();
+    assert_eq!(VectorIndex::load_from_storage(&storage).unwrap().len(), 5);
+    assert!(index.join(xf::vector::VECTOR_INDEX_FILENAME).is_file());
+}
+
+#[test]
+fn import_machine_output_reports_one_operation_with_optional_indexing() {
+    use std::io::Write;
+
+    let dir = TempDir::new().unwrap();
+    let source = dir.path().join("archive.zip");
+    let files = [
+        ("export/data/manifest.js", SAMPLE_MANIFEST),
+        ("export/data/tweets.js", SAMPLE_TWEETS),
+        ("export/media/photo.jpg", "archived attachment"),
+    ];
+    let mut zip = zip::ZipWriter::new(fs::File::create(&source).unwrap());
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, content) in files {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(content.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    for no_index in [true, false] {
+        let destination = dir
+            .path()
+            .join(if no_index { "extracted" } else { "indexed" });
+        let mut command = xf_cmd_with_isolated_models(&db, &index);
+        command
+            .env("XF_MODEL", "hash")
+            .env("XF_DAEMON_SOCK", dir.path().join("missing.sock"))
+            .env_remove("XF_DAEMON_SOCKET")
+            .arg("import")
+            .arg(&source)
+            .arg("--output")
+            .arg(&destination)
+            .args(["--format", "jsonl", "--verbose"]);
+        if no_index {
+            command.arg("--no-index");
+        }
+        let output = command.output().unwrap();
+        let report = parse_operation_report(&output);
+        assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 1);
+        assert_eq!(report["operation"], "import");
+        assert_eq!(report["archive_path"], source.to_string_lossy().as_ref());
+        assert_eq!(
+            report["output_path"],
+            destination.to_string_lossy().as_ref()
+        );
+        assert_eq!(report["extracted_files"], 3);
+        assert_eq!(
+            report["extracted_bytes"].as_u64(),
+            Some(files.iter().map(|(_, content)| content.len() as u64).sum())
+        );
+        assert!(destination.join("media/photo.jpg").is_file());
+        if no_index {
+            assert!(report["index"].is_null());
+            assert!(!db.exists());
+            assert!(!index.exists());
+        } else {
+            assert_eq!(report["index"]["embeddings"]["status"], "completed");
+            assert_eq!(report["index"]["documents_indexed"], 3);
+            assert_eq!(report["index"]["stats"]["tweets_count"], 3);
+            assert_eq!(
+                report["index"]["archive_path"],
+                destination.to_string_lossy().as_ref()
+            );
+            assert_eq!(SearchEngine::open(&index).unwrap().doc_count(), 3);
+        }
+    }
+
+    let output = xf_cmd_with_isolated_models(&db, &index)
+        .arg("index")
+        .arg(&source)
+        .args(["--no-embeddings", "--format", "json", "--quiet"])
+        .output()
+        .unwrap();
+    let report = parse_operation_report(&output);
+    assert_eq!(report["archive_path"], source.to_string_lossy().as_ref());
+    assert_eq!(report["documents_indexed"], 3);
+}
 
 #[test]
 fn test_index_valid_archive() {
@@ -2835,11 +3013,14 @@ fn index_and_daemon_submit_send_the_same_explicit_tier_models() {
             .env("XF_TWO_TIER_FAST_MODEL", "unknown-config-fast")
             .env("XF_TWO_TIER_QUALITY_MODEL", "unknown-config-quality");
         if index_archive {
-            command.arg("index").arg(&archive_path);
+            command
+                .arg("index")
+                .arg(&archive_path)
+                .args(["--format", "json", "--verbose"]);
         } else {
             command.args(["daemon", "submit"]);
         }
-        command
+        let output = command
             .args([
                 "--fast-model",
                 "static-retrieval-mrl-en-v1",
@@ -2848,8 +3029,20 @@ fn index_and_daemon_submit_send_the_same_explicit_tier_models() {
                 "--dimensions",
                 "256",
             ])
-            .assert()
-            .success();
+            .output()
+            .unwrap();
+        if index_archive {
+            let report = parse_operation_report(&output);
+            assert_eq!(report["embeddings"]["status"], "queued");
+            assert_eq!(report["embeddings"]["job_id"], 42);
+            assert_eq!(report["embeddings"]["estimated_docs"], 3);
+        } else {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         server.join().unwrap();
     }
 }

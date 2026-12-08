@@ -3161,7 +3161,8 @@ impl Storage {
     ) -> Result<Option<DmSearchScope<'a>>> {
         let mut participant_rooms = None;
         let ids = if let Some(participant) = participant_id {
-            let rooms: Vec<_> = self.get_dm_conversation_summaries_for_participant(Some(participant), None)?
+            let rooms: Vec<_> = self
+                .list_dm_conversation_summaries(Some(participant), None)?
                 .into_iter()
                 .filter(|room| conversation_id.is_none_or(|id| room.conversation_id == id))
                 .map(|room| room.conversation_id)

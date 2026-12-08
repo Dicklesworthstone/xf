@@ -33,7 +33,10 @@ use xf::embedder::Embedder;
 use xf::embedder_resolution::{QualityQuery, QueryInference};
 use xf::hybrid::{self, SearchMode};
 use xf::model_registry::{EmbedderConfig, ModelRegistry};
-use xf::output::{Output, OutputFormat as OutFmt, Verbosity};
+use xf::output::{
+    EmbeddingReport, ImportReport, IndexReport, OperationReport, Output, OutputFormat as OutFmt,
+    Verbosity, format_operation_report,
+};
 use xf::quality_deadline::{QualityOutcome, QualityPolicy, QualityRefiner};
 use xf::repl;
 use xf::search;
@@ -606,6 +609,12 @@ fn get_index_path(cli: &Cli) -> PathBuf {
 /// Extracts the archive to a standard location and optionally indexes it.
 #[allow(clippy::too_many_lines)]
 fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> {
+    let machine_output = !matches!(cli.format, OutputFormat::Text | OutputFormat::Compact);
+    let quiet_output = machine_output.then(|| {
+        Output::new(cli_format_to_output(cli.format.clone())).with_verbosity(Verbosity::Quiet)
+    });
+    let output = quiet_output.as_ref().unwrap_or(output);
+
     // Validate zip file exists
     if !args.zip_file.exists() {
         anyhow::bail!(
@@ -667,7 +676,7 @@ fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> 
     // Extract files
     let total_files = archive.len();
     let mut extracted_size: u64 = 0;
-    let mut extracted_files = 0;
+    let mut extracted_files = 0_u64;
 
     for i in 0..total_files {
         let entry = archive.by_index_data(i)?;
@@ -736,11 +745,12 @@ fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> 
         "    [dim]→[/] [bold]{}[/] in {extracted_files} files",
         format_bytes(extracted_size)
     ));
-    if args.no_index {
+    let index = if args.no_index {
         output.print(&format!(
             "  Run [bright_green]xf index {}[/] to index later.",
             output_dir.display()
         ));
+        None
     } else {
         let index_args = cli::IndexArgs {
             archive_path: Some(output_dir.clone()),
@@ -759,32 +769,48 @@ fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> 
         };
         let mut archive_committed = false;
         let indexed = index_archive(cli, &index_args, output, || archive_committed = true);
-        if let Err(err) = indexed {
-            if archive_committed {
-                return Err(err).with_context(|| {
-                    format!(
-                        "Archive data and lexical index committed. Kept the corresponding extraction at '{}'",
-                        output_dir.display()
-                    )
-                });
-            }
-            if replacing {
-                let restore = fs::rename(&output_dir, &extracted)
-                    .and_then(|()| fs::rename(&previous, &output_dir));
-                if let Err(restore) = restore {
-                    let recovery = staging.keep().join("previous");
-                    anyhow::bail!(
-                        "Indexing failed: {err:#}. Restore failed: {restore}. Previous archive retained at '{}'",
-                        recovery.display()
-                    );
+        let report = match indexed {
+            Ok(report) => report,
+            Err(err) => {
+                if archive_committed {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Archive data and lexical index committed. Kept the corresponding extraction at '{}'",
+                            output_dir.display()
+                        )
+                    });
                 }
+                if replacing {
+                    let restore = fs::rename(&output_dir, &extracted)
+                        .and_then(|()| fs::rename(&previous, &output_dir));
+                    if let Err(restore) = restore {
+                        let recovery = staging.keep().join("previous");
+                        anyhow::bail!(
+                            "Indexing failed: {err:#}. Restore failed: {restore}. Previous archive retained at '{}'",
+                            recovery.display()
+                        );
+                    }
+                }
+                return Err(err);
             }
-            return Err(err);
+        };
+        if !machine_output {
+            print_import_welcome(&output_dir, cli, output)?;
         }
-        print_import_welcome(&output_dir, cli, output)?;
-    }
+        Some(report)
+    };
 
     output.print("");
+    let report = OperationReport::Import(ImportReport {
+        archive_path: args.zip_file.display().to_string(),
+        output_path: output_dir.display().to_string(),
+        extracted_files,
+        extracted_bytes: extracted_size,
+        index,
+    });
+    if let Some(rendered) = format_operation_report(&report, &cli.format)? {
+        output.print_data(&rendered);
+    }
     Ok(())
 }
 
@@ -1282,7 +1308,16 @@ fn rebuild_lexical_index_from_storage(
 }
 
 fn cmd_index(cli: &Cli, args: &cli::IndexArgs, output: &Output) -> Result<()> {
-    index_archive(cli, args, output, || {})
+    let quiet_output =
+        (!matches!(cli.format, OutputFormat::Text | OutputFormat::Compact)).then(|| {
+            Output::new(cli_format_to_output(cli.format.clone())).with_verbosity(Verbosity::Quiet)
+        });
+    let output = quiet_output.as_ref().unwrap_or(output);
+    let report = OperationReport::Index(index_archive(cli, args, output, || {})?);
+    if let Some(rendered) = format_operation_report(&report, &cli.format)? {
+        output.print_data(&rendered);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1291,7 +1326,7 @@ fn index_archive(
     args: &cli::IndexArgs,
     output: &Output,
     on_archive_commit: impl FnOnce(),
-) -> Result<()> {
+) -> Result<IndexReport> {
     // Use provided path or fall back to config/default
     let config = Config::load();
     // Resolve both passes before archive extraction, database writes, or downloads.
@@ -1300,7 +1335,7 @@ fn index_archive(
     } else {
         Some(
             xf::EmbeddingConfig {
-                show_progress: !cli.quiet,
+                show_progress: !output.is_quiet(),
                 use_semantic: args.semantic,
                 model: args.model.clone(),
                 dimensions: args.dimensions,
@@ -1720,9 +1755,10 @@ fn index_archive(
     }
 
     // Handle embeddings based on flags
-    if let Some(embedding) = embedding_config.as_ref() {
+    let embeddings = if let Some(embedding) = embedding_config.as_ref() {
         if args.sync_embeddings {
-            generate_embeddings_sync(cli.quiet, embedding, &storage, &index_path, output)?;
+            generate_embeddings_sync(output.is_quiet(), embedding, &storage, &index_path, output)?;
+            EmbeddingReport::Completed
         } else {
             // Try background embedding via daemon, fall back to sync
             let runtime = tokio::runtime::Runtime::new()?;
@@ -1732,7 +1768,7 @@ fn index_archive(
 
             match background_succeeded {
                 Ok(result) => {
-                    if !cli.quiet {
+                    if !output.is_quiet() {
                         output.print(&format!(
                             "  [cyan]⟳[/] Embeddings generating in background (job #{})",
                             result.job_id
@@ -1750,6 +1786,10 @@ fn index_archive(
                             "    [dim]Hybrid/semantic search improves as embeddings complete.[/]",
                         );
                     }
+                    EmbeddingReport::Queued {
+                        job_id: result.job_id,
+                        estimated_docs: result.estimated_docs,
+                    }
                 }
                 Err(e)
                     if e.is::<xf::daemon::UnconfirmedDaemonRequest>()
@@ -1759,20 +1799,34 @@ fn index_archive(
                 }
                 Err(e) => {
                     // Daemon not available, fall back to sync
-                    if !cli.quiet {
+                    if !output.is_quiet() {
                         info!("Background embedding unavailable ({}), using sync", e);
                     }
-                    generate_embeddings_sync(cli.quiet, embedding, &storage, &index_path, output)?;
+                    generate_embeddings_sync(
+                        output.is_quiet(),
+                        embedding,
+                        &storage,
+                        &index_path,
+                        output,
+                    )?;
+                    EmbeddingReport::Completed
                 }
             }
         }
-    } else if !cli.quiet {
-        output.print("  [yellow]⚠[/] Skipping embeddings (--no-embeddings)");
-        output.print("    Lexical search will work immediately.");
-        output.print("    Run `xf index` again without --no-embeddings to add semantic search.");
-    }
+    } else {
+        if !output.is_quiet() {
+            output.print("  [yellow]⚠[/] Skipping embeddings (--no-embeddings)");
+            output.print("    Lexical search will work immediately.");
+            output
+                .print("    Run `xf index` again without --no-embeddings to add semantic search.");
+        }
+        EmbeddingReport::Skipped
+    };
 
-    let total_elapsed = format_duration(index_timer.stop());
+    let stats = storage.get_stats()?;
+    let elapsed = index_timer.stop();
+    let total_elapsed = format_duration(elapsed);
+    let documents_indexed = search_engine.doc_count();
 
     output.print("");
     output.print(&format!(
@@ -1780,12 +1834,22 @@ fn index_archive(
     ));
     output.print(&format!(
         "  Total documents indexed: [bold]{}[/]",
-        format_number_u64(search_engine.doc_count())
+        format_number_u64(documents_indexed)
     ));
     output.print("");
     output.print("Run [bold]xf search <query>[/] to search your archive.");
 
-    Ok(())
+    Ok(IndexReport {
+        archive_path: raw_archive_path.display().to_string(),
+        database_path: db_path.display().to_string(),
+        index_path: index_path.display().to_string(),
+        account_id: manifest.account_id,
+        username: manifest.username,
+        documents_indexed,
+        stats,
+        embeddings,
+        elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+    })
 }
 
 struct SearchTarget {

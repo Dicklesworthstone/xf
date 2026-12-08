@@ -490,7 +490,14 @@ xf import ~/Downloads/twitter-archive.zip -o ~/my_x_history
 
 # Extract only (skip auto-indexing)
 xf import ~/Downloads/twitter-archive.zip --no-index
+
+# Return one structured extraction and indexing report
+xf import ~/Downloads/twitter-archive.zip --format json
 ```
+
+Structured import output includes the source ZIP, extraction directory, extracted
+file and byte counts, and a nested `index` report. With `--no-index`, `index` is
+`null` and no database or search index is created.
 
 ### `xf index <archive_path>`
 
@@ -549,6 +556,20 @@ tier remains available if its peer fails; `xf` reports which pass failed and exi
 nonzero. Generation or database publication failures preserve that tier's previous
 vectors. If only a vector-file write fails, the completed SQLite embeddings remain
 available for recovery, and an older cache is rejected by its generation check.
+
+For automation, `xf index ~/Downloads/x-archive --no-embeddings --format json`
+returns one completion report with `operation: "index"`, the source and storage
+paths, account identity, total indexed documents, stored archive statistics, and
+elapsed milliseconds. These counts describe the complete retained archive after
+indexing, including records from earlier imports. The `embeddings.status` is
+`skipped`, `completed`, or `queued`; queued work includes `job_id` and
+`estimated_docs`. Use `xf daemon status` to check background completion.
+
+Both `index` and `import` support `json`, `json-pretty`, `jsonl`, `toon`, and `csv`
+reports. JSONL emits one completion record; CSV emits a header and one row with
+nested fields flattened into dotted column names. Machine output remains clean
+with `--verbose`, and `--quiet` still returns the report. A failed operation exits
+nonzero, describes the error on stderr, and emits no success report.
 
 ### `xf search <query>`
 

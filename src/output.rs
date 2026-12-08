@@ -23,6 +23,8 @@
 //! ```
 
 use regex::Regex;
+use serde::Serialize;
+use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
 use std::sync::LazyLock;
 
@@ -130,6 +132,127 @@ pub enum OutputFormat {
     Text,
     Json,
     Csv,
+}
+
+/// Successful archive operation, emitted as one machine-readable report.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum OperationReport {
+    Index(IndexReport),
+    Import(ImportReport),
+}
+
+/// Committed archive and search-index state after an indexing command.
+///
+/// Paths use their display strings so a valid non-UTF-8 filesystem path cannot
+/// turn a completed operation into a serialization failure.
+#[derive(Debug, Clone, Serialize)]
+pub struct IndexReport {
+    pub archive_path: String,
+    pub database_path: String,
+    pub index_path: String,
+    pub account_id: String,
+    pub username: String,
+    pub documents_indexed: u64,
+    pub stats: crate::model::ArchiveStats,
+    pub embeddings: EmbeddingReport,
+    pub elapsed_ms: u64,
+}
+
+/// Embedding work performed or accepted during the operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum EmbeddingReport {
+    Skipped,
+    Completed,
+    Queued { job_id: i64, estimated_docs: i64 },
+}
+
+/// Published extraction and its optional indexing result.
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportReport {
+    pub archive_path: String,
+    pub output_path: String,
+    pub extracted_files: u64,
+    pub extracted_bytes: u64,
+    pub index: Option<IndexReport>,
+}
+
+/// Serialize one completed operation without writing or adding a final newline.
+///
+/// Text and compact modes return `None` to preserve the command's human output.
+/// CSV uses one header and one record with sorted, dotted field names for nested
+/// objects; absent values are empty cells. JSON Lines emits one compact object.
+///
+/// # Errors
+/// Returns an error if the report cannot be serialized.
+pub fn format_operation_report(
+    report: &OperationReport,
+    format: &crate::cli::OutputFormat,
+) -> anyhow::Result<Option<String>> {
+    use crate::cli::OutputFormat as CliFormat;
+
+    if matches!(format, CliFormat::Text | CliFormat::Compact) {
+        return Ok(None);
+    }
+    let value = serde_json::to_value(report)?;
+    let formatted = match format {
+        CliFormat::Json | CliFormat::Jsonl => serde_json::to_string(&value)?,
+        CliFormat::JsonPretty => serde_json::to_string_pretty(&value)?,
+        CliFormat::Toon => toon_rust::encode(value, None),
+        CliFormat::Csv => {
+            let mut fields = BTreeMap::new();
+            flatten_report_csv_fields("", &value, &mut fields);
+            let header = fields
+                .keys()
+                .map(|key| report_csv_cell(key))
+                .collect::<Vec<_>>()
+                .join(",");
+            let record = fields
+                .values()
+                .map(|value| report_csv_cell(value))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{header}\n{record}")
+        }
+        CliFormat::Text | CliFormat::Compact => return Ok(None),
+    };
+    Ok(Some(formatted))
+}
+
+fn flatten_report_csv_fields(
+    prefix: &str,
+    value: &serde_json::Value,
+    fields: &mut BTreeMap<String, String>,
+) {
+    if let serde_json::Value::Object(object) = value {
+        for (key, value) in object {
+            let path = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            flatten_report_csv_fields(&path, value, fields);
+        }
+    } else {
+        let cell = match value {
+            serde_json::Value::Null => String::new(),
+            serde_json::Value::String(text) => text.clone(),
+            _ => value.to_string(),
+        };
+        fields.insert(prefix.to_string(), cell);
+    }
+}
+
+fn report_csv_cell(value: &str) -> String {
+    if value
+        .chars()
+        .any(|ch| matches!(ch, ',' | '"' | '\n' | '\r'))
+    {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
 }
 
 /// Verbosity level for output control
@@ -565,6 +688,207 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn index_report(embeddings: EmbeddingReport) -> IndexReport {
+        let time = chrono::DateTime::from_timestamp(1_704_067_200, 0).unwrap();
+        IndexReport {
+            archive_path: "archive/雲".into(),
+            database_path: "data/xf.db".into(),
+            index_path: "data/index".into(),
+            account_id: "900719925474099312345".into(),
+            username: "archivist_雲".into(),
+            documents_indexed: 15,
+            stats: crate::model::ArchiveStats {
+                tweets_count: 3,
+                likes_count: 2,
+                dms_count: 1,
+                dm_conversations_count: 1,
+                followers_count: 0,
+                following_count: 7,
+                blocks_count: 0,
+                mutes_count: 0,
+                grok_messages_count: 4,
+                bookmarks_count: 5,
+                first_tweet_date: Some(time),
+                last_tweet_date: Some(time),
+                index_built_at: time,
+            },
+            embeddings,
+            elapsed_ms: 42,
+        }
+    }
+
+    #[test]
+    fn operation_report_json_preserves_types_status_and_one_document() {
+        use crate::cli::OutputFormat as CliFormat;
+
+        for (embeddings, status) in [
+            (EmbeddingReport::Skipped, "skipped"),
+            (EmbeddingReport::Completed, "completed"),
+            (
+                EmbeddingReport::Queued {
+                    job_id: 9_007_199_254_740_993,
+                    estimated_docs: 15,
+                },
+                "queued",
+            ),
+        ] {
+            let report = OperationReport::Index(index_report(embeddings));
+            for format in [CliFormat::Json, CliFormat::JsonPretty, CliFormat::Jsonl] {
+                let text = format_operation_report(&report, &format).unwrap().unwrap();
+                let values = serde_json::Deserializer::from_str(&text)
+                    .into_iter::<serde_json::Value>()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(values.len(), 1);
+                let value = &values[0];
+                assert_eq!(value["operation"], "index");
+                assert_eq!(value["archive_path"], "archive/雲");
+                assert_eq!(value["database_path"], "data/xf.db");
+                assert_eq!(value["index_path"], "data/index");
+                assert_eq!(value["account_id"].as_str(), Some("900719925474099312345"));
+                assert_eq!(value["username"], "archivist_雲");
+                assert_eq!(value["documents_indexed"].as_u64(), Some(15));
+                assert_eq!(value["elapsed_ms"].as_u64(), Some(42));
+                assert_eq!(value["stats"]["tweets_count"].as_i64(), Some(3));
+                assert_eq!(value["stats"]["dm_conversations_count"].as_i64(), Some(1));
+                assert_eq!(value["stats"]["first_tweet_date"], "2024-01-01T00:00:00Z");
+                assert_eq!(value["embeddings"]["status"], status);
+                if let EmbeddingReport::Queued {
+                    job_id,
+                    estimated_docs,
+                } = embeddings
+                {
+                    assert_eq!(value["embeddings"]["job_id"].as_i64(), Some(job_id));
+                    assert_eq!(
+                        value["embeddings"]["estimated_docs"].as_i64(),
+                        Some(estimated_docs)
+                    );
+                } else {
+                    assert!(value["embeddings"].get("job_id").is_none());
+                    assert!(value["embeddings"].get("estimated_docs").is_none());
+                }
+                assert!(!text.contains('\u{1b}'));
+                if matches!(format, CliFormat::Jsonl) {
+                    assert_eq!(text.lines().count(), 1);
+                }
+                if matches!(format, CliFormat::JsonPretty) {
+                    assert!(text.contains('\n'));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn import_report_has_one_nested_index_or_explicit_null() {
+        use crate::cli::OutputFormat as CliFormat;
+
+        for index in [None, Some(index_report(EmbeddingReport::Completed))] {
+            let indexed = index.is_some();
+            let report = OperationReport::Import(ImportReport {
+                archive_path: "download.zip".into(),
+                output_path: "archive/雲".into(),
+                extracted_files: 3,
+                extracted_bytes: 4096,
+                index,
+            });
+            for format in [CliFormat::Json, CliFormat::JsonPretty, CliFormat::Jsonl] {
+                let text = format_operation_report(&report, &format).unwrap().unwrap();
+                // from_str rejects a second standalone document after the report.
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(value["operation"], "import");
+                assert_eq!(value["archive_path"], "download.zip");
+                assert_eq!(value["output_path"], "archive/雲");
+                assert_eq!(value["extracted_files"].as_u64(), Some(3));
+                assert_eq!(value["extracted_bytes"].as_u64(), Some(4096));
+                assert!(value.get("index").is_some());
+                if indexed {
+                    assert_eq!(value["index"]["documents_indexed"], 15);
+                    assert_eq!(value["index"]["embeddings"]["status"], "completed");
+                    assert_eq!(value["index"]["account_id"], "900719925474099312345");
+                    assert!(value["index"].get("operation").is_none());
+                } else {
+                    assert!(value["index"].is_null());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn operation_report_csv_escapes_paths_and_flattens_nested_fields() {
+        use crate::cli::OutputFormat as CliFormat;
+
+        let extraction = OperationReport::Import(ImportReport {
+            archive_path: "archive,\"雪\"\r\nbundle.zip".into(),
+            output_path: "extracted,\"雲\"\nfolder".into(),
+            extracted_files: 3,
+            extracted_bytes: 4096,
+            index: None,
+        });
+        assert_eq!(
+            format_operation_report(&extraction, &CliFormat::Csv)
+                .unwrap()
+                .unwrap(),
+            "archive_path,extracted_bytes,extracted_files,index,operation,output_path\n\"archive,\"\"雪\"\"\r\nbundle.zip\",4096,3,,import,\"extracted,\"\"雲\"\"\nfolder\""
+        );
+
+        let report = OperationReport::Import(ImportReport {
+            archive_path: "download.zip".into(),
+            output_path: "archive/雲".into(),
+            extracted_files: 3,
+            extracted_bytes: 4096,
+            index: Some(index_report(EmbeddingReport::Queued {
+                job_id: 42,
+                estimated_docs: 15,
+            })),
+        });
+        let text = format_operation_report(&report, &CliFormat::Csv)
+            .unwrap()
+            .unwrap();
+        assert_eq!(text.lines().count(), 2);
+        let (header, record) = text.split_once('\n').unwrap();
+        let columns: BTreeMap<_, _> = header.split(',').zip(record.split(',')).collect();
+        assert_eq!(header.split(',').count(), record.split(',').count());
+        assert_eq!(columns["operation"], "import");
+        assert_eq!(columns["index.account_id"], "900719925474099312345");
+        assert_eq!(columns["index.embeddings.status"], "queued");
+        assert_eq!(columns["index.embeddings.job_id"], "42");
+        assert_eq!(columns["index.embeddings.estimated_docs"], "15");
+        assert_eq!(columns["index.stats.tweets_count"], "3");
+        assert_eq!(
+            columns["index.stats.first_tweet_date"],
+            "2024-01-01T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn operation_report_toon_keeps_nested_status_and_string_account_ids() {
+        let report = OperationReport::Index(index_report(EmbeddingReport::Queued {
+            job_id: 42,
+            estimated_docs: 15,
+        }));
+        let text = format_operation_report(&report, &crate::cli::OutputFormat::Toon)
+            .unwrap()
+            .unwrap();
+        let value = serde_json::Value::from(toon_rust::try_decode(&text, None).unwrap());
+        assert_eq!(value["operation"], "index");
+        assert_eq!(value["account_id"].as_str(), Some("900719925474099312345"));
+        assert_eq!(value["embeddings"]["status"], "queued");
+        assert_eq!(value["embeddings"]["estimated_docs"].as_f64(), Some(15.0));
+        assert_eq!(value["stats"]["tweets_count"].as_f64(), Some(3.0));
+        assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn operation_report_preserves_existing_text_and_compact_output() {
+        for format in [
+            crate::cli::OutputFormat::Text,
+            crate::cli::OutputFormat::Compact,
+        ] {
+            let report = OperationReport::Index(index_report(EmbeddingReport::Skipped));
+            assert!(format_operation_report(&report, &format).unwrap().is_none());
+        }
+    }
 
     #[test]
     fn test_is_rich_available_returns_correct_value() {
