@@ -479,6 +479,14 @@ pub struct DoctorArgs {
 
 #[derive(Args, Debug)]
 pub struct ShellArgs {
+    /// Require a daemon for model inference during this shell session
+    #[arg(long, conflicts_with = "no_daemon")]
+    pub daemon: bool,
+
+    /// Run model inference locally for this shell session
+    #[arg(long)]
+    pub no_daemon: bool,
+
     /// Custom prompt string (default: "xf> ")
     #[arg(long, default_value = "xf> ")]
     pub prompt: String,

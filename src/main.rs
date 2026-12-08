@@ -2459,14 +2459,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             let fast = match fast {
                 Err(error)
                     if has_quality
-                        && !args.daemon
-                        && matches!(
-                            error.downcast_ref::<xf::embedder::EmbedderError>(),
-                            Some(
-                                xf::embedder::EmbedderError::Unavailable(_)
-                                    | xf::embedder::EmbedderError::EmbeddingFailed(_)
-                            )
-                        ) =>
+                        && xf::embedder_resolution::can_retry_with_quality(&error, args.daemon) =>
                 {
                     warn!("Fast model unavailable ({error:#}); requiring quality results");
                     None
@@ -5487,7 +5480,8 @@ fn cmd_shell(cli: &Cli, args: &cli::ShellArgs, _output: &Output) -> Result<()> {
         index_path: Some(index_path),
     };
 
-    repl::run(storage, search, config)
+    let daemon = if args.no_daemon { Some(false) } else { args.daemon.then_some(true) };
+    repl::run_with_daemon(storage, search, config, daemon)
 }
 
 fn cmd_benchmark(_cli: &Cli, args: &cli::BenchmarkArgs, output: &Output) -> Result<()> {

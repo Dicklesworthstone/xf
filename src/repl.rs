@@ -501,6 +501,7 @@ pub struct ReplSession {
     query_model: Option<String>,
     query_dimensions: Option<usize>,
     prefer_daemon: bool,
+    require_daemon: bool,
     fuzzy: bool,
     min_score: f32,
     semantic_identity: Option<(String, Option<String>)>,
@@ -1097,6 +1098,22 @@ impl Helper for XfCompleter {}
 ///
 /// Returns an error if readline setup, history persistence, or command execution fails.
 pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConfig) -> Result<()> {
+    run_with_daemon(storage, search, repl_config, None)
+}
+
+/// Run the shell with a command-line daemon override. An explicit `true`
+/// requires daemon inference, `false` uses local inference, and `None` uses
+/// the configured preference with local fallback.
+///
+/// # Errors
+///
+/// Returns an error on session setup, history persistence, or command execution.
+pub fn run_with_daemon(
+    storage: Storage,
+    search: Option<SearchEngine>,
+    repl_config: ReplConfig,
+    daemon: Option<bool>,
+) -> Result<()> {
     anyhow::ensure!(
         repl_config.page_size > 0,
         "Page size must be greater than 0."
@@ -1138,7 +1155,8 @@ pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConf
         embedder: None,
         query_model: config.semantic.model,
         query_dimensions: config.semantic.dimensions,
-        prefer_daemon: config.semantic.daemon,
+        prefer_daemon: daemon.unwrap_or(config.semantic.daemon),
+        require_daemon: daemon == Some(true),
         fuzzy: config.search.fuzzy,
         min_score: config.search.min_score,
         semantic_identity: None,
@@ -1192,7 +1210,7 @@ pub fn run(storage: Storage, search: Option<SearchEngine>, repl_config: ReplConf
                     Ok(false) => break,
                     Err(e) => {
                         warn!(error = %e, "REPL command failed");
-                        eprintln!("{}: {e}", "Error".red());
+                        eprintln!("{}: {e:#}", "Error".red());
                     }
                 }
             }
@@ -1790,7 +1808,7 @@ impl ReplSession {
         } else if let (Some(embedder), Some(vector_index)) =
             (self.embedder.as_mut(), self.vector_index.as_ref())
         {
-            match embedder.embed(&canonical_query, self.prefer_daemon, false) {
+            match embedder.embed(&canonical_query, self.prefer_daemon, self.require_daemon) {
                 Ok(query_vec) => {
                     let kind = scope.doc_type.map(crate::search::DocType::as_str);
                     vector_index.search_top_k_in_ids(
@@ -1801,7 +1819,8 @@ impl ReplSession {
                     )
                 }
                 Err(err)
-                    if matches!(self.search_mode, SearchMode::Hybrid | SearchMode::TwoTier) =>
+                    if !self.require_daemon
+                        && matches!(self.search_mode, SearchMode::Hybrid | SearchMode::TwoTier) =>
                 {
                     warn!("Semantic query embedding unavailable ({err}); using lexical results");
                     Vec::new()
@@ -1892,7 +1911,7 @@ impl ReplSession {
                     .vector_index
                     .as_ref()
                     .context("Fast vector index unavailable")?;
-                let query_vec = embedder.embed(&canonical_query, self.prefer_daemon, false)?;
+                let query_vec = embedder.embed(&canonical_query, self.prefer_daemon, self.require_daemon)?;
                 let hits = index.search_top_k_in_ids(
                     &query_vec,
                     scope.limit(index.len()),
@@ -1911,7 +1930,11 @@ impl ReplSession {
                     fast_generation = Some(generation);
                     fast_hits = hits;
                 }
-                Err(error) if blend > 0.0 && quality_count > 0 => {
+                Err(error)
+                    if blend > 0.0
+                        && quality_count > 0
+                        && crate::embedder_resolution::can_retry_with_quality(&error, self.require_daemon) =>
+                {
                     warn!("Fast query unavailable ({error:#}); requiring quality results");
                 }
                 Err(error) => return Err(error.context("Fast query embedding failed")),
@@ -1960,7 +1983,7 @@ impl ReplSession {
                 doc_ids: scope.message_ids.clone(),
                 candidates: scope.limit(candidates),
                 prefer_daemon: self.prefer_daemon,
-                require_daemon: false,
+                require_daemon: self.require_daemon,
                 generation: quality_generation.clone(),
             });
             let policy = if can_fall_back && blend < 1.0 {
@@ -1968,7 +1991,7 @@ impl ReplSession {
                     timeout: std::time::Duration::from_millis(
                         self.two_tier_config.quality_timeout_ms,
                     ),
-                    fallback_on_error: true,
+                    fallback_on_error: !self.require_daemon,
                 }
             } else {
                 QualityPolicy::Required
@@ -4456,6 +4479,7 @@ mod tests {
             query_model: None,
             query_dimensions: None,
             prefer_daemon: false,
+            require_daemon: false,
             fuzzy: false,
             min_score: 0.0,
             semantic_identity: None,
@@ -4652,6 +4676,7 @@ mod tests {
             query_model: None,
             query_dimensions: None,
             prefer_daemon: false,
+            require_daemon: false,
             fuzzy: false,
             min_score: 0.0,
             semantic_identity: None,
@@ -5064,7 +5089,7 @@ mod tests {
         session.run_search("vectorneedle")?;
         let snapshot = result_keys(&session.last_results);
         session.query_dimensions = Some(128);
-        for (blend, tier) in [(0.0, "fast"), (1.0, "quality")] {
+        for (blend, tier) in [(0.0, "fast"), (0.5, "fast"), (1.0, "quality")] {
             session.two_tier_config.blend_factor = blend;
             let error = session.run_search("vectorneedle").unwrap_err();
             let expected = format!("do not match the {tier} index dimension");
@@ -6289,6 +6314,7 @@ mod tests {
             query_model: None,
             query_dimensions: None,
             prefer_daemon: false,
+            require_daemon: false,
             fuzzy: false,
             min_score: 0.0,
             semantic_identity: None,

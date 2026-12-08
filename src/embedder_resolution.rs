@@ -39,6 +39,17 @@ use anyhow::Context as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+/// A usable quality tier can recover from a missing or failed fast inference
+/// engine. Incompatible models, invalid data and changed generations remain
+/// errors. Required daemon calls must report their own failures.
+#[must_use]
+pub fn can_retry_with_quality(error: &anyhow::Error, require_daemon: bool) -> bool {
+    !require_daemon && matches!(
+        error.downcast_ref::<EmbedderError>(),
+        Some(EmbedderError::Unavailable(_) | EmbedderError::EmbeddingFailed(_))
+    )
+}
+
 /// Inference for a resolved query model. Local weights are loaded on demand and
 /// reused until the caller replaces this handle when the index generation changes.
 pub struct QueryInference {

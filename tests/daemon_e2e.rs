@@ -1126,7 +1126,12 @@ mod search_inference {
     fn shell_queries_use_the_configured_daemon_and_preserve_lexical_fallback() -> anyhow::Result<()>
     {
         let model = "embeddinggemma-300m";
-        for prefer_daemon in [true, false] {
+        for (setting, options, prefer_daemon) in [
+            (true, None, true),
+            (false, None, false),
+            (false, Some("--daemon"), true),
+            (true, Some("--no-daemon"), false),
+        ] {
             let dir = fixture("default", model, 768)?;
             let stub = if prefer_daemon {
                 Some(respond_once(&dir, quality_response())?)
@@ -1134,8 +1139,9 @@ mod search_inference {
                 None
             };
             let mut child = archive_command(&dir)
-                .env("XF_DAEMON", prefer_daemon.to_string())
+                .env("XF_DAEMON", setting.to_string())
                 .args(["shell", "--no-history"])
+                .args(options)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1167,6 +1173,29 @@ mod search_inference {
                 ));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shell_required_daemon_reports_failed_inference_even_with_lexical_hits() -> anyhow::Result<()> {
+        let dir = fixture("default", "hash", 384)?;
+        let stub = respond_once(&dir, Response::Error {
+            code: 500, message: "test inference unavailable".into(),
+        })?;
+        let mut child = archive_command(&dir)
+            .env("XF_DAEMON", "false")
+            .args(["shell", "--daemon", "--no-history"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().expect("piped stdin").write_all(b":mode hybrid\nsearch needle\n:quit\n")?;
+        let output = child.wait_with_output()?;
+        assert!(output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("test inference unavailable"), "{stderr}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("archive needle"));
+        assert!(matches!(stub.join().expect("daemon stub panicked")?, Request::Embed { .. }));
         Ok(())
     }
 
