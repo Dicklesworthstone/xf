@@ -141,7 +141,7 @@ Key Flags
 --format csv                          # Spreadsheet export
 --limit 50                            # Results count (default: 20)
 --offset 20                           # Pagination
---context                             # Full conversation (DM by default, or --types grok)
+--context                             # Full conversation (DM by default, or --types grok / tweet)
 --since "2024-01-01"                  # Date filter (supports natural language)
 --until "last week"                   # Date filter
 --sort date|date_desc|relevance|engagement
@@ -172,7 +172,7 @@ Notes
 
 - First search after restart may be slower (index loading). Subsequent searches <10ms.
 - Semantic mode uses hash-based similarity by default. Run `xf index --semantic` for true semantic embeddings.
-- --context shows the complete DM conversation around a match. Add --types grok for a Grok chat.
+- --context shows the complete DM conversation around a match. Add --types grok for a Grok chat or --types tweet for an archived reply thread.
 - All data stays local. No network access during search; optional model download only when you enable `--semantic`.
 ```
 
@@ -622,7 +622,10 @@ xf search "query" --format compact
 xf search "meeting" --types dm --context
 xf search "meeting" --types dm --context --format json
 xf search "debugging" --types grok --context --format json
+xf search "release" --types tweet --context --format json
 ```
+
+Tweet context groups the archived replies under `thread_id`, including siblings whose shared parent is missing from the archive. Each entry in `messages` contains the full archived `tweet`. `is_match` marks the hits on the requested page.
 
 To search one conversation, copy its `conversation_id` from `xf list conversations --format json`, then run `xf search "meeting" --conversation "$conversation_id"`. The restriction applies before keyword and vector ranking, reranking, and pagination in every search mode. To find what one person wrote across direct and group conversations, run `xf search "meeting" --sender "$sender_id"`. Combine `--sender` and `--conversation` to search that person's messages in one conversation. To search both sides of conversations with an account, including groups where they appear only in membership events, use `--participant ID`. For example, `xf search "meeting" --participant 123 --sender 456` finds what account 456 wrote in rooms that included 123. All three filters imply `--types dm`. Add `--context` to read the whole conversation with just the matching messages marked.
 
@@ -863,6 +866,9 @@ Run `xf serve` to let a local application search an indexed archive. The server 
 ```bash
 export XF_SERVE_TOKEN="$(openssl rand -hex 32)"
 xf --db archive.db --index archive.idx serve --port 8787
+
+# Search both accounts through the same endpoint
+xf serve --port 8787 --source personal.db personal.idx --source work.db work.idx
 ```
 
 From a client with the same token:
@@ -873,7 +879,7 @@ curl --get http://127.0.0.1:8787/v1/search \
   --data-urlencode "q=release notes" --data "types=dm" --data "context=true"
 ```
 
-`GET /v1/search` returns the CLI's JSON results. It accepts `q` (required), `types`, `mode`, `sort`, `since`, `until`, `limit` (default 20, maximum 1,000), `offset` (maximum 100,000), `conversation`, `sender`, `participant`, and `context`. Each request reads the current archive generation. Use `--port 0` to have the OS assign a port. The server prints its address to stderr.
+`GET /v1/search` returns the CLI's JSON results. It accepts `q` (required), `types`, `mode`, `sort`, `since`, `until`, `limit` (default 20, maximum 1,000), `offset` (maximum 100,000), `conversation`, `sender`, `participant`, and `context`. With `--source`, each result or transcript includes its source archive. Sorting and pagination apply across all configured sources. Each request reads the current archive generation. Use `--port 0` to have the OS assign a port. The server prints its address to stderr.
 
 ## Output Formats
 

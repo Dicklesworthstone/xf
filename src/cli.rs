@@ -323,7 +323,7 @@ pub struct SearchArgs {
 
     /// Show the conversations containing this page's matches, oldest message first.
     ///
-    /// Defaults to DMs. Use --types grok to show complete Grok chats.
+    /// Defaults to DMs. Use --types grok for a chat or --types tweet for an archived reply thread.
     /// Only messages matched on this page are highlighted.
     #[arg(long, short = 'c')]
     pub context: bool,

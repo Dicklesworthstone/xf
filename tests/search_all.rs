@@ -311,3 +311,65 @@ fn grok_context_expands_only_the_selected_hits_in_their_own_archives() {
         assert_eq!(messages[0]["created_at"], "2026-01-01T00:00:00.100Z");
     }
 }
+
+#[test]
+fn tweet_context_expands_archived_branches_after_paging_with_account_isolation() {
+    use xf::model::Tweet;
+
+    let dir = tempdir().unwrap();
+    let source = |name: &str, indexed: bool| {
+        let db = dir.path().join(format!("{name}.db"));
+        let index = dir.path().join(format!("{name}.idx"));
+        let mut storage = Storage::open(&db).unwrap();
+        let rows: Vec<Tweet> = [
+            ("11", "outside", "needle first"),
+            ("12", "outside", "other branch"),
+            ("13", "12", "needle latest"),
+            ("21", "", "irrelevant thread"),
+        ].into_iter().enumerate().map(|(n, (id, parent, body))| Tweet {
+            id: id.into(), full_text: format!("{name} {body}"),
+            created_at: format!("2025-02-0{}T12:00:00Z", n + 1).parse().unwrap(),
+            in_reply_to_status_id: (!parent.is_empty()).then(|| parent.to_owned()),
+            source: None, favorite_count: 0, retweet_count: 0, lang: None,
+            in_reply_to_user_id: None, in_reply_to_screen_name: None, is_retweet: false,
+            hashtags: vec![], user_mentions: vec![], urls: vec![], media: vec![],
+        }).collect();
+        storage.store_tweets(&rows).unwrap();
+        if indexed {
+            let engine = xf::SearchEngine::open(&index).unwrap();
+            let mut writer = engine.writer(50_000_000).unwrap();
+            engine.index_tweets(&mut writer, &rows).unwrap();
+            engine.commit_for_storage(&mut writer, &storage).unwrap();
+        }
+        (db, index)
+    };
+    let one = source("one", true);
+    let two = source("two", false);
+    for (federated, offset, limit, expected) in [
+        (false, "0", "2", vec![("one", vec![true, false, true])]),
+        (true, "1", "2", vec![("two", vec![true, false, false]), ("one", vec![false, false, true])]),
+    ] {
+        let mut cmd = cargo_bin_cmd!("xf");
+        cmd.env("XDG_CONFIG_HOME", dir.path());
+        if federated {
+            cmd.args(["search-all", "needle", "--source"]).arg(&one.0).arg(&one.1)
+                .arg("--source").arg(&two.0).arg(&two.1);
+        } else {
+            cmd.arg("--db").arg(&one.0).arg("--index").arg(&one.1).args(["search", "needle"]);
+        }
+        let result = cmd.args(["--types", "tweet", "--context", "--mode", "lexical", "--sort", "date",
+            "--offset", offset, "--limit", limit, "--format", "json"]).assert().success();
+        let threads: Vec<Value> = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(threads.len(), expected.len());
+        for (thread, (account, flags)) in threads.iter().zip(expected) {
+            assert_eq!(thread["thread_id"], "outside");
+            let messages = thread["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 3);
+            for ((message, id), matched) in messages.iter().zip(["11", "12", "13"]).zip(flags) {
+                assert_eq!(message["id"], id);
+                assert!(message["tweet"]["full_text"].as_str().unwrap().starts_with(account));
+                assert_eq!(message["is_match"], matched);
+            }
+        }
+    }
+}

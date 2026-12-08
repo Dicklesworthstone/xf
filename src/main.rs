@@ -2034,7 +2034,6 @@ fn collect_search_page(
         }
     }
     let dm_scope = args.conversation.is_some() || args.sender.is_some() || args.participant.is_some();
-    let grok_context = args.context && args.types.as_deref() == Some(&[SearchType::Grok][..]);
     if dm_scope && args.types.as_ref().is_some_and(|types| types.as_slice() != [SearchType::Dm]) {
         let flag = if args.conversation.is_some() {
             "--conversation"
@@ -2045,11 +2044,16 @@ fn collect_search_page(
         };
         anyhow::bail!("{flag} only supports --types dm.");
     }
-    if args.context && !grok_context
-        && args.types.as_ref().is_some_and(|types| types.as_slice() != [SearchType::Dm])
-    {
-        anyhow::bail!("--context only supports --types dm or --types grok.");
-    }
+    let context_type = if args.context {
+        Some(match args.types.as_deref() {
+            None | Some([SearchType::Dm]) => search::DocType::DirectMessage,
+            Some([SearchType::Grok]) => search::DocType::GrokMessage,
+            Some([SearchType::Tweet]) => search::DocType::Tweet,
+            _ => anyhow::bail!("--context requires a single type: dm, grok, or tweet."),
+        })
+    } else {
+        None
+    };
 
     if let Some(fields) = &args.fields {
         if args.context {
@@ -2071,9 +2075,9 @@ fn collect_search_page(
 
     let source_generation = storage.lexical_generation()?;
     // Convert data types to search doc types
-    let doc_types: Option<Vec<search::DocType>> = if grok_context {
-        Some(vec![search::DocType::GrokMessage])
-    } else if args.context || dm_scope {
+    let doc_types: Option<Vec<search::DocType>> = if let Some(kind) = context_type {
+        Some(vec![kind])
+    } else if dm_scope {
         Some(vec![search::DocType::DirectMessage])
     } else {
         args.types.as_ref().and_then(|types| {
@@ -3039,6 +3043,8 @@ fn has_embeddings_for_types(cache: &VectorIndexCache, doc_types: Option<&[search
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 enum ConversationId {
+    #[serde(rename = "thread_id")]
+    Thread(String),
     #[serde(rename = "conversation_id")]
     Dm(String),
     #[serde(rename = "chat_id")]
@@ -3076,6 +3082,7 @@ struct ContextMessage {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum ContextContent {
+    Tweet { tweet: Box<xf::Tweet> },
     Dm {
         sender_id: String,
         recipient_id: String,
@@ -3088,6 +3095,9 @@ enum ContextContent {
 }
 
 fn build_context(results: &[SearchResult], storage: &Storage) -> Result<Vec<ConversationContext>> {
+    if results.first().is_some_and(|row| row.result_type == SearchResultType::Tweet) {
+        return build_tweet_context(results, storage);
+    }
     let mut order = Vec::new();
     let mut matches: HashMap<ConversationId, HashMap<&str, &[String]>> = HashMap::new();
     for result in results {
@@ -3114,6 +3124,7 @@ fn build_context(results: &[SearchResult], storage: &Storage) -> Result<Vec<Conv
             Ok(())
         };
         match &id {
+            ConversationId::Thread(_) => unreachable!("tweet threads are hydrated separately"),
             ConversationId::Dm(room) => storage.visit_conversation_messages(room, None, |msg| {
                 add(msg.id, ContextContent::Dm {
                     sender_id: msg.sender_id,
@@ -3131,6 +3142,56 @@ fn build_context(results: &[SearchResult], storage: &Storage) -> Result<Vec<Conv
         contexts.push(ConversationContext { id, messages });
     }
     Ok(contexts)
+}
+
+/// Use the same connected component as `xf tweet --thread`, including branches
+/// joined through an unarchived parent. Fetch each selected component once.
+fn build_tweet_context(results: &[SearchResult], storage: &Storage) -> Result<Vec<ConversationContext>> {
+    let mut hits: HashMap<_, _> = results.iter()
+        .map(|row| (row.id.as_str(), row.highlights.as_slice()))
+        .collect();
+    let mut contexts = Vec::new();
+    for row in results {
+        if !hits.contains_key(row.id.as_str()) {
+            continue;
+        }
+        let tweets = storage.get_tweet_thread(&row.id)?;
+        let thread_id = archived_thread_id(&tweets)
+            .with_context(|| format!("Tweet {} is no longer in the archive; retry the search", row.id))?
+            .to_owned();
+        let messages = tweets.into_iter().map(|tweet| {
+            let highlights = hits.remove(tweet.id.as_str());
+            ContextMessage {
+                id: tweet.id.clone(),
+                content: ContextContent::Tweet { tweet: Box::new(tweet) },
+                is_match: highlights.is_some(),
+                highlights: highlights.unwrap_or_default().to_vec(),
+            }
+        }).collect();
+        contexts.push(ConversationContext { id: ConversationId::Thread(thread_id), messages });
+    }
+    Ok(contexts)
+}
+
+/// Follow parent IDs from any member. Missing roots keep their original ID.
+/// Malformed cycles use the smallest ID in the cycle as a deterministic key.
+fn archived_thread_id(tweets: &[xf::Tweet]) -> Option<&str> {
+    let parents: HashMap<_, _> = tweets.iter()
+        .map(|tweet| (tweet.id.as_str(), tweet.in_reply_to_status_id.as_deref()))
+        .collect();
+    let mut id = tweets.first()?.id.as_str();
+    let mut chain = Vec::new();
+    let mut positions = HashMap::new();
+    loop {
+        if let Some(start) = positions.insert(id, chain.len()) {
+            return chain[start..].iter().copied().min();
+        }
+        chain.push(id);
+        match parents.get(id).copied().flatten().filter(|p| !p.is_empty()) {
+            Some(parent) => id = parent,
+            None => return Some(id),
+        }
+    }
 }
 
 fn output_conversation_context(
@@ -3174,6 +3235,7 @@ fn print_context_text(
 ) {
     for context in contexts {
         let (label, id) = match &context.id {
+            ConversationId::Thread(id) => ("Tweet thread", id),
             ConversationId::Dm(id) => ("Conversation", id),
             ConversationId::Grok(id) => ("Grok chat", id),
         };
@@ -3182,6 +3244,11 @@ fn print_context_text(
 
         for message in &context.messages {
             let (created_at, author, text) = match &message.content {
+                ContextContent::Tweet { tweet } => (
+                    tweet.created_at,
+                    format!("tweet {}", tweet.id),
+                    &tweet.full_text,
+                ),
                 ContextContent::Dm { sender_id, recipient_id, text, created_at, .. } => (
                     *created_at,
                     format!("{} → {}", format_short_id(sender_id), format_short_id(recipient_id)),
