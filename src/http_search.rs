@@ -23,8 +23,20 @@ struct Query {
     conversation: Option<String>,
     sender: Option<String>,
     participant: Option<String>,
+    fields: Option<String>,
+    blend_factor: Option<String>,
     #[serde(default)]
     context: bool,
+    #[serde(default)]
+    replies_only: bool,
+    #[serde(default)]
+    no_replies: bool,
+    #[serde(default)]
+    rerank: bool,
+    #[serde(default)]
+    fast_only: bool,
+    #[serde(default)]
+    quality_only: bool,
 }
 
 impl Query {
@@ -42,13 +54,20 @@ impl Query {
             ("types", self.types), ("since", self.since), ("until", self.until),
             ("mode", self.mode), ("sort", self.sort), ("conversation", self.conversation),
             ("sender", self.sender), ("participant", self.participant),
+            ("fields", self.fields), ("blend-factor", self.blend_factor),
         ] {
             if let Some(value) = value {
                 args.push(format!("--{name}={value}"));
             }
         }
-        if self.context {
-            args.push("--context".into());
+        for (name, enabled) in [
+            ("context", self.context), ("replies-only", self.replies_only),
+            ("no-replies", self.no_replies), ("rerank", self.rerank),
+            ("fast-only", self.fast_only), ("quality-only", self.quality_only),
+        ] {
+            if enabled {
+                args.push(format!("--{name}"));
+            }
         }
         args.extend(["--".into(), self.q]);
         Ok(Cli::try_from_args(args)?)
@@ -147,7 +166,10 @@ pub(super) fn run(cli: &Cli, port: u16, sources: &[std::path::PathBuf]) -> Resul
         let page = collect_search_page(&cli, args, &output, target, config.clone(), &refiner)?;
         Ok(match page.contexts {
             Some(contexts) => serde_json::to_vec(&contexts)?,
-            None => serde_json::to_vec(&page.results)?,
+            None => match args.fields.as_deref() {
+                Some(fields) => serde_json::to_vec(&super::filter_results_fields(&page.results, fields)?)?,
+                None => serde_json::to_vec(&page.results)?,
+            },
         })
     };
     loop {
@@ -157,5 +179,24 @@ pub(super) fn run(cli: &Cli, port: u16, sources: &[std::path::PathBuf]) -> Resul
         if let Err(error) = respond(request, reply) {
             tracing::debug!(%error, "Client disconnected from archive search");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_quality_controls_use_the_same_validation_and_search_arguments_as_the_cli() -> Result<()> {
+        let parse = |query| serde_urlencoded::from_str::<Query>(query)?.cli();
+        let cli = parse("q=needle&blend_factor=0.25&rerank=true&replies_only=true&fields=id,text")?;
+        let Some(Commands::Search(args)) = cli.command else { unreachable!() };
+        assert_eq!(args.blend_factor, Some(0.25));
+        assert!(args.rerank && args.replies_only);
+        assert_eq!(args.fields.unwrap(), ["id", "text"]);
+        assert!(parse("q=needle&fast_only=true&quality_only=true").is_err());
+        assert!(parse("q=needle&quality_only=true&blend_factor=0.7").is_err());
+        assert!(parse("q=needle&blend_factor=2").is_err());
+        Ok(())
     }
 }

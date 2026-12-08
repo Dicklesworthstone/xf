@@ -70,6 +70,9 @@ fn local_search_authenticates_and_reads_new_commits() -> anyhow::Result<()> {
     let (status, rows) = get(&address, path, "test-archive")?;
     assert_eq!(status, 200);
     assert_eq!(rows[0]["id"], "42");
+    let projected = get(&address, &format!("{path}&fields=id"), "test-archive")?;
+    assert_eq!(projected, (200, serde_json::json!([{"id":"42"}])));
+    assert_eq!(get(&address, &format!("{path}&fields=unknown"), "test-archive")?.0, 422);
     let expected = archive_command().args(["search", "meeting notes", "--types", "like",
         "--mode", "lexical", "--format", "json"]).output()?;
     anyhow::ensure!(expected.status.success(), "{}", String::from_utf8_lossy(&expected.stderr));
@@ -129,6 +132,12 @@ fn federated_http_uses_one_global_page_and_keeps_overlapping_transcripts_private
         get(&address, &format!("{base}&source=other"), "test-archive")?.0,
         400
     );
+    let (status, projected) = get(&address, &format!("{base}&fields=id"), "test-archive")?;
+    assert_eq!(status, 200);
+    for row in projected.as_array().unwrap() {
+        assert_eq!(row.as_object().unwrap().len(), 2);
+        assert!(row["id"].is_string() && row["source"]["database"].is_string());
+    }
     for context in [false, true] {
         let mut cli = command(&["search-all", "needle"]);
         cli.args([
