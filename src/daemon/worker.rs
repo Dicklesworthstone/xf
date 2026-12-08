@@ -366,9 +366,7 @@ impl EmbeddingPass<'_> {
         use crate::canonicalize::canonicalize_for_embedding;
         use crate::embedder::Embedder;
         use crate::model_registry::ModelRegistry;
-        use std::collections::{HashMap, HashSet};
 
-        type EmbedRecord = (String, String, Vec<f32>, Option<[u8; 32]>);
         const PROGRESS_UPDATE_INTERVAL: usize = 100;
 
         let Self {
@@ -402,18 +400,8 @@ impl EmbeddingPass<'_> {
         let model_matches_existing =
             crate::stored_model_matches_target(staged_storage, model_id, &embed_cfg, embedder)?;
 
-        // Load existing hashes for this model only if the stored model matches
-        let existing_hashes_by_doc = if model_matches_existing {
-            staged_storage.whole_document_embedding_hashes(model_id)?
-        } else {
+        if !model_matches_existing {
             staged_storage.clear_embeddings()?;
-            HashMap::new()
-        };
-        let mut existing_hashes: HashSet<[u8; 32]> = HashSet::new();
-        for by_type in existing_hashes_by_doc.values() {
-            for hash_val in by_type.values() {
-                existing_hashes.insert(*hash_val);
-            }
         }
 
         let mut completed_docs: i64 = 0;
@@ -426,7 +414,6 @@ impl EmbeddingPass<'_> {
                 return Ok(());
             }
 
-            let mut batch: Vec<EmbedRecord> = Vec::new();
             let mut candidates: Vec<(String, &'static str, String, [u8; 32])> = Vec::new();
             let mut retained = Vec::with_capacity(chunk.len());
 
@@ -454,91 +441,23 @@ impl EmbeddingPass<'_> {
                 }
                 retained.push((doc_id.as_str(), *doc_type, false));
                 let hash = crate::embedding_content_hash(embedder, &canonical);
-                if let Some(existing_hash) = existing_hashes_by_doc
-                    .get(doc_id)
-                    .and_then(|by_type| by_type.get(*doc_type))
-                {
-                    if existing_hash == &hash {
-                        completed_docs += 1;
-                        continue;
-                    }
+                if stage.whole_document_matches(doc_id, doc_type, &hash)? {
+                    completed_docs += 1;
+                    continue;
                 }
                 candidates.push((doc_id.clone(), *doc_type, canonical, hash));
             }
 
             stage.record_documents(&retained)?;
 
-            // Load existing embeddings for reuse
-            let mut batch_cache: HashMap<[u8; 32], Vec<f32>> = HashMap::new();
-            let mut needed_hashes: Vec<[u8; 32]> = Vec::new();
-            let mut needed_hashes_set: HashSet<[u8; 32]> = HashSet::new();
-            for (_, _, _, hash) in &candidates {
-                if existing_hashes.contains(hash) && needed_hashes_set.insert(*hash) {
-                    needed_hashes.push(*hash);
-                }
-            }
-
-            if !needed_hashes.is_empty() {
-                let fetched =
-                    staged_storage.load_embeddings_by_hashes_for_model(&needed_hashes, model_id)?;
-                for (hash, embedding) in fetched {
-                    batch_cache.insert(hash, embedding);
-                }
-            }
-
-            // Find hashes that need computation
-            let mut new_hashes: Vec<(String, String, [u8; 32])> = Vec::new();
-            let mut new_hashes_set: HashSet<[u8; 32]> = HashSet::new();
-            for (doc_id, _doc_type, canonical, hash) in &candidates {
-                if batch_cache.contains_key(hash) {
-                    continue;
-                }
-                if new_hashes_set.insert(*hash) {
-                    new_hashes.push((doc_id.clone(), canonical.clone(), *hash));
-                }
-            }
-
-            // Compute new embeddings
-            for documents in new_hashes.chunks(store_batch_size) {
+            let mut page = crate::EmbeddingPage::prepare(staged_storage, model_id, candidates)?;
+            for documents in page.missing.chunks(store_batch_size) {
                 if !storage.embedding_job_is_running(job_id)? {
                     return Ok(());
                 }
-                let computed_embeddings = crate::embed_hashed_documents(embedder, documents)?;
-
-                for (hash, embedding) in computed_embeddings {
-                    batch_cache.insert(hash, embedding);
-                }
+                page.vectors.extend(crate::embed_hashed_documents(embedder, documents)?);
             }
-
-            // Build batch for storage
-            let mut seen_new_hashes: HashSet<[u8; 32]> = HashSet::new();
-            for (doc_id, doc_type, _canonical, hash) in candidates {
-                if let Some(existing_embedding) = batch_cache.get(&hash) {
-                    batch.push((
-                        doc_id,
-                        doc_type.to_string(),
-                        existing_embedding.clone(),
-                        Some(hash),
-                    ));
-                    if !existing_hashes.contains(&hash) {
-                        seen_new_hashes.insert(hash);
-                    }
-                    // Only count as completed if embedding was successfully obtained
-                    completed_docs += 1;
-                }
-            }
-
-            // Store batch
-            if !batch.is_empty() {
-                for store_chunk in batch.chunks(store_batch_size) {
-                    staged_storage.store_embeddings_batch_with_model(store_chunk, model_id)?;
-                }
-            }
-
-            // Update existing hashes set
-            for hash in seen_new_hashes {
-                existing_hashes.insert(hash);
-            }
+            completed_docs += i64::try_from(page.store(staged_storage, model_id, store_batch_size)?)?;
 
             // Update progress periodically
             #[allow(clippy::cast_possible_wrap)]

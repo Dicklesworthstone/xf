@@ -540,11 +540,7 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
     use crate::embedder::Embedder;
     use colored::Colorize;
     use indicatif::{ProgressBar, ProgressStyle};
-    use std::collections::{HashMap, HashSet};
     use std::time::Instant;
-
-    // Type alias for embedding records: (doc_id, doc_type, embedding, content_hash)
-    type EmbedRecord = (String, String, Vec<f32>, Option<[u8; 32]>);
 
     if config.two_tier {
         return generate_two_tier_embeddings(storage, config)?.into_result();
@@ -589,18 +585,8 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
         return Ok(());
     }
 
-    let existing_hashes_by_doc =
-        if stored_model_matches_target(staged_storage, "default", config, embedder)? {
-            staged_storage.whole_document_embedding_hashes("default")?
-        } else {
-            staged_storage.clear_embeddings()?;
-            HashMap::new()
-        };
-    let mut existing_hashes: HashSet<[u8; 32]> = HashSet::new();
-    for by_type in existing_hashes_by_doc.values() {
-        for hash in by_type.values() {
-            existing_hashes.insert(*hash);
-        }
+    if !stored_model_matches_target(staged_storage, "default", config, embedder)? {
+        staged_storage.clear_embeddings()?;
     }
 
     // Create progress bar
@@ -623,7 +609,6 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
 
     let mut documents = storage.embedding_documents();
     while let Some(chunk) = documents.next_batch()? {
-        let mut batch: Vec<EmbedRecord> = Vec::new();
         let mut candidates: Vec<(String, &'static str, String, [u8; 32])> = Vec::new();
         let mut retained = Vec::with_capacity(chunk.len());
 
@@ -658,19 +643,13 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
             let hash = embedding_content_hash(embedder, &canonical);
 
             // Skip if this doc already has the same content hash.
-            if let Some(existing_hash) = existing_hashes_by_doc
-                .get(doc_id)
-                .and_then(|by_type| by_type.get(*doc_type))
-            {
-                if existing_hash == &hash {
-                    skipped_count += 1;
-                    if let Some(ref pb) = pb {
-                        pb.inc(1);
-                    }
-                    continue;
+            if stage.whole_document_matches(doc_id, doc_type, &hash)? {
+                skipped_count += 1;
+                if let Some(ref pb) = pb {
+                    pb.inc(1);
                 }
+                continue;
             }
-
             candidates.push((doc_id.clone(), *doc_type, canonical, hash));
             if let Some(ref pb) = pb {
                 pb.inc(1);
@@ -679,68 +658,11 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
 
         stage.record_documents(&retained)?;
 
-        let mut batch_cache: HashMap<[u8; 32], Vec<f32>> = HashMap::new();
-        let mut needed_hashes: Vec<[u8; 32]> = Vec::new();
-        let mut needed_hashes_set: HashSet<[u8; 32]> = HashSet::new();
-        for (_, _, _, hash) in &candidates {
-            if existing_hashes.contains(hash) && needed_hashes_set.insert(*hash) {
-                needed_hashes.push(*hash);
-            }
-        }
-
-        if !needed_hashes.is_empty() {
-            let fetched =
-                staged_storage.load_embeddings_by_hashes_for_model(&needed_hashes, "default")?;
-            for (hash, embedding) in fetched {
-                batch_cache.insert(hash, embedding);
-            }
-        }
-
-        let mut new_hashes: Vec<(String, String, [u8; 32])> = Vec::new();
-        let mut new_hashes_set: HashSet<[u8; 32]> = HashSet::new();
-        for (doc_id, _doc_type, canonical, hash) in &candidates {
-            if batch_cache.contains_key(hash) {
-                continue;
-            }
-            if new_hashes_set.insert(*hash) {
-                new_hashes.push((doc_id.clone(), canonical.clone(), *hash));
-            }
-        }
-
-        if !new_hashes.is_empty() {
-            let computed_embeddings = embed_hashed_documents(embedder, &new_hashes)?;
-
-            for (hash, embedding) in computed_embeddings {
-                batch_cache.insert(hash, embedding);
-            }
-        }
-
-        let mut seen_new_hashes: HashSet<[u8; 32]> = HashSet::new();
-        for (doc_id, doc_type, _canonical, hash) in candidates {
-            // Reuse an existing embedding if identical content exists.
-            if let Some(existing_embedding) = batch_cache.get(&hash) {
-                batch.push((
-                    doc_id,
-                    doc_type.to_string(),
-                    existing_embedding.clone(),
-                    Some(hash),
-                ));
-
-                if existing_hashes.contains(&hash) || !seen_new_hashes.insert(hash) {
-                    reused_count += 1;
-                }
-            } else {
-                skipped_count += 1;
-            }
-        }
-
-        // Store batch
-        if !batch.is_empty() {
-            for chunk in batch.chunks(store_batch_size) {
-                staged_storage.store_embeddings_batch_with_model(chunk, "default")?;
-                stored_count += chunk.len();
-            }
-        }
+        let mut page = EmbeddingPage::prepare(staged_storage, "default", candidates)?;
+        let embeddings = embed_hashed_documents(embedder, &page.missing)?;
+        page.vectors.extend(embeddings);
+        reused_count += page.documents.len() - page.missing.len();
+        stored_count += page.store(staged_storage, "default", store_batch_size)?;
     }
 
     stage.prune_unseen_embeddings()?;
@@ -966,6 +888,59 @@ pub(crate) fn embed_document_chunks(
     Ok(chunks.len())
 }
 
+/// Resolve duplicate inputs using the private SQLite stage, keeping only the
+/// current source page in memory. The same path serves foreground and daemon
+/// builds, including vectors generated by an earlier page of this pass.
+struct EmbeddingPage {
+    documents: Vec<(String, &'static str, [u8; 32])>,
+    missing: Vec<(String, String, [u8; 32])>,
+    vectors: std::collections::HashMap<[u8; 32], Vec<f32>>,
+}
+
+impl EmbeddingPage {
+    fn prepare(
+        storage: &Storage,
+        model_id: &str,
+        candidates: Vec<(String, &'static str, String, [u8; 32])>,
+    ) -> Result<Self> {
+        let mut seen = std::collections::HashSet::new();
+        let mut page = Self {
+            documents: Vec::with_capacity(candidates.len()),
+            missing: Vec::new(),
+            vectors: std::collections::HashMap::new(),
+        };
+        for (id, kind, text, hash) in candidates {
+            if seen.insert(hash) {
+                if let Some(vector) = storage.reusable_whole_document_vector(model_id, &hash)? {
+                    page.vectors.insert(hash, vector);
+                } else {
+                    page.missing.push((id.clone(), text, hash));
+                }
+            }
+            page.documents.push((id, kind, hash));
+        }
+        Ok(page)
+    }
+
+    fn store(self, storage: &Storage, model_id: &str, batch_size: usize) -> Result<usize> {
+        let count = self.documents.len();
+        let mut batch = Vec::with_capacity(batch_size);
+        for (id, kind, hash) in self.documents {
+            let vector = self.vectors.get(&hash)
+                .ok_or_else(|| anyhow::anyhow!("Missing embedding for {kind} document {id}"))?;
+            batch.push((id, kind.to_owned(), vector.clone(), Some(hash)));
+            if batch.len() == batch_size {
+                storage.store_embeddings_batch_with_model(&batch, model_id)?;
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            storage.store_embeddings_batch_with_model(&batch, model_id)?;
+        }
+        Ok(count)
+    }
+}
+
 /// Compute every requested embedding or fail the generation. Inference failures
 /// must never become successful, partially populated model slots.
 pub(crate) fn embed_hashed_documents(
@@ -1042,10 +1017,8 @@ fn generate_embeddings_for_model(
     use crate::embedder::Embedder;
     use colored::Colorize;
     use indicatif::{ProgressBar, ProgressStyle};
-    use std::collections::{HashMap, HashSet};
     use std::time::Instant;
 
-    type EmbedRecord = (String, String, Vec<f32>, Option<[u8; 32]>);
     let embed_start = Instant::now();
 
     let embedder_box = indexing_embedder(config)?;
@@ -1069,21 +1042,8 @@ fn generate_embeddings_for_model(
         return Ok(());
     }
 
-    // Load hashes scoped to this model_id to avoid cross-model dedup collisions.
-    // Without filtering, the quality pass would skip all docs because the fast
-    // pass already stored the same content hashes (different model, same text).
-    let existing_hashes_by_doc =
-        if stored_model_matches_target(staged_storage, model_id, config, embedder)? {
-            staged_storage.whole_document_embedding_hashes(model_id)?
-        } else {
-            staged_storage.clear_embeddings()?;
-            HashMap::new()
-        };
-    let mut existing_hashes: HashSet<[u8; 32]> = HashSet::new();
-    for by_type in existing_hashes_by_doc.values() {
-        for hash_val in by_type.values() {
-            existing_hashes.insert(*hash_val);
-        }
+    if !stored_model_matches_target(staged_storage, model_id, config, embedder)? {
+        staged_storage.clear_embeddings()?;
     }
 
     let pb = if config.show_progress {
@@ -1104,7 +1064,6 @@ fn generate_embeddings_for_model(
 
     let mut documents = storage.embedding_documents();
     while let Some(chunk) = documents.next_batch()? {
-        let mut batch: Vec<EmbedRecord> = Vec::new();
         let mut candidates: Vec<(String, &'static str, String, [u8; 32])> = Vec::new();
         let mut retained = Vec::with_capacity(chunk.len());
 
@@ -1134,17 +1093,12 @@ fn generate_embeddings_for_model(
             }
             retained.push((doc_id.as_str(), *doc_type, false));
             let hash = embedding_content_hash(embedder, &canonical);
-            if let Some(existing_hash) = existing_hashes_by_doc
-                .get(doc_id)
-                .and_then(|by_type| by_type.get(*doc_type))
-            {
-                if existing_hash == &hash {
-                    skipped_count += 1;
-                    if let Some(ref pb) = pb {
-                        pb.inc(1);
-                    }
-                    continue;
+            if stage.whole_document_matches(doc_id, doc_type, &hash)? {
+                skipped_count += 1;
+                if let Some(ref pb) = pb {
+                    pb.inc(1);
                 }
+                continue;
             }
             candidates.push((doc_id.clone(), *doc_type, canonical, hash));
             if let Some(ref pb) = pb {
@@ -1154,66 +1108,11 @@ fn generate_embeddings_for_model(
 
         stage.record_documents(&retained)?;
 
-        let mut batch_cache: HashMap<[u8; 32], Vec<f32>> = HashMap::new();
-        let mut needed_hashes: Vec<[u8; 32]> = Vec::new();
-        let mut needed_hashes_set: HashSet<[u8; 32]> = HashSet::new();
-        for (_, _, _, hash) in &candidates {
-            if existing_hashes.contains(hash) && needed_hashes_set.insert(*hash) {
-                needed_hashes.push(*hash);
-            }
-        }
-
-        if !needed_hashes.is_empty() {
-            let fetched =
-                staged_storage.load_embeddings_by_hashes_for_model(&needed_hashes, model_id)?;
-            for (hash, embedding) in fetched {
-                batch_cache.insert(hash, embedding);
-            }
-        }
-
-        let mut new_hashes: Vec<(String, String, [u8; 32])> = Vec::new();
-        let mut new_hashes_set: HashSet<[u8; 32]> = HashSet::new();
-        for (doc_id, _doc_type, canonical, hash) in &candidates {
-            if batch_cache.contains_key(hash) {
-                continue;
-            }
-            if new_hashes_set.insert(*hash) {
-                new_hashes.push((doc_id.clone(), canonical.clone(), *hash));
-            }
-        }
-
-        if !new_hashes.is_empty() {
-            let computed_embeddings = embed_hashed_documents(embedder, &new_hashes)?;
-
-            for (hash, embedding) in computed_embeddings {
-                batch_cache.insert(hash, embedding);
-            }
-        }
-
-        let mut seen_new_hashes: HashSet<[u8; 32]> = HashSet::new();
-        for (doc_id, doc_type, _canonical, hash) in candidates {
-            if let Some(existing_embedding) = batch_cache.get(&hash) {
-                batch.push((
-                    doc_id,
-                    doc_type.to_string(),
-                    existing_embedding.clone(),
-                    Some(hash),
-                ));
-
-                if existing_hashes.contains(&hash) || !seen_new_hashes.insert(hash) {
-                    reused_count += 1;
-                }
-            } else {
-                skipped_count += 1;
-            }
-        }
-
-        if !batch.is_empty() {
-            for chunk in batch.chunks(store_batch_size) {
-                staged_storage.store_embeddings_batch_with_model(chunk, model_id)?;
-                stored_count += chunk.len();
-            }
-        }
+        let mut page = EmbeddingPage::prepare(staged_storage, model_id, candidates)?;
+        let embeddings = embed_hashed_documents(embedder, &page.missing)?;
+        page.vectors.extend(embeddings);
+        reused_count += page.documents.len() - page.missing.len();
+        stored_count += page.store(staged_storage, model_id, store_batch_size)?;
     }
 
     stage.prune_unseen_embeddings()?;
@@ -1794,6 +1693,45 @@ mod tests {
         fn supports_mrl(&self) -> bool {
             self.mrl
         }
+    }
+
+    #[test]
+    fn embedding_pages_reuse_prior_inference_without_mixing_slots_or_chunked_inputs() -> Result<()> {
+        let source = Storage::open_memory()?;
+        let embedder = HashEmbedder::new(8);
+        let text = "repeated archive text";
+        let hash = super::embedding_content_hash(&embedder, text);
+        let different = [0.25; 8];
+        source.store_embedding_with_model("same-id", "like", &different, Some(&hash), "quality")?;
+        source.store_document_chunks(
+            "same-id", "dm", "fast", &[(0..text.len(), hash)], &[different.to_vec()],
+        )?;
+        let stage = source.stage_embedding_slot("fast", true)?;
+        assert!(!stage.whole_document_matches("same-id", "dm", &hash)?);
+        assert!(!stage.whole_document_matches("same-id", "like", &hash)?);
+        assert!(stage.storage().reusable_whole_document_vector("fast", &hash)?.is_none());
+
+        let docs = (0..1000).map(|i| (i.to_string(), "like", text.to_owned(), hash)).collect();
+        let mut first = super::EmbeddingPage::prepare(stage.storage(), "fast", docs)?;
+        assert_eq!(first.missing.len(), 1);
+        first.vectors.extend(super::embed_hashed_documents(&embedder, &first.missing)?);
+        assert_eq!(first.store(stage.storage(), "fast", 50)?, 1000);
+        assert!(stage.whole_document_matches("0", "like", &hash)?);
+        assert!(!stage.whole_document_matches("0", "dm", &hash)?);
+        assert!(!stage.whole_document_matches("0", "like", &[0; 32])?);
+
+        // The previous page is gone from memory. Repeating the content in
+        // another collection must require no new inference and retain its ID.
+        let second = super::EmbeddingPage::prepare(
+            stage.storage(), "fast", vec![("0".into(), "dm", text.into(), hash)],
+        )?;
+        assert!(second.missing.is_empty());
+        assert_ne!(second.vectors[&hash], different);
+        assert_eq!(second.store(stage.storage(), "fast", 50)?, 1);
+        assert!(stage.whole_document_matches("0", "dm", &hash)?);
+        assert_eq!(source.embedding_count_for_model("fast")?, 1);
+        assert_eq!(source.embedding_count_for_model("quality")?, 1);
+        Ok(())
     }
 
     #[test]

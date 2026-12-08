@@ -312,6 +312,25 @@ impl EmbeddingStage<'_> {
         &self.storage
     }
 
+    /// Check the complete, typed input in the copied slot by its primary key.
+    /// A ranged head or tail cannot prove a whole document is unchanged.
+    pub(crate) fn whole_document_matches(
+        &self,
+        doc_id: &str,
+        doc_type: &str,
+        hash: &[u8; 32],
+    ) -> Result<bool> {
+        if !self.has_reusable_vectors {
+            return Ok(false);
+        }
+        let mut query = self.storage.conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM embeddings
+             WHERE doc_id=?1 AND doc_type=?2 AND model_id=?3 AND chunk_index=0
+               AND chunk_start IS NULL AND chunk_end IS NULL AND content_hash=?4)",
+        )?;
+        Ok(query.query_row(params![doc_id, doc_type, self.model_id, hash.as_slice()], |r| r.get(0))?)
+    }
+
     /// Record the source identities retained by one page of this private rebuild.
     /// The staging database keeps the manifest off the Rust heap for large archives.
     pub(crate) fn record_documents(&self, documents: &[(&str, &str, bool)]) -> Result<()> {
@@ -4600,18 +4619,34 @@ impl Storage {
         )
     }
 
-    /// Only a whole-document vector can prove a short document is unchanged.
-    /// A matching tail (or a ranged head) from an older chunk set must be replaced.
-    pub(crate) fn whole_document_embedding_hashes(
+    /// Read one matching whole-document vector, even when thousands of records
+    /// share the same input. Published data and completed pages of this private
+    /// rebuild are eligible only within the selected slot.
+    pub(crate) fn reusable_whole_document_vector(
         &self,
         model_id: &str,
-    ) -> Result<HashMap<String, HashMap<String, [u8; 32]>>> {
-        self.embedding_hashes_by_doc_query(
-            model_id,
-            "SELECT doc_id, doc_type, content_hash FROM embeddings
-             WHERE content_hash IS NOT NULL AND model_id = ? AND chunk_index = 0
-             AND chunk_start IS NULL AND chunk_end IS NULL",
-        )
+        hash: &[u8; 32],
+    ) -> Result<Option<Vec<f32>>> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT embedding FROM embeddings INDEXED BY idx_embeddings_hash
+             WHERE content_hash=?1 AND model_id=?2 AND chunk_index=0
+               AND chunk_start IS NULL AND chunk_end IS NULL LIMIT 1",
+        )?;
+        let bytes: Option<Vec<u8>> = query
+            .query_row(params![hash.as_slice(), model_id], |r| r.get(0))
+            .optional()?;
+        bytes
+            .map(|bytes| {
+                anyhow::ensure!(
+                    !bytes.is_empty() && bytes.len() % 2 == 0,
+                    "Invalid stored f16 embedding"
+                );
+                Ok(bytes
+                    .chunks_exact(2)
+                    .map(|pair| half::f16::from_le_bytes([pair[0], pair[1]]).to_f32())
+                    .collect())
+            })
+            .transpose()
     }
 
     fn embedding_hashes_by_doc_query(
