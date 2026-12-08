@@ -20,6 +20,114 @@ const DEFAULT_TOP_K_RERANK: usize = 100;
 /// Minimum candidates required before reranking is performed.
 const DEFAULT_MIN_CANDIDATES: usize = 5;
 
+/// Query-time reranking shared by CLI searches and interactive sessions.
+/// Prefer a warm daemon and retain a successfully loaded local model across queries.
+pub struct QueryReranker {
+    model: String,
+    top_k: usize,
+    local: Option<RerankStep>,
+}
+
+impl QueryReranker {
+    /// Resolve the candidate bound and model without loading any weights.
+    #[must_use]
+    pub fn configured(
+        config: &crate::config::SemanticConfig,
+        enable: bool,
+        model: Option<&str>,
+        top_k: Option<usize>,
+    ) -> Option<Self> {
+        let name = config
+            .effective_reranker(model)
+            .unwrap_or(crate::model_registry::RERANKER_FLASHRANK_NANO);
+        if !(config.is_rerank_enabled(enable) || model.is_some())
+            || name.eq_ignore_ascii_case("none")
+            || name.eq_ignore_ascii_case("off")
+        {
+            return None;
+        }
+        let top_k = top_k.unwrap_or(if config.rerank_top > 0 {
+            config.rerank_top
+        } else {
+            DEFAULT_TOP_K_RERANK
+        });
+        (top_k > 0).then(|| Self {
+            model: name.into(),
+            top_k,
+            local: None,
+        })
+    }
+
+    #[must_use]
+    pub const fn top_k(&self) -> usize {
+        self.top_k
+    }
+
+    /// Rerank the selected prefix. Validate every score before changing the ranking.
+    ///
+    /// # Errors
+    ///
+    /// Returns failures from required daemon inference or an unusable local model.
+    pub fn rerank(
+        &mut self,
+        query: &str,
+        rows: &mut [SearchResult],
+        prefer_daemon: bool,
+        require_daemon: bool,
+    ) -> anyhow::Result<()> {
+        let count = self.top_k.min(rows.len());
+        if count == 0 {
+            return Ok(());
+        }
+        if (prefer_daemon || require_daemon)
+            && let Some(mut client) = crate::daemon::DaemonClient::for_inference(require_daemon)?
+        {
+            let attempt = (|| -> anyhow::Result<()> {
+                let texts: Vec<&str> = rows[..count].iter().map(|row| row.text.as_str()).collect();
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let scores = rt.block_on(client.rerank(query, &texts, Some(&self.model)))?;
+                Ok(RerankStep::apply_scores(rows, count, &scores)?)
+            })();
+            match attempt {
+                Ok(()) => return Ok(()),
+                Err(error) if require_daemon => {
+                    return Err(error.context("Required daemon reranking failed"));
+                }
+                Err(error) => tracing::warn!(
+                    "Daemon reranking unavailable ({error}); trying the local reranker"
+                ),
+            }
+        }
+        let local = if let Some(step) = &self.local {
+            step
+        } else {
+            let loaded = match RerankStep::new(&ModelRegistry::new(), &self.model) {
+                Ok(step) => step,
+                Err(RerankerError::Unavailable(reason)) => {
+                    tracing::warn!(model = %self.model, %reason, "Using deterministic hash reranking");
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let Some(loaded) = loaded else {
+                // A later shell query can pick up newly installed weights.
+                return Ok(RerankStep::with_reranker(Box::new(
+                    crate::reranker::HashReranker::new(),
+                ))
+                .with_top_k(self.top_k)
+                .with_min_candidates(1)
+                .rerank(query, rows)?);
+            };
+            self.local
+                .insert(loaded.with_top_k(self.top_k).with_min_candidates(1))
+        };
+        local.rerank(query, rows)?;
+        Ok(())
+    }
+}
+
 /// Reranking step for search pipeline integration.
 ///
 /// Receives top-N candidates from initial retrieval and re-scores them
@@ -146,12 +254,22 @@ impl RerankStep {
     ///
     /// # Errors
     ///
-    /// Returns an error if `scores.len() != rerank_count`.
+    /// Returns an error for invalid counts or non-finite scores before updating any candidate.
     pub fn apply_scores(
         candidates: &mut [SearchResult],
         rerank_count: usize,
         scores: &[f32],
     ) -> RerankerResult<()> {
+        if rerank_count > candidates.len() {
+            return Err(RerankerError::Internal(
+                "rerank prefix exceeds candidate count".into(),
+            ));
+        }
+        if scores.iter().any(|score| !score.is_finite()) {
+            return Err(RerankerError::Internal(
+                "reranker returned non-finite scores".into(),
+            ));
+        }
         if scores.len() != rerank_count {
             return Err(RerankerError::Internal(format!(
                 "reranker returned {} scores, expected {}",

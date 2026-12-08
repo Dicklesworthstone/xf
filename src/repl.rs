@@ -502,6 +502,7 @@ pub struct ReplSession {
     query_dimensions: Option<usize>,
     prefer_daemon: bool,
     require_daemon: bool,
+    reranker: Option<crate::rerank_step::QueryReranker>,
     fuzzy: bool,
     min_score: f32,
     semantic_identity: Option<(String, Option<String>)>,
@@ -1147,6 +1148,7 @@ pub fn run_with_daemon(
     );
 
     let config = crate::config::Config::load();
+    let reranker = crate::rerank_step::QueryReranker::configured(&config.semantic, false, None, None);
     let mut session = ReplSession {
         storage,
         search,
@@ -1157,6 +1159,7 @@ pub fn run_with_daemon(
         query_dimensions: config.semantic.dimensions,
         prefer_daemon: daemon.unwrap_or(config.semantic.daemon),
         require_daemon: daemon == Some(true),
+        reranker,
         fuzzy: config.search.fuzzy,
         min_score: config.search.min_score,
         semantic_identity: None,
@@ -1620,9 +1623,9 @@ impl ReplSession {
             SearchMode::Semantic => Vec::new(),
         };
 
-        let mut results = match self.search_mode {
+        let results = match self.search_mode {
             _ if scope.message_ids.as_deref().is_some_and(HashSet::is_empty) => Vec::new(),
-            SearchMode::Lexical => lexical_results,
+            SearchMode::Lexical => self.finish_ranking(query, lexical_results)?,
             SearchMode::Semantic | SearchMode::Hybrid => {
                 self.execute_semantic_or_hybrid(query, &scope, lexical_results, index_current)?
             }
@@ -1641,9 +1644,6 @@ impl ReplSession {
             "Archive changed during the search; retry with the current archive"
         );
 
-        if self.min_score > 0.0 {
-            results.retain(|row| row.score >= self.min_score);
-        }
         let count = results.len();
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         self.history_entries.push(HistoryEntry {
@@ -1662,6 +1662,16 @@ impl ReplSession {
         self.prompt_context = PromptContext::WithResults(count);
 
         Ok(())
+    }
+
+    fn finish_ranking(&mut self, query: &str, mut rows: Vec<SearchResult>) -> Result<Vec<SearchResult>> {
+        if self.min_score > 0.0 {
+            rows.retain(|row| row.score >= self.min_score);
+        }
+        if let Some(reranker) = &mut self.reranker {
+            reranker.rerank(query, &mut rows, self.prefer_daemon, self.require_daemon)?;
+        }
+        Ok(rows)
     }
 
     fn refresh_lexical_index(&mut self) -> Result<bool> {
@@ -1797,7 +1807,7 @@ impl ReplSession {
                     "No embeddings found for semantic search. Run 'xf index <archive> --semantic' or switch ':mode lexical'."
                 );
             }
-            return Ok(lexical_results);
+            return self.finish_ranking(query, lexical_results);
         }
 
         self.ensure_semantic_resources()?;
@@ -1830,13 +1840,7 @@ impl ReplSession {
         } else {
             Vec::new()
         };
-        let current_identity = self.current_semantic_identity()?;
-        anyhow::ensure!(
-            self.semantic_identity.as_ref() == Some(&current_identity),
-            "Embeddings changed during the search; retry with the current model"
-        );
-
-        if matches!(self.search_mode, SearchMode::Semantic) {
+        let results = if matches!(self.search_mode, SearchMode::Semantic) {
             let lookups: Vec<_> = semantic_hits
                 .iter()
                 .map(|h| crate::search::DocLookup::with_type(&h.doc_id, h.doc_type))
@@ -1849,16 +1853,23 @@ impl ReplSession {
                     hydrated.push(res);
                 }
             }
-            return Ok(hydrated);
-        }
-
-        let result_limit = lexical_results.len().saturating_add(semantic_hits.len());
-        crate::hybrid::fuse_and_hydrate(
-            Cow::Owned(lexical_results),
-            &semantic_hits,
-            result_limit,
-            |lookups| self.hydrate_search_results(lookups, index_current),
-        )
+            hydrated
+        } else {
+            let result_limit = lexical_results.len().saturating_add(semantic_hits.len());
+            crate::hybrid::fuse_and_hydrate(
+                Cow::Owned(lexical_results),
+                &semantic_hits,
+                result_limit,
+                |lookups| self.hydrate_search_results(lookups, index_current),
+            )?
+        };
+        let results = self.finish_ranking(query, results)?;
+        let current_identity = self.current_semantic_identity()?;
+        anyhow::ensure!(
+            self.semantic_identity.as_ref() == Some(&current_identity),
+            "Embeddings changed during the search; retry with the current model"
+        );
+        Ok(results)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1893,7 +1904,7 @@ impl ReplSession {
         );
         let canonical_query = crate::canonicalize::canonicalize_for_embedding(query);
         if canonical_query.is_empty() {
-            return Ok(lexical_results);
+            return self.finish_ranking(query, lexical_results);
         }
         let type_strs = scope.doc_type.map(|kind| vec![kind.as_str()]);
         let mut fast_hits = Vec::new();
@@ -2051,6 +2062,7 @@ impl ReplSession {
             result_limit,
             |lookups| self.hydrate_search_results(lookups, index_current),
         )?;
+        let results = self.finish_ranking(query, results)?;
         self.ensure_two_tier_snapshot_current(
             source_generation,
             fast_generation.as_ref(),
@@ -4480,6 +4492,7 @@ mod tests {
             query_dimensions: None,
             prefer_daemon: false,
             require_daemon: false,
+            reranker: None,
             fuzzy: false,
             min_score: 0.0,
             semantic_identity: None,
@@ -4677,6 +4690,7 @@ mod tests {
             query_dimensions: None,
             prefer_daemon: false,
             require_daemon: false,
+            reranker: None,
             fuzzy: false,
             min_score: 0.0,
             semantic_identity: None,
@@ -6315,6 +6329,7 @@ mod tests {
             query_dimensions: None,
             prefer_daemon: false,
             require_daemon: false,
+            reranker: None,
             fuzzy: false,
             min_score: 0.0,
             semantic_identity: None,

@@ -1355,6 +1355,60 @@ mod search_inference {
     }
 
     #[test]
+    fn shell_reranks_final_snapshot_and_rejects_changed_vectors_before_export() -> anyhow::Result<()> {
+        for change_during_rerank in [false, true] {
+            let dir = if change_during_rerank {
+                fixture("default", "hash", 384)?
+            } else {
+                two_tier_fixture()?
+            };
+            let db = dir.path().join("archive.db");
+            let stub = respond_once_with(&dir, move |request| {
+                let Request::Rerank { documents, model, .. } = request else {
+                    anyhow::bail!("Expected a rerank request");
+                };
+                assert_eq!(model, "hash-reranker");
+                if change_during_rerank {
+                    Storage::open(db)?.set_embedding_model("default", "hash-fnv1a-384")?;
+                }
+                let scores = documents.iter().map(|doc| {
+                    if doc.contains("second") { 0.9 } else { 0.1 }
+                }).collect();
+                Ok(Some(Response::Scores { scores }))
+            })?;
+            let mut child = archive_command(&dir)
+                .env("XF_RERANK", "1")
+                .env("XF_RERANKER", "hash-reranker")
+                .args(["shell", "--no-history", "--page-size", "1"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let commands = if change_during_rerank {
+                ":mode semantic\nsearch needle | export jsonl\n:quit\n"
+            } else {
+                ":mode lexical\nsearch archived | export jsonl\n:quit\n"
+            };
+            child.stdin.take().expect("piped stdin").write_all(commands.as_bytes())?;
+            let output = child.wait_with_output()?;
+            let _ = stub.join().expect("daemon stub panicked")?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            let rows: Vec<xf::SearchResult> = String::from_utf8(output.stdout)?.lines()
+                .filter_map(|line| serde_json::from_str(line).ok()).collect();
+            if change_during_rerank {
+                assert!(stderr.contains("Embeddings changed"), "{stderr}");
+                assert!(rows.is_empty());
+            } else {
+                assert_eq!(rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["43", "42"]);
+                assert_eq!(rows[0].rerank_score, Some(0.9));
+                assert_eq!(rows[1].rerank_score, Some(0.1));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn forced_daemon_reranking_rejects_invalid_scores() -> anyhow::Result<()> {
         for (scores, expected_error) in [
             (Vec::new(), "expected 1"),

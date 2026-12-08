@@ -701,6 +701,8 @@ search async | refine "rust | async" --types tweet | export jsonl
 
 Quoted text can contain spaces and literal pipes. A failed refinement leaves the cached results and selection intact. New searches refresh the keyword index before retrieving or hydrating results. If the index is missing or unreadable, the shell searches SQLite and picks up the repaired index on a later query, including configured typo tolerance.
 
+The shell honors `semantic.rerank`, `semantic.reranker`, and `semantic.rerank_top`. Reranking applies to the final results after the score cutoff. It uses the session’s daemon policy and keeps loaded local reranker weights warm across queries.
+
 The shell retains the complete final ranking, including matches beyond the first page. `more`, `refine`, `export`, and numbered references use that snapshot; background quality work cannot reorder it after the search returns.
 
 Use `:conversation <id>` to search one archived conversation and `:sender <id>` to search messages written by an exact account ID across private and group conversations. Combine them to search one sender’s messages in one conversation. Both filters apply in all four search modes. `list conversations` shows full conversation IDs, message counts, and archived group names. Add `--participant ID` to list rooms where an account appears. The prompt displays each active filter. Changing either filter clears the previous selection and pages. Use `:sender all` or `:conversation all` to clear them independently. An empty selection returns no results even when models are unavailable.

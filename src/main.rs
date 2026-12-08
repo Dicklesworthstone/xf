@@ -1979,25 +1979,13 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         config.search.default_limit
     };
 
-    let explicit_reranker = config.semantic.effective_reranker(args.reranker.as_deref());
-    let reranker_name = explicit_reranker.unwrap_or(xf::model_registry::RERANKER_FLASHRANK_NANO);
-    let rerank_enabled = (config.semantic.is_rerank_enabled(args.rerank)
-        || args.reranker.is_some())
-        && !matches!(reranker_name.to_ascii_lowercase().as_str(), "none" | "off");
-    let effective_rerank_top = if args.rerank_top != 100 {
-        args.rerank_top
-    } else if config.semantic.rerank_top > 0 {
-        config.semantic.rerank_top
-    } else {
-        100
-    };
-
+    let mut reranker = xf::rerank_step::QueryReranker::configured(
+        &config.semantic, args.rerank, args.reranker.as_deref(),
+        (args.rerank_top != 100).then_some(args.rerank_top),
+    );
+    let rerank_enabled = reranker.is_some();
     let limit_target = effective_limit.saturating_add(args.offset);
-    let retrieval_target = if rerank_enabled {
-        limit_target.max(effective_rerank_top)
-    } else {
-        limit_target
-    };
+    let retrieval_target = reranker.as_ref().map_or(limit_target, |r| limit_target.max(r.top_k()));
     let needs_post_filter =
         since.is_some() || until.is_some() || args.replies_only || args.no_replies;
     let fast_field_date_order = if matches!(effective_mode, SearchMode::Lexical)
@@ -2615,63 +2603,8 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         results.retain(|r| r.score >= config.search.min_score);
     }
 
-    if rerank_enabled && !results.is_empty() {
-        let rerank_count = results.len().min(effective_rerank_top);
-        let try_daemon = !args.no_daemon && (args.daemon || config.semantic.daemon);
-        let mut reranked_via_daemon = false;
-        if try_daemon
-            && rerank_count > 0
-            && let Some(mut client) = xf::daemon::DaemonClient::for_inference(args.daemon)?
-        {
-            let attempt = (|| -> Result<()> {
-                let doc_texts: Vec<&str> = results[..rerank_count]
-                    .iter()
-                    .map(|r| r.text.as_str())
-                    .collect();
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                let scores =
-                    rt.block_on(client.rerank(&args.query, &doc_texts, Some(reranker_name)))?;
-                anyhow::ensure!(
-                    scores.iter().all(|score| score.is_finite()),
-                    "Daemon returned non-finite reranking scores"
-                );
-                xf::rerank_step::RerankStep::apply_scores(&mut results, rerank_count, &scores)?;
-                Ok(())
-            })();
-            match attempt {
-                Ok(()) => reranked_via_daemon = true,
-                Err(err) if args.daemon => {
-                    return Err(err.context("Required daemon reranking failed"));
-                }
-                Err(err) => {
-                    warn!("Daemon reranking unavailable ({err}); trying the local reranker");
-                }
-            }
-        }
-        if !reranked_via_daemon {
-            let registry = ModelRegistry::new();
-            let step = match xf::rerank_step::RerankStep::new(&registry, reranker_name) {
-                Ok(Some(step)) => step,
-                Ok(None) => xf::rerank_step::RerankStep::with_reranker(Box::new(
-                    xf::reranker::HashReranker::new(),
-                )),
-                Err(xf::reranker::RerankerError::Unavailable(reason)) => {
-                    warn!(
-                        "Reranker '{}' unavailable ({}); falling back to deterministic hash-reranker",
-                        reranker_name, reason
-                    );
-                    xf::rerank_step::RerankStep::with_reranker(Box::new(
-                        xf::reranker::HashReranker::new(),
-                    ))
-                }
-                Err(err) => return Err(err.into()),
-            }
-            .with_top_k(effective_rerank_top)
-            .with_min_candidates(1);
-            step.rerank(&args.query, &mut results)?;
-        }
+    if let Some(reranker) = &mut reranker {
+        reranker.rerank(&args.query, &mut results, !args.no_daemon && config.semantic.daemon, args.daemon)?;
     }
 
     apply_search_sort(&mut results, &args.sort);
