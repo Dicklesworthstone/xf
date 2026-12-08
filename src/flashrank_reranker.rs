@@ -23,7 +23,7 @@ use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::TensorRef;
 use tokenizers::{Encoding, Tokenizer};
 
-use crate::reranker::passages::PassageTokenizer;
+use crate::reranker::passages::{PassageTokenizer, scalar_scores};
 
 use crate::reranker::{Reranker, RerankerError, RerankerResult};
 
@@ -151,7 +151,7 @@ impl FlashRankReranker {
     #[allow(clippy::significant_drop_tightening)] // Session lock needed throughout inference
     fn score_batch(&self, pairs: &[Encoding]) -> RerankerResult<Vec<f32>> {
         let batch_size = pairs.len();
-        let [input_ids, attention_mask, token_type_ids] = self.passages.inputs(pairs);
+        let [input_ids, attention_mask, token_type_ids] = self.passages.inputs(pairs)?;
 
         // Run inference. ort rc.11 tightened `Session::run` to take
         // &mut self, so the lock-guard binding needs to be mut.
@@ -164,14 +164,28 @@ impl FlashRankReranker {
         // returns a Result and no longer auto-converts ndarray views — each
         // value must be wrapped in a TensorRef first. Error propagation
         // happens on the inner `?` of `TensorRef::from_array_view`.
-        let inputs = ort::inputs![
+        let mut inputs = ort::inputs![
             "input_ids" => TensorRef::from_array_view(input_ids.view())
                 .map_err(|e| RerankerError::Internal(format!("failed to wrap input_ids: {e}")))?,
             "attention_mask" => TensorRef::from_array_view(attention_mask.view())
                 .map_err(|e| RerankerError::Internal(format!("failed to wrap attention_mask: {e}")))?,
-            "token_type_ids" => TensorRef::from_array_view(token_type_ids.view())
-                .map_err(|e| RerankerError::Internal(format!("failed to wrap token_type_ids: {e}")))?,
         ];
+        // Some exported cross-encoders omit segment IDs. Respect the actual
+        // graph inputs instead of supplying a tensor the model cannot accept.
+        if session
+            .inputs()
+            .iter()
+            .any(|input| input.name() == "token_type_ids")
+        {
+            inputs.push((
+                "token_type_ids".into(),
+                TensorRef::from_array_view(token_type_ids.view())
+                    .map_err(|e| {
+                        RerankerError::Internal(format!("failed to wrap token_type_ids: {e}"))
+                    })?
+                    .into(),
+            ));
+        }
 
         let outputs = session
             .run(inputs)
@@ -181,30 +195,19 @@ impl FlashRankReranker {
         // FlashRank outputs logits of shape (batch_size, 1) or (batch_size,).
         // ort rc.11 changed `try_extract_tensor` to return `(&Shape, &[f32])`
         // instead of a tensor object; the flat slice is already contiguous.
-        // Try named outputs first, fall back to index-based access.
-        let scores: Vec<f32> = if let Some(output) = outputs.get("logits") {
-            let (_shape, data) = output
-                .try_extract_tensor::<f32>()
-                .map_err(|e| RerankerError::Internal(format!("failed to extract logits: {e}")))?;
-            data.iter().take(batch_size).copied().collect()
-        } else if let Some(output) = outputs.get("output") {
-            let (_shape, data) = output
-                .try_extract_tensor::<f32>()
-                .map_err(|e| RerankerError::Internal(format!("failed to extract output: {e}")))?;
-            data.iter().take(batch_size).copied().collect()
-        } else {
-            return Err(RerankerError::Internal(
-                "no output tensor found (expected 'logits' or 'output')".into(),
-            ));
-        };
-
-        // Apply sigmoid for probability-like scores
-        let scores: Vec<f32> = scores
-            .into_iter()
-            .map(|s| 1.0 / (1.0 + (-s).exp()))
-            .collect();
-
-        Ok(scores)
+        // Resolve the named output before validating its scalar shape.
+        let output = outputs
+            .get("logits")
+            .or_else(|| outputs.get("output"))
+            .ok_or_else(|| {
+                RerankerError::Internal(
+                    "no output tensor found (expected 'logits' or 'output')".into(),
+                )
+            })?;
+        let (shape, data) = output.try_extract_tensor::<f32>().map_err(|e| {
+            RerankerError::Internal(format!("failed to extract reranker logits: {e}"))
+        })?;
+        scalar_scores(shape, data, batch_size)
     }
 }
 

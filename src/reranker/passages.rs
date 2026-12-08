@@ -3,22 +3,40 @@
 use std::ops::Range;
 
 use ndarray::Array2;
-use tokenizers::{Encoding, PaddingDirection, PaddingParams, PostProcessor, Token, Tokenizer};
+use tokenizers::{
+    Encoding, PaddingDirection, PaddingParams, PaddingStrategy, PostProcessor, Token, Tokenizer,
+};
 
 use super::{RerankerError, RerankerResult};
 
-pub(crate) struct PassageTokenizer {
+pub struct PassageTokenizer {
     tokenizer: Tokenizer,
     max_length: usize,
+    model_limit: usize,
     content_budget: usize,
     padding: PaddingParams,
 }
 
 impl PassageTokenizer {
-    pub(crate) fn new(mut tokenizer: Tokenizer, model_limit: usize) -> RerankerResult<Self> {
+    pub fn new(mut tokenizer: Tokenizer, model_limit: usize) -> RerankerResult<Self> {
+        let padding = tokenizer.get_padding().cloned().unwrap_or_default();
+        let padding_limit = padding
+            .pad_to_multiple_of
+            .filter(|value| *value > 0)
+            .map_or(model_limit, |multiple| model_limit - model_limit % multiple);
+        if let PaddingStrategy::Fixed(length) = padding.strategy
+            && length > padding_limit
+        {
+            return Err(RerankerError::InvalidInput(format!(
+                "tokenizer padding length {length} exceeds the usable model width {padding_limit}"
+            )));
+        }
+        // A tokenizer may truncate content below the fixed padded model width.
+        // Keep those bounds separate and leave room for padding to a multiple.
         let max_length = tokenizer
             .get_truncation()
-            .map_or(model_limit, |params| model_limit.min(params.max_length));
+            .map_or(model_limit, |params| model_limit.min(params.max_length))
+            .min(padding_limit);
         let special_tokens = tokenizer
             .get_post_processor()
             .map_or(0, |processor| processor.added_tokens(true));
@@ -28,26 +46,26 @@ impl PassageTokenizer {
                 "reranker window of {max_length} tokens cannot fit a query and passage"
             )));
         }
-        let padding = tokenizer.get_padding().cloned().unwrap_or_default();
         // Capture the native limit before disabling truncation. Otherwise the
         // tokenizer may discard the tail before we can form overlapping windows.
         tokenizer
             .with_truncation(None)
-            .map_err(tokenization_error)?;
+            .map_err(|error| tokenization_error(&error))?;
         tokenizer.with_padding(None);
         Ok(Self {
             tokenizer,
             max_length,
+            model_limit,
             content_budget,
             padding,
         })
     }
 
-    pub(crate) const fn max_length(&self) -> usize {
+    pub const fn max_length(&self) -> usize {
         self.max_length
     }
 
-    pub(crate) fn score(
+    pub fn score(
         &self,
         query: &str,
         documents: &[&str],
@@ -57,10 +75,15 @@ impl PassageTokenizer {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
+        if batch_size == 0 {
+            return Err(RerankerError::InvalidInput(
+                "reranker batch size is zero".into(),
+            ));
+        }
         let query = self
             .tokenizer
             .encode_fast(query, false)
-            .map_err(tokenization_error)?;
+            .map_err(|error| tokenization_error(&error))?;
         let mut scores = vec![f32::NEG_INFINITY; documents.len()];
         let mut batch = Vec::with_capacity(batch_size);
         let mut owners = Vec::with_capacity(batch_size);
@@ -81,7 +104,7 @@ impl PassageTokenizer {
             let document = self
                 .tokenizer
                 .encode_fast(*text, false)
-                .map_err(tokenization_error)?;
+                .map_err(|error| tokenization_error(&error))?;
             // Keep every query token for pairs that fit. For overlong queries,
             // reserve up to half the window for evidence from this document.
             let query_len = query.len().min(
@@ -98,7 +121,7 @@ impl PassageTokenizer {
                 let pair = self
                     .tokenizer
                     .post_process(query_window.clone(), Some(passage), true)
-                    .map_err(tokenization_error)?;
+                    .map_err(|error| tokenization_error(&error))?;
                 batch.push(pair);
                 owners.push(doc);
                 if batch.len() == batch_size {
@@ -116,9 +139,29 @@ impl PassageTokenizer {
         Ok(scores)
     }
 
-    /// Construct ONNX inputs using the tokenizer's padding ID and direction.
-    pub(crate) fn inputs(&self, pairs: &[Encoding]) -> [Array2<i64>; 3] {
-        let width = pairs.iter().map(Encoding::len).max().unwrap_or(0);
+    /// Construct bounded ONNX inputs using the tokenizer's full padding policy.
+    pub fn inputs(&self, pairs: &[Encoding]) -> RerankerResult<[Array2<i64>; 3]> {
+        let mut width = pairs.iter().map(Encoding::len).max().unwrap_or(0);
+        if let PaddingStrategy::Fixed(length) = self.padding.strategy {
+            width = width.max(length);
+        }
+        if let Some(multiple) = self.padding.pad_to_multiple_of.filter(|value| *value > 0) {
+            let remainder = width % multiple;
+            if remainder != 0 {
+                width = width
+                    .checked_add(multiple - remainder)
+                    .ok_or_else(|| RerankerError::InvalidInput("padding length overflow".into()))?;
+            }
+        }
+        if width == 0 || width > self.model_limit {
+            return Err(RerankerError::InvalidInput(format!(
+                "padded reranker input length {width} exceeds the usable range 1..={}",
+                self.model_limit
+            )));
+        }
+        pairs.len().checked_mul(width).ok_or_else(|| {
+            RerankerError::InvalidInput("reranker batch dimensions overflow".into())
+        })?;
         let shape = (pairs.len(), width);
         let mut ids = Array2::from_elem(shape, i64::from(self.padding.pad_id));
         let mut mask = Array2::zeros(shape);
@@ -135,8 +178,28 @@ impl PassageTokenizer {
                 types[at] = i64::from(pair.get_type_ids()[i]);
             }
         }
-        [ids, mask, types]
+        Ok([ids, mask, types])
     }
+}
+
+/// Validate the scalar head before sigmoid can hide nonfinite raw logits.
+pub fn scalar_scores(shape: &[i64], logits: &[f32], rows: usize) -> RerankerResult<Vec<f32>> {
+    let expected = i64::try_from(rows).map_err(|_| {
+        RerankerError::Internal("reranker batch does not fit output dimensions".into())
+    })?;
+    if !matches!(shape, [n] | [n, 1] if *n == expected)
+        || logits.len() != rows
+        || logits.iter().any(|value| !value.is_finite())
+    {
+        return Err(RerankerError::RerankFailed(format!(
+            "expected {rows} finite scalar reranker logits, got shape {shape:?} with {} values",
+            logits.len(),
+        )));
+    }
+    Ok(logits
+        .iter()
+        .map(|value| 1.0 / (1.0 + (-value).exp()))
+        .collect())
 }
 
 fn token_window(encoding: &Encoding, range: Range<usize>, type_id: u32) -> Encoding {
@@ -150,7 +213,7 @@ fn token_window(encoding: &Encoding, range: Range<usize>, type_id: u32) -> Encod
     Encoding::from_tokens(tokens, type_id)
 }
 
-fn tokenization_error(error: tokenizers::Error) -> RerankerError {
+fn tokenization_error(error: &tokenizers::Error) -> RerankerError {
     RerankerError::Internal(format!("reranker tokenization failed: {error}"))
 }
 
@@ -234,7 +297,7 @@ mod tests {
             .score("query", &["雪", "雪 雪"], 2, |pairs| {
                 assert_eq!(pairs[0].get_ids(), native.get_ids());
                 assert_eq!(pairs[0].get_type_ids(), native.get_type_ids());
-                let [ids, mask, types] = passages.inputs(pairs);
+                let [ids, mask, types] = passages.inputs(pairs).unwrap();
                 assert_eq!(ids.row(0).to_vec(), [17, 1, 3, 2, 4, 2]);
                 assert_eq!(mask.row(0).to_vec(), [0, 1, 1, 1, 1, 1]);
                 assert_eq!(types.row(0).to_vec(), [9, 0, 0, 0, 1, 1]);
@@ -277,11 +340,128 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(calls, 2);
         }
-        assert!(
+        assert_eq!(
             passages
                 .score("query", &[], 1, |_| panic!("empty input"))
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            Vec::<f32>::new()
+        );
+    }
+
+    #[test]
+    fn fixed_and_multiple_padding_respect_separate_content_and_model_limits() {
+        let mut model = tokenizer();
+        model
+            .with_truncation(Some(TruncationParams {
+                max_length: 12,
+                ..Default::default()
+            }))
+            .unwrap();
+        model.with_padding(Some(PaddingParams {
+            strategy: PaddingStrategy::Fixed(13),
+            pad_to_multiple_of: Some(8),
+            direction: PaddingDirection::Left,
+            pad_id: 17,
+            pad_type_id: 9,
+            pad_token: "[PAD]".into(),
+        }));
+        let passages = PassageTokenizer::new(model, 20).unwrap();
+        assert_eq!(passages.max_length(), 12);
+        let document = format!("{}tail", "雪 ".repeat(20));
+        let mut full_content_window = false;
+        passages
+            .score("query", &[&document, "tail"], 2, |pairs| {
+                assert!((1..=2).contains(&pairs.len()));
+                let [ids, mask, types] = passages.inputs(pairs).unwrap();
+                assert_eq!(ids.dim(), (pairs.len(), 16));
+                assert_eq!(mask.dim(), ids.dim());
+                assert_eq!(types.dim(), ids.dim());
+                for (row, pair) in pairs.iter().enumerate() {
+                    assert!(pair.len() <= 12);
+                    full_content_window |= pair.len() == 12;
+                    let pad = 16 - pair.len();
+                    for column in 0..pad {
+                        assert_eq!(ids[(row, column)], 17);
+                        assert_eq!(mask[(row, column)], 0);
+                        assert_eq!(types[(row, column)], 9);
+                    }
+                    for column in 0..pair.len() {
+                        assert_eq!(ids[(row, pad + column)], i64::from(pair.get_ids()[column]));
+                        assert_eq!(
+                            mask[(row, pad + column)],
+                            i64::from(pair.get_attention_mask()[column])
+                        );
+                        assert_eq!(
+                            types[(row, pad + column)],
+                            i64::from(pair.get_type_ids()[column])
+                        );
+                    }
+                    assert_eq!(ids[(row, pad)], 1);
+                    assert_eq!(ids[(row, 15)], 2);
+                }
+                Ok(vec![0.5; pairs.len()])
+            })
+            .unwrap();
+        assert!(
+            full_content_window,
+            "padding must not shrink 12 content tokens to 8"
+        );
+
+        let oversized = tokenizer()
+            .encode(("query", document.as_str()), true)
+            .unwrap();
+        assert!(passages.inputs(&[oversized]).is_err());
+        for padding in [
+            PaddingParams {
+                strategy: PaddingStrategy::Fixed(24),
+                ..Default::default()
+            },
+            PaddingParams {
+                pad_to_multiple_of: Some(32),
+                ..Default::default()
+            },
+        ] {
+            let mut model = tokenizer();
+            model.with_padding(Some(padding));
+            assert!(PassageTokenizer::new(model, 20).is_err());
+        }
+    }
+
+    #[test]
+    fn zero_batch_size_cannot_accumulate_unbounded_passages() {
+        let passages = PassageTokenizer::new(tokenizer(), 9).unwrap();
+        assert!(
+            passages
+                .score("query", &[&"雪 ".repeat(700)], 0, |_| {
+                    panic!("a zero batch size must fail before inference")
+                })
+                .is_err()
+        );
+        assert_eq!(
+            passages
+                .score("query", &[], 0, |_| panic!("no documents"))
+                .unwrap(),
+            Vec::<f32>::new()
+        );
+    }
+
+    #[test]
+    fn scalar_outputs_reject_wrong_heads_counts_and_nonfinite_logits() {
+        let expected = scalar_scores(&[2], &[0.0, 2.0], 2).unwrap();
+        assert_eq!(expected, scalar_scores(&[2, 1], &[0.0, 2.0], 2).unwrap());
+        assert_eq!(expected[0], 0.5);
+        assert!((expected[1] - 0.880_797).abs() < 0.000_001);
+        for shape in [&[1, 2][..], &[2, 2][..], &[2, 1, 1][..], &[][..]] {
+            assert!(scalar_scores(shape, &[0.0, 2.0], 2).is_err());
+        }
+        assert!(scalar_scores(&[2, 2], &[0.0, 1.0, 2.0, 3.0], 2).is_err());
+        assert!(scalar_scores(&[2, 1], &[0.0], 2).is_err());
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(scalar_scores(&[1, 1], &[invalid], 1).is_err());
+        }
+        assert_eq!(
+            scalar_scores(&[2], &[f32::MAX, f32::MIN], 2).unwrap(),
+            [1.0, 0.0]
         );
     }
 }

@@ -22,7 +22,7 @@ use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::TensorRef;
 use tokenizers::{Encoding, Tokenizer};
 
-use crate::reranker::passages::PassageTokenizer;
+use crate::reranker::passages::{PassageTokenizer, scalar_scores};
 
 use crate::reranker::{Reranker, RerankerError, RerankerResult};
 
@@ -150,10 +150,9 @@ impl MxbaiReranker {
 
     /// Batch score multiple query-document pairs.
     #[allow(clippy::significant_drop_tightening)] // Session lock needed throughout inference
-    #[allow(clippy::too_many_lines)] // Inference logic is self-contained
     fn score_batch(&self, pairs: &[Encoding]) -> RerankerResult<Vec<f32>> {
         let batch_size = pairs.len();
-        let [input_ids, attention_mask, token_type_ids] = self.passages.inputs(pairs);
+        let [input_ids, attention_mask, token_type_ids] = self.passages.inputs(pairs)?;
 
         // Run inference
         // ort rc.11 tightened Session::run to require &mut self.
@@ -166,14 +165,28 @@ impl MxbaiReranker {
         // Result and no longer auto-converts ndarray views. Each input
         // is wrapped in TensorRef; error propagation happens on the
         // inner `?` of from_array_view.
-        let inputs = ort::inputs![
+        let mut inputs = ort::inputs![
             "input_ids" => TensorRef::from_array_view(input_ids.view())
                 .map_err(|e| RerankerError::Internal(format!("failed to wrap input_ids: {e}")))?,
             "attention_mask" => TensorRef::from_array_view(attention_mask.view())
                 .map_err(|e| RerankerError::Internal(format!("failed to wrap attention_mask: {e}")))?,
-            "token_type_ids" => TensorRef::from_array_view(token_type_ids.view())
-                .map_err(|e| RerankerError::Internal(format!("failed to wrap token_type_ids: {e}")))?,
         ];
+        // DeBERTa exports may omit segment IDs entirely. Bind them only when
+        // the graph declares that input, regardless of tokenizer type IDs.
+        if session
+            .inputs()
+            .iter()
+            .any(|input| input.name() == "token_type_ids")
+        {
+            inputs.push((
+                "token_type_ids".into(),
+                TensorRef::from_array_view(token_type_ids.view())
+                    .map_err(|e| {
+                        RerankerError::Internal(format!("failed to wrap token_type_ids: {e}"))
+                    })?
+                    .into(),
+            ));
+        }
 
         let outputs = session
             .run(inputs)
@@ -184,43 +197,19 @@ impl MxbaiReranker {
         // ort rc.11 changed try_extract_tensor to return `(&Shape, &[f32])`
         // — the data slice is already flat and contiguous, no extraction step
         // needed. Try named outputs first, fall back to index-based access.
-        let scores: Vec<f32> = if let Some(output) = outputs.get("logits") {
-            let (_shape, data) = output
-                .try_extract_tensor::<f32>()
-                .map_err(|e| RerankerError::Internal(format!("failed to extract logits: {e}")))?;
-            data.iter().take(batch_size).copied().collect()
-        } else if let Some(output) = outputs.get("output") {
-            let (_shape, data) = output
-                .try_extract_tensor::<f32>()
-                .map_err(|e| RerankerError::Internal(format!("failed to extract output: {e}")))?;
-            data.iter().take(batch_size).copied().collect()
-        } else if let Some(output) = outputs.get("sentence_embedding") {
-            // Some models use different output names
-            let (_shape, data) = output.try_extract_tensor::<f32>().map_err(|e| {
-                RerankerError::Internal(format!("failed to extract sentence_embedding: {e}"))
-            })?;
-            data.iter().take(batch_size).copied().collect()
-        } else {
-            // Try first output by index
-            #[allow(clippy::len_zero)] // SessionOutputs doesn't have is_empty()
-            if outputs.len() > 0 {
-                let output = &outputs[0];
-                let (_shape, data) = output.try_extract_tensor::<f32>().map_err(|e| {
-                    RerankerError::Internal(format!("failed to extract first output: {e}"))
-                })?;
-                data.iter().take(batch_size).copied().collect()
-            } else {
-                return Err(RerankerError::Internal("no output tensor found".into()));
-            }
-        };
-
-        // Apply sigmoid for probability-like scores
-        let scores: Vec<f32> = scores
-            .into_iter()
-            .map(|s| 1.0 / (1.0 + (-s).exp()))
-            .collect();
-
-        Ok(scores)
+        let output = outputs
+            .get("logits")
+            .or_else(|| outputs.get("output"))
+            .or_else(|| outputs.get("sentence_embedding"))
+            .or_else(|| {
+                #[allow(clippy::len_zero)] // SessionOutputs doesn't have is_empty()
+                (outputs.len() > 0).then(|| &outputs[0])
+            })
+            .ok_or_else(|| RerankerError::Internal("no output tensor found".into()))?;
+        let (shape, data) = output.try_extract_tensor::<f32>().map_err(|e| {
+            RerankerError::Internal(format!("failed to extract reranker logits: {e}"))
+        })?;
+        scalar_scores(shape, data, batch_size)
     }
 }
 
