@@ -13,6 +13,7 @@ use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 use walkdir::WalkDir;
@@ -313,7 +314,7 @@ impl ArchiveParser {
     fn restore_note_tweet_text(&self, archive: &mut TweetArchive) -> Result<()> {
         let mut notes: HashMap<String, Vec<NoteTweet>> = HashMap::new();
         let mut invalid_records = 0;
-        self.visit_parts(NOTE_TWEET_STEMS, |_, items| {
+        self.visit_parts(NOTE_TWEET_STEMS, |_, _, items| {
             for item in items {
                 let Some(note) = Self::parse_note_tweet(item) else {
                     invalid_records += 1;
@@ -753,8 +754,9 @@ impl ArchiveParser {
 
         self.visit_parts(
             DM_STEMS,
-            |path, items| {
-                for (record_index, item) in items.iter().enumerate() {
+            |path, offset, items| {
+                for (index, item) in items.iter().enumerate() {
+                    let record_index = offset + index;
                     let conv = &item["dmConversation"];
                     let conversation_id =
                         Self::required_id(conv, "conversationId").with_context(|| {
@@ -1211,23 +1213,18 @@ impl ArchiveParser {
         Ok(parts.into_iter().map(|(_, _, path)| path).collect())
     }
 
-    /// Process one JSON array at a time, in base-file then numeric part order.
+    /// Decode a bounded batch at a time, in base-file then numeric part order.
     fn visit_parts(
         &self,
         stems: &[&str],
-        mut visit: impl FnMut(&Path, &[Value]) -> Result<()>,
+        mut visit: impl FnMut(&Path, usize, &[Value]) -> Result<()>,
     ) -> Result<()> {
         for path in self.data_parts(stems)? {
-            let content = std::fs::read_to_string(&path)
-                .with_context(|| format!("Failed to read {}", path.display()))?;
-            let data = self
-                .parse_js_file(&content)
+            let file = std::fs::File::open(&path)
+                .with_context(|| format!("Failed to open {}", path.display()))?;
+            let mut reader = BufReader::new(file);
+            read_part_batches(&mut reader, |offset, items| visit(&path, offset, items))
                 .with_context(|| format!("Failed to parse {}", path.display()))?;
-            let items = data
-                .as_array()
-                .with_context(|| format!("Expected JSON array in {}", path.display()))?;
-            visit(&path, items)
-                .with_context(|| format!("Failed to parse records in {}", path.display()))?;
         }
         Ok(())
     }
@@ -1241,14 +1238,14 @@ impl ArchiveParser {
         parse: impl Fn(&Value) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
         let mut records = Vec::new();
-        self.visit_parts(stems, |_, items| {
+        self.visit_parts(stems, |_, offset, items| {
             // Keep indexed order so the first invalid record is deterministic,
             // regardless of which Rayon worker finishes parsing first.
             let parsed: Vec<_> = items
                 .par_iter()
                 .enumerate()
                 .map(|(index, item)| {
-                    parse(item).with_context(|| format!("Invalid record {}", index + 1))
+                    parse(item).with_context(|| format!("Invalid record {}", offset + index + 1))
                 })
                 .collect();
             for record in parsed {
@@ -1260,6 +1257,97 @@ impl ArchiveParser {
     }
 }
 
+const PART_BATCH_SIZE: usize = 128;
+
+/// Stream the top-level array after the JavaScript assignment. A part can
+/// include hundreds of megabytes of fields we discard during normalization.
+fn read_part_batches(
+    reader: &mut impl BufRead,
+    visit: impl FnMut(usize, &[Value]) -> Result<()>,
+) -> Result<()> {
+    use serde::de::{Deserializer, Error, SeqAccess, Visitor};
+
+    struct Batches<F>(F);
+    impl<'de, F: FnMut(usize, &[Value]) -> Result<()>> Visitor<'de> for Batches<F> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an array of archive records")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
+            let mut offset = 0;
+            let mut batch = Vec::with_capacity(PART_BATCH_SIZE);
+            while let Some(item) = seq.next_element()? {
+                batch.push(item);
+                if batch.len() == PART_BATCH_SIZE {
+                    (self.0)(offset, &batch).map_err(|e| A::Error::custom(format!("{e:#}")))?;
+                    offset += batch.len();
+                    batch.clear();
+                }
+            }
+            if !batch.is_empty() {
+                (self.0)(offset, &batch).map_err(|e| A::Error::custom(format!("{e:#}")))?;
+            }
+            Ok(())
+        }
+    }
+
+    loop {
+        let Some(&first) = reader.fill_buf()?.first() else {
+            anyhow::bail!("Invalid JS file format: no '=' found");
+        };
+        if read_wrapper_scalar(reader, first)? == '=' {
+            break;
+        }
+    }
+    anyhow::ensure!(
+        next_wrapper_token(reader)? == Some(b'['),
+        "Expected JSON array of archive records"
+    );
+    serde_json::Deserializer::from_reader(&mut *reader).deserialize_seq(Batches(visit))?;
+    if next_wrapper_token(reader)? == Some(b';') {
+        reader.consume(1);
+    }
+    anyhow::ensure!(
+        next_wrapper_token(reader)?.is_none(),
+        "Unexpected data after archive record array"
+    );
+    Ok(())
+}
+
+/// Match the whitespace accepted by `str::trim` around the JSON payload.
+/// The actual array uses JSON's own whitespace and UTF-8 validation rules.
+fn next_wrapper_token(reader: &mut impl BufRead) -> Result<Option<u8>> {
+    loop {
+        let Some(&first) = reader.fill_buf()?.first() else {
+            return Ok(None);
+        };
+        if first.is_ascii() && !char::from(first).is_whitespace() {
+            return Ok(Some(first));
+        }
+        anyhow::ensure!(
+            read_wrapper_scalar(reader, first)?.is_whitespace(),
+            "Unexpected token in archive wrapper"
+        );
+    }
+}
+
+fn read_wrapper_scalar(reader: &mut impl BufRead, first: u8) -> Result<char> {
+    if first.is_ascii() {
+        reader.consume(1);
+        return Ok(char::from(first));
+    }
+    let width = first.leading_ones() as usize;
+    anyhow::ensure!((2..=4).contains(&width), "Invalid UTF-8 in archive wrapper");
+    let mut bytes = [0; 4];
+    reader.read_exact(&mut bytes[..width])?;
+    std::str::from_utf8(&bytes[..width])?
+        .chars()
+        .next()
+        .context("Missing UTF-8 character")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1268,6 +1356,77 @@ mod tests {
 
     fn write_part(dir: &Path, name: &str, data: &Value) {
         std::fs::write(dir.join(name), format!("window.YTD.test.part0 = {data};")).unwrap();
+    }
+
+    #[test]
+    fn streaming_archive_parts_preserve_order_and_validate_the_complete_wrapper() {
+        let count = PART_BATCH_SIZE * 2 + 3;
+        let rows: Vec<_> = (0..count)
+            .map(|id| serde_json::json!({"id": id, "body": r#"é 🐦 ],;=""#}))
+            .collect();
+        let text = format!(
+            "window.YTD.test.part4 =\u{2003}{}\u{00a0};\r\n",
+            Value::Array(rows.clone())
+        );
+        // Split both UTF-8 characters and the JS wrapper across buffer boundaries.
+        let mut reader = BufReader::with_capacity(3, text.as_bytes());
+        let mut batches = Vec::new();
+        read_part_batches(&mut reader, |offset, items| {
+            assert_eq!(items, &rows[offset..offset + items.len()]);
+            batches.push((offset, items.len()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            batches,
+            [
+                (0, PART_BATCH_SIZE),
+                (PART_BATCH_SIZE, PART_BATCH_SIZE),
+                (PART_BATCH_SIZE * 2, 3)
+            ]
+        );
+        for data in ["[1]x", "[1]; ;", "[1] []", "[1,]", "[", "{}", "null"] {
+            let text = format!("window.YTD.test.part0 = {data}");
+            assert!(read_part_batches(&mut text.as_bytes(), |_, _| Ok(())).is_err(), "{data}");
+        }
+        for bytes in [&b"\xff = []"[..], b"part = [] ;\xff", b"part = [\"\xff\"]"] {
+            let mut reader = BufReader::with_capacity(1, bytes);
+            assert!(read_part_batches(&mut reader, |_, _| Ok(())).is_err());
+        }
+    }
+
+    #[test]
+    fn large_archive_records_reach_the_consumer_before_an_invalid_tail() {
+        let body = "ignored archive metadata".repeat(80_000);
+        let first = serde_json::json!({"ignored": body}).to_string();
+        let input = format!(
+            "window.YTD.test.part0 = [{first},{}broken]",
+            "0,".repeat(PART_BATCH_SIZE - 1)
+        );
+        let mut delivered = 0;
+        let result = read_part_batches(&mut input.as_bytes(), |offset, items| {
+            assert_eq!(offset, 0);
+            assert_eq!(items[0]["ignored"].as_str(), Some(body.as_str()));
+            delivered += items.len();
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(delivered, PART_BATCH_SIZE);
+    }
+
+    #[test]
+    fn late_record_errors_use_file_positions_across_streamed_batches() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let mut likes = vec![serde_json::json!({"like":{"tweetId":"valid"}}); PART_BATCH_SIZE + 1];
+        likes.push(serde_json::json!({"like":{}}));
+        write_part(&data, "like-part2.js", &Value::Array(likes));
+        let parser = ArchiveParser::new(archive.path());
+        let error = format!("{:#}", parser.parse_likes().unwrap_err());
+        assert!(error.contains("like-part2.js"), "{error}");
+        assert!(error.contains(&format!("Invalid record {}", PART_BATCH_SIZE + 2)), "{error}");
+        assert!(error.contains("tweetId"), "{error}");
     }
 
     #[test]
@@ -2255,7 +2414,7 @@ mod tests {
         let parser = ArchiveParser::new(&archive_path);
         let mut names = Vec::new();
         parser
-            .visit_parts(&["tweets", "tweet"], |_, items| {
+            .visit_parts(&["tweets", "tweet"], |_, _, items| {
                 names.extend(items.iter().map(|item| item.as_str().unwrap().to_string()));
                 Ok(())
             })
@@ -2272,7 +2431,7 @@ mod tests {
         );
         let mut group_records = 0;
         parser
-            .visit_parts(&["direct-messages", "direct-messages-group"], |_, items| {
+            .visit_parts(&["direct-messages", "direct-messages-group"], |_, _, items| {
                 group_records += items.len();
                 Ok(())
             })
