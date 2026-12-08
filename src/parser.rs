@@ -1305,9 +1305,14 @@ impl ArchiveParser {
 
     /// Match only data parts so similarly named media and header files stay out.
     fn data_parts(&self, stems: &[&str]) -> Result<Vec<PathBuf>> {
+        Ok(self.part_inventory(stems)?.into_iter().map(|(path, _)| path).collect())
+    }
+
+    /// Each modern part may declare its own minimum number of records.
+    fn part_inventory(&self, stems: &[&str]) -> Result<Vec<(PathBuf, Option<u64>)>> {
         if let Some(archive) = self.grailbird()? {
             return Ok(if stems == TWEET_STEMS {
-                archive.months.keys().cloned().collect()
+                archive.months.keys().cloned().map(|path| (path, None)).collect()
             } else {
                 Vec::new()
             });
@@ -1356,9 +1361,12 @@ impl ArchiveParser {
                 break;
             }
         }
-        self.add_declared_parts(&dir, stems, &mut parts)?;
+        let mut minimums = self.add_declared_parts(&dir, stems, &mut parts)?;
         parts.sort_unstable();
-        Ok(parts.into_iter().map(|(_, _, path)| path).collect())
+        Ok(parts.into_iter().map(|(_, _, path)| {
+            let minimum = minimums.remove(&path);
+            (path, minimum)
+        }).collect())
     }
 
     /// A nonempty file listed by a selected dataset must be present even if
@@ -1370,9 +1378,10 @@ impl ArchiveParser {
         data_dir: &Path,
         stems: &[&str],
         parts: &mut Vec<(usize, Option<u64>, PathBuf)>,
-    ) -> Result<()> {
-        let Ok(manifest) = self.manifest_data() else { return Ok(()) };
-        let Some(datasets) = manifest["dataTypes"].as_object() else { return Ok(()) };
+    ) -> Result<HashMap<PathBuf, u64>> {
+        let mut minimums = HashMap::new();
+        let Ok(manifest) = self.manifest_data() else { return Ok(minimums) };
+        let Some(datasets) = manifest["dataTypes"].as_object() else { return Ok(minimums) };
         let mut found: HashSet<_> = parts.iter().map(|(_, _, path)| path.clone()).collect();
         for (dataset, inventory) in datasets {
             // Manifest keys use lowerCamelCase, e.g. directMessagesGroup.
@@ -1399,6 +1408,12 @@ impl ArchiveParser {
                     .filter(|file| !file.contains(['/', '\\', ':', '\0']))
                     .with_context(|| format!("Invalid data filename for {dataset} in manifest.js"))?;
                 let path = data_dir.join(filename);
+                let count = entry["count"].as_u64()
+                    .or_else(|| entry["count"].as_str()?.parse::<u64>().ok());
+                if let Some(count) = count {
+                    let minimum = minimums.entry(path.clone()).or_insert(count);
+                    *minimum = (*minimum).max(count);
+                }
                 if found.contains(&path) {
                     continue;
                 }
@@ -1421,7 +1436,7 @@ impl ArchiveParser {
                 parts.push((order, Some(part), path));
             }
         }
-        Ok(())
+        Ok(minimums)
     }
 
     /// Decode a bounded batch at a time, in base-file then numeric part order.
@@ -1430,18 +1445,34 @@ impl ArchiveParser {
         stems: &[&str],
         mut visit: impl FnMut(&Path, usize, &[Value]) -> Result<()>,
     ) -> Result<()> {
-        for path in self.data_parts(stems)? {
+        let is_dm = stems == DM_STEMS;
+        for (path, minimum) in self.part_inventory(stems)? {
             let file = std::fs::File::open(&path)
                 .with_context(|| format!("Failed to open {}", path.display()))?;
             let mut reader = BufReader::new(file);
             let mut records = 0;
+            let mut dm_events = 0;
             read_part_batches(&mut reader, |offset, items| {
                 records += items.len() as u64;
+                // X exports count DM conversations, while generated archives may
+                // count the events inside them. Count both before normalization.
+                if is_dm && minimum.is_some_and(|count| count > 0) {
+                    dm_events += items.iter()
+                        .filter_map(|item| item["dmConversation"]["messages"].as_array())
+                        .map(|messages| messages.len() as u64)
+                        .sum::<u64>();
+                }
                 visit(&path, offset, items)
             }).with_context(|| format!("Failed to parse {}", path.display()))?;
             if let Some(expected) = self.grailbird()?.and_then(|archive| archive.months.get(&path)).copied().flatten() {
                 anyhow::ensure!(expected == records,
                     "{} contains {records} records, tweet_index.js declares {expected}", path.display());
+            }
+            if let Some(expected) = minimum
+                && records.max(dm_events) < expected
+            {
+                let events = if is_dm { format!(" ({dm_events} nested DM events)") } else { String::new() };
+                anyhow::bail!("{} contains {records} records{events}, manifest.js declares {expected}", path.display());
             }
         }
         Ok(())
@@ -2642,6 +2673,60 @@ mod tests {
             format!("window.YTD.fixture.part0 = {data};"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn modern_manifest_checks_each_part_before_deduplication() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let count = PART_BATCH_SIZE + 1;
+        let row = serde_json::json!({"like":{"tweetId":"123"}});
+        let rows = |n| Value::Array(vec![row.clone(); n]);
+        write_part(&data, "manifest.js", &serde_json::json!({"dataTypes":{"like":{"files":[
+            {"fileName":"data/like.js","count":count.to_string()},
+            {"fileName":"data/custom.js","count":1}
+        ]}}}));
+        write_part(&data, "like.js", &rows(count));
+        write_part(&data, "custom.js", &rows(2));
+        let parser = ArchiveParser::new(archive.path());
+        assert_eq!(parser.parse_likes().unwrap().len(), 1);
+
+        // The surplus in the custom part cannot compensate for a short base file.
+        write_part(&data, "like.js", &rows(count - 1));
+        let error = format!("{:#}", parser.parse_likes().unwrap_err());
+        assert!(error.contains(&format!("like.js contains {} records, manifest.js declares {count}", count - 1)), "{error}");
+        write_part(&data, "like.js", &rows(count));
+        write_part(&data, "custom.js", &rows(0));
+        let error = format!("{:#}", parser.parse_likes().unwrap_err());
+        assert!(error.contains("custom.js contains 0 records, manifest.js declares 1"), "{error}");
+    }
+
+    #[test]
+    fn modern_dm_manifest_accepts_conversation_or_nested_event_counts() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let room = |messages: Vec<Value>| serde_json::json!({"dmConversation":{
+            "conversationId":"room", "messages":messages
+        }});
+        let event = serde_json::json!({"messageCreate":{
+            "id":"123", "senderId":"user", "createdAt":"2026-01-01T01:00:00Z", "text":"hello"
+        }});
+        let declare = |n: usize| write_part(&data, "manifest.js", &serde_json::json!({
+            "dataTypes":{"directMessages":{"files":[{"fileName":"data/direct-messages.js","count":n}]}}
+        }));
+        declare(2);
+        write_part(&data, "direct-messages.js", &Value::Array(vec![room(vec![event.clone(), event])]));
+        let parser = ArchiveParser::new(archive.path());
+        assert_eq!(parser.parse_direct_messages().unwrap()[0].messages.len(), 1);
+        declare(3);
+        let error = format!("{:#}", ArchiveParser::new(archive.path()).parse_direct_messages().unwrap_err());
+        assert!(error.contains("1 records (2 nested DM events), manifest.js declares 3"), "{error}");
+
+        declare(2);
+        write_part(&data, "direct-messages.js", &Value::Array(vec![room(vec![]), room(vec![])]));
+        ArchiveParser::new(archive.path()).parse_direct_messages().unwrap();
     }
 
     #[test]

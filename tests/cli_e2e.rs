@@ -4817,7 +4817,7 @@ fn test_index_preflight_failure_does_not_create_storage_destinations() {
 }
 
 #[test]
-fn missing_declared_part_prevents_force_rebuild_of_an_existing_archive() {
+fn missing_or_short_declared_part_prevents_force_rebuild_of_an_existing_archive() {
     let (_archive, archive_path) = create_minimal_archive();
     let destination = TempDir::new().unwrap();
     let db = destination.path().join("archive.db");
@@ -4844,6 +4844,13 @@ fn missing_declared_part_prevents_force_rebuild_of_an_existing_archive() {
     run(&["--force"])
         .failure()
         .stderr(predicate::str::contains("data/like-part1.js"));
+    assert_eq!(fs::read(&db).unwrap(), database);
+    assert_eq!(fs::read(index.join("meta.json")).unwrap(), lexical);
+
+    fs::write(archive_path.join("data/like-part1.js"), "window.YTD.like.part1 = [];").unwrap();
+    run(&["--force"])
+        .failure()
+        .stderr(predicate::str::contains("like-part1.js contains 0 records, manifest.js declares 1"));
     assert_eq!(fs::read(&db).unwrap(), database);
     assert_eq!(fs::read(index.join("meta.json")).unwrap(), lexical);
     run(&["--only", "tweet"]).success();
@@ -5564,7 +5571,8 @@ fn extract_only_force_preserves_existing_archive_on_missing_or_corrupt_parts() {
         "userInfo": {"accountId":"999999999", "userName":"test_user"},
         "dataTypes":{"like":{"files":[{"fileName":"data/likes-extra.js","count":"2"}]}}
     }));
-    for extra in [None, Some("window.YTD.like.part1 = [broken"), Some(SAMPLE_LIKES)] {
+    let short = "window.YTD.like.part1 = [];";
+    for extra in [None, Some("window.YTD.like.part1 = [broken"), Some(short), Some(SAMPLE_LIKES)] {
         let mut zip = zip::ZipWriter::new(fs::File::create(&source).unwrap());
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
@@ -5584,7 +5592,11 @@ fn extract_only_force_preserves_existing_archive_on_missing_or_corrupt_parts() {
             assert!(!data.join("tweets.js").exists());
         } else {
             assert!(!result.status.success());
-            assert!(String::from_utf8_lossy(&result.stderr).contains("kept the existing extraction"));
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(stderr.contains("kept the existing extraction"), "{stderr}");
+            if extra == Some(short) {
+                assert!(stderr.contains("likes-extra.js contains 0 records, manifest.js declares 2"), "{stderr}");
+            }
             assert_eq!(fs::read_to_string(data.join("tweets.js")).unwrap(), SAMPLE_TWEETS);
             assert_eq!(fs::read_to_string(data.join("manifest.js")).unwrap(), SAMPLE_MANIFEST);
         }
