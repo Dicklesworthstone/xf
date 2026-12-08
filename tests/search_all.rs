@@ -154,6 +154,19 @@ fn searches_independent_archives_and_paginates_before_context_hydration() {
     assert!(projected[0].get("text").is_none());
     assert!(projected[0]["source"]["database"].is_string());
 
+    // Each relative boundary must resolve once for the entire global page,
+    // even if source queries finish on opposite sides of a date boundary.
+    let dated = cargo_bin_cmd!("xf")
+        .env("XDG_CONFIG_HOME", dir.path())
+        .args(["--verbose", "search-all", "signal", "--mode", "lexical", "--format", "json", "--source"])
+        .arg(&one).arg(dir.path().join("i1"))
+        .arg("--source").arg(&two).arg(dir.path().join("i2"))
+        .args(["--since", "last year", "--until", "today"])
+        .assert().success();
+    let diagnostics = String::from_utf8_lossy(&dated.get_output().stderr);
+    assert_eq!(diagnostics.matches("Parsed --since 'last year'").count(), 1);
+    assert_eq!(diagnostics.matches("Parsed --until 'today'").count(), 1);
+
     let missing = dir.path().join("missing.db");
     for second in [&one, &missing] {
         let result = cargo_bin_cmd!("xf")

@@ -106,6 +106,18 @@ fn parse_human_date_with_base(
 /// # Errors
 /// Returns an error if parsing fails.
 pub fn parse_date_flexible(input: &str, prefer_end: bool) -> Result<DateTime<Utc>> {
+    parse_date_flexible_with_base(input, prefer_end, Local::now())
+}
+
+/// Parse an archive search boundary against a fixed reference time.
+///
+/// # Errors
+/// Returns an error if the expression cannot be parsed.
+pub fn parse_date_flexible_with_base(
+    input: &str,
+    prefer_end: bool,
+    base: DateTime<Local>,
+) -> Result<DateTime<Utc>> {
     if is_strict_iso_date(input) {
         if let Some(parsed) = try_parse_iso(input, prefer_end) {
             trace!(input = input, "Parsed strict ISO date");
@@ -118,7 +130,7 @@ pub fn parse_date_flexible(input: &str, prefer_end: bool) -> Result<DateTime<Utc
         return Ok(parsed);
     }
 
-    if let Ok(parsed) = parse_human_date(input, prefer_end) {
+    if let Ok(parsed) = parse_human_date_with_base(input, prefer_end, base) {
         return Ok(if prefer_end {
             parsed.end()
         } else {

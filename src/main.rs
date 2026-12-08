@@ -1858,13 +1858,61 @@ struct SearchTarget {
     offset: usize,
     limit: usize,
     single_archive: bool,
+    dates: Option<SearchDates>,
+}
+
+#[derive(Clone, Copy)]
+struct SearchDates {
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+}
+
+impl SearchDates {
+    fn resolve(args: &cli::SearchArgs, verbose: bool) -> Result<Self> {
+        let base = chrono::Local::now();
+        Ok(Self {
+            since: args.since.as_deref()
+                .map(|s| parse_date_arg("--since", s, false, verbose, base)).transpose()?,
+            until: args.until.as_deref()
+                .map(|s| parse_date_arg("--until", s, true, verbose, base)).transpose()?,
+        })
+    }
+}
+
+/// Generation identities for the source and only the vector slots this query read.
+struct SearchGenerations {
+    lexical: Option<String>,
+    primary: Option<String>,
+    slots: Vec<(String, Option<String>)>,
+}
+
+impl SearchGenerations {
+    fn verify(&self, storage: &Storage) -> Result<()> {
+        anyhow::ensure!(
+            storage.lexical_generation()? == self.lexical,
+            "Archive changed during search; retry the query"
+        );
+        if let Some(slot) = &self.primary {
+            anyhow::ensure!(
+                storage.primary_embedding_model_id()? == *slot,
+                "Primary embedding slot changed during search; retry the query"
+            );
+        }
+        for (slot, generation) in &self.slots {
+            anyhow::ensure!(
+                storage.get_embedding_generation(slot)? == *generation,
+                "Embedding generation for '{slot}' changed; retry with current vectors and model"
+            );
+        }
+        Ok(())
+    }
 }
 
 struct SearchPage {
     results: Vec<SearchResult>,
     contexts: Option<Vec<DmConversationContext>>,
     storage: Storage,
-    source_generation: Option<String>,
+    generations: SearchGenerations,
     elapsed: Duration,
     refinement_note: Option<&'static str>,
 }
@@ -1892,7 +1940,7 @@ fn collect_search_page(
     target: SearchTarget,
     mut config: Config,
 ) -> Result<SearchPage> {
-    let SearchTarget { db_path, index_path, offset, limit: effective_limit, single_archive } = target;
+    let SearchTarget { db_path, index_path, offset, limit: effective_limit, single_archive, dates } = target;
     let cache = VectorIndexCache::new();
 
     // Determine effective search mode and blend factor from CLI flags
@@ -2081,13 +2129,9 @@ fn collect_search_page(
         None
     };
 
-    let since = match args.since.as_deref() {
-        Some(value) => Some(parse_date_arg("--since", value, false, cli.verbose > 0)?),
-        None => None,
-    };
-    let until = match args.until.as_deref() {
-        Some(value) => Some(parse_date_arg("--until", value, true, cli.verbose > 0)?),
-        None => None,
+    let SearchDates { since, until } = match dates {
+        Some(bounds) => bounds,
+        None => SearchDates::resolve(args, cli.verbose > 0)?,
     };
 
     let mut reranker = xf::rerank_step::QueryReranker::configured(
@@ -2736,32 +2780,25 @@ fn collect_search_page(
     let contexts = (single_archive && args.context)
         .then(|| build_dm_context(&results, &storage))
         .transpose()?;
-    if primary_used {
-        let meta = cache
-            .meta()
-            .context("Missing primary vector cache metadata")?;
-        anyhow::ensure!(
-            storage.primary_embedding_model_id()? == meta.model_id,
-            "Primary embedding slot changed during search; retry the query"
-        );
-        meta.ensure_generation(&storage)?;
-    }
-    for meta in used_tiers {
-        meta.ensure_generation(&storage)?;
-    }
+    let primary = if primary_used {
+        let meta = cache.meta().context("Missing primary vector cache metadata")?;
+        used_tiers.push(meta);
+        Some(meta.model_id.clone())
+    } else {
+        None
+    };
+    let mut slots: Vec<_> = used_tiers.into_iter()
+        .map(|meta| (meta.model_id.clone(), meta.generation.clone())).collect();
     if let Some(generation) = used_quality_generation {
-        anyhow::ensure!(
-            storage.get_embedding_generation("quality")? == generation,
-            "Quality embeddings changed during search; retry the query"
-        );
+        slots.push(("quality".to_owned(), generation));
     }
-    anyhow::ensure!(
-        storage.lexical_generation()? == source_generation,
-        "Archive changed during search; retry the query"
-    );
+    let generations = SearchGenerations { lexical: source_generation, primary, slots };
+    if single_archive {
+        generations.verify(&storage)?;
+    }
     let search_elapsed = search_timer.stop();
 
-    Ok(SearchPage { results, contexts, storage, source_generation, elapsed: search_elapsed, refinement_note })
+    Ok(SearchPage { results, contexts, storage, generations, elapsed: search_elapsed, refinement_note })
 }
 
 fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> {
@@ -2772,6 +2809,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         offset: args.offset,
         limit: search_limit(args, &config),
         single_archive: true,
+        dates: None,
     };
     let SearchPage { results, contexts, elapsed: search_elapsed, refinement_note, .. } =
         collect_search_page(cli, args, output, target, config.clone())?;
@@ -3252,8 +3290,9 @@ fn parse_date_arg(
     value: &str,
     prefer_end: bool,
     verbose: bool,
+    base: DateTime<chrono::Local>,
 ) -> Result<DateTime<Utc>> {
-    let parsed = date_parser::parse_date_flexible(value, prefer_end)
+    let parsed = date_parser::parse_date_flexible_with_base(value, prefer_end, base)
         .map_err(|err| anyhow::anyhow!("{label} date '{value}' could not be parsed: {err}"))?;
 
     if verbose {

@@ -1,7 +1,7 @@
 //! Search independently indexed accounts and merge one globally paginated result set.
 
 use super::{
-    Cli, Config, DmConversationContext, Output, OutputFormat, SearchResult, SearchTarget,
+    Cli, Config, DmConversationContext, Output, OutputFormat, SearchDates, SearchGenerations, SearchResult, SearchTarget,
     SortOrder, Storage, build_dm_context, collect_search_page, engagement_score,
     filter_results_fields, print_dm_context_text, print_result, search_limit,
 };
@@ -28,7 +28,8 @@ impl Archive {
 
 struct Source {
     archive: Archive,
-    context: Option<(Storage, Option<String>)>,
+    storage: Storage,
+    generations: SearchGenerations,
 }
 
 struct Hit {
@@ -85,6 +86,7 @@ pub(super) fn run(cli: &Cli, args: &SearchAllArgs, output: &Output) -> Result<()
         .offset
         .checked_add(limit)
         .context("Search offset plus limit is too large")?;
+    let dates = SearchDates::resolve(query, cli.verbose > 0)?;
     let mut paths = HashSet::new();
     let mut sources = Vec::new();
     let mut hits = Vec::new();
@@ -103,6 +105,7 @@ pub(super) fn run(cli: &Cli, args: &SearchAllArgs, output: &Output) -> Result<()
             offset: 0,
             limit: window,
             single_archive: false,
+            dates: Some(dates),
         };
         let page = collect_search_page(cli, query, output, target, config.clone())
             .with_context(|| format!("Search failed for archive {}", database.display()))?;
@@ -112,20 +115,14 @@ pub(super) fn run(cli: &Cli, args: &SearchAllArgs, output: &Output) -> Result<()
             page.storage.get_account()?.map(|account| (account.account_id, account.username))
         };
         let (account_id, username) = identity.unzip();
-        ensure!(
-            page.storage.lexical_generation()? == page.source_generation,
-            "Archive changed during search: {}; retry the query",
-            database.display()
-        );
         sources.push(Source {
             archive: Archive {
                 database: database.display().to_string(),
                 account_id,
                 username,
             },
-            context: query
-                .context
-                .then_some((page.storage, page.source_generation)),
+            storage: page.storage,
+            generations: page.generations,
         });
         hits.extend(
             page.results
@@ -144,6 +141,7 @@ pub(super) fn run(cli: &Cli, args: &SearchAllArgs, output: &Output) -> Result<()
     if query.context {
         return contexts(cli, &sources, selected, config.search.highlight, output);
     }
+    verify_sources(&sources)?;
     let terms = if config.search.highlight {
         xf::search_results::extract_terms(&query.query)
     } else {
@@ -236,18 +234,9 @@ fn contexts(
         .enumerate()
         .filter(|(_, rows)| !rows.is_empty())
     {
-        let (storage, generation) = sources[i]
-            .context
-            .as_ref()
-            .context("Missing archive for DM context")?;
-        for room in build_dm_context(messages, storage)? {
+        for room in build_dm_context(messages, &sources[i].storage)? {
             found.insert((i, room.conversation_id.clone()), room);
         }
-        ensure!(
-            &storage.lexical_generation()? == generation,
-            "Archive changed during context lookup: {}; retry the query",
-            sources[i].archive.database
-        );
     }
     #[derive(Serialize)]
     struct Transcript<'a> {
@@ -255,6 +244,7 @@ fn contexts(
         #[serde(flatten)]
         room: DmConversationContext,
     }
+    verify_sources(sources)?;
     let mut rows = Vec::new();
     for key in order {
         let source = &sources[key.0].archive;
@@ -269,6 +259,16 @@ fn contexts(
         }
     }
     write_rows(cli, &rows, output)
+}
+
+// Check every source after the last ranking or transcript read, before writing
+// any output. A source with no surviving hits may still change the global page.
+fn verify_sources(sources: &[Source]) -> Result<()> {
+    for source in sources {
+        source.generations.verify(&source.storage)
+            .with_context(|| format!("Cannot publish search results for {}", source.archive.database))?;
+    }
+    Ok(())
 }
 
 fn write_rows(cli: &Cli, rows: &[impl Serialize], output: &Output) -> Result<()> {
@@ -286,4 +286,36 @@ fn write_rows(cli: &Cli, rows: &[impl Serialize], output: &Output) -> Result<()>
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publication_rechecks_early_sources_and_only_the_used_vector_slots() -> Result<()> {
+        let source = |database: &str| -> Result<Source> {
+            let storage = Storage::open_memory()?;
+            let lexical = Some(storage.ensure_lexical_generation()?);
+            storage.set_meta("embedding_generation.fast", "first")?;
+            Ok(Source {
+                storage,
+                archive: Archive { database: database.into(), account_id: None, username: None },
+                generations: SearchGenerations {
+                    lexical, primary: None, slots: vec![("fast".into(), Some("first".into()))],
+                },
+            })
+        };
+        let sources = [source("early")?, source("late")?];
+        sources[0].storage.set_meta("embedding_generation.quality", "unrelated")?;
+        verify_sources(&sources)?;
+        sources[0].storage.set_meta("embedding_generation.fast", "replacement")?;
+        let error = format!("{:#}", verify_sources(&sources).unwrap_err());
+        assert!(error.contains("early") && error.contains("fast"), "{error}");
+        sources[0].storage.set_meta("embedding_generation.fast", "first")?;
+        sources[0].storage.set_meta("lexical_generation", "new-archive")?;
+        let error = format!("{:#}", verify_sources(&sources).unwrap_err());
+        assert!(error.contains("early") && error.contains("Archive changed"), "{error}");
+        Ok(())
+    }
 }
