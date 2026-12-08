@@ -95,6 +95,12 @@ impl Tweet {
         for mention in other.user_mentions {
             if let Some(known) = self.user_mentions.iter_mut().find(|m| m.id == mention.id) {
                 changed |= fill_missing(&mut known.name, mention.name);
+                if known.indices.is_none() && mention.indices.is_some()
+                    && known.screen_name.eq_ignore_ascii_case(&mention.screen_name)
+                {
+                    known.indices = mention.indices;
+                    changed = true;
+                }
             } else {
                 self.user_mentions.push(mention);
                 changed = true;
@@ -190,6 +196,8 @@ pub struct TweetArchive {
     pub(crate) original_previews: std::collections::HashMap<usize, String>,
     #[serde(default)]
     pub(crate) notes: std::collections::HashMap<String, Vec<NoteTweet>>,
+    #[serde(default)]
+    pub(crate) matched_note_statuses: std::collections::HashMap<String, usize>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +216,9 @@ pub struct UserMention {
     pub id: String,
     pub screen_name: String,
     pub name: Option<String>,
+    /// Start and end offsets supplied by the archive for this mention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indices: Option<[u32; 2]>,
 }
 
 /// A URL in a tweet

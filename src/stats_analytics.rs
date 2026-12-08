@@ -1348,6 +1348,7 @@ mod tests {
             id: "u1".to_string(),
             screen_name: "Friend".to_string(),
             name: Some("Friend".to_string()),
+            indices: None,
         }];
         tweet.urls = vec![TweetUrl {
             url: "https://t.co/test".to_string(),
@@ -1543,6 +1544,7 @@ mod tests {
                         id: "u1".to_string(),
                         screen_name: "alice".to_string(),
                         name: Some("Alice".to_string()),
+                        indices: None,
                     }],
                     urls: Vec::new(),
                     media: Vec::new(),
@@ -1565,11 +1567,13 @@ mod tests {
                             id: "u1".to_string(),
                             screen_name: "alice".to_string(),
                             name: Some("Alice".to_string()),
+                            indices: None,
                         },
                         UserMention {
                             id: "u2".to_string(),
                             screen_name: "bob".to_string(),
                             name: Some("Bob".to_string()),
+                            indices: None,
                         },
                     ],
                     urls: Vec::new(),

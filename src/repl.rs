@@ -6713,6 +6713,7 @@ mod tests {
                     id: "u1".to_string(),
                     screen_name: "alice".to_string(),
                     name: Some("Alice".to_string()),
+                    indices: None,
                 }],
                 urls: Vec::new(),
                 media: Vec::new(),
@@ -6811,6 +6812,7 @@ mod tests {
                     id: (*uid).to_string(),
                     screen_name: (*handle).to_string(),
                     name: None,
+                    indices: None,
                 })
                 .collect(),
             urls: Vec::new(),

@@ -30,14 +30,19 @@ fn store_variants(tx: &Connection, archive: &TweetArchive) -> Result<HashSet<i64
          ) WHERE excluded.url_aliases != '[]' AND excluded.url_aliases != archive_note_variants.url_aliases",
     )?;
     let mut seconds = tx.prepare("SELECT DISTINCT second FROM archive_note_variants WHERE note_id = ?")?;
-    let paired: HashMap<_, _> = archive.confirmed_notes.iter().map(|&i| {
+    let paired: HashMap<_, _> = archive.confirmed_notes.iter().filter(|_| archive.matched_note_statuses.is_empty()).map(|&i| {
         let tweet = &archive.tweets[i];
-        ((tweet.created_at.timestamp(), tweet.full_text.as_str()), tweet.id.as_str())
+        ((tweet.created_at.timestamp(), tweet.full_text.as_str()), i)
     }).collect();
     let mut revise = tx.prepare(
-        "DELETE FROM archive_note_variants WHERE note_id = ?1 AND (body != ?3 OR created_at != ?4) AND body = (
-             SELECT t.full_text FROM tweets t JOIN archive_note_sources s ON s.tweet_id = t.id
+        "DELETE FROM archive_note_variants WHERE note_id = ?1 AND (body != ?3 OR created_at != ?4)
+         AND EXISTS (
+             SELECT 1 FROM tweets t JOIN archive_note_sources s ON s.tweet_id = t.id
              JOIN confirmed_note_tweets c ON c.tweet_id = t.id WHERE t.id = ?2
+             AND (archive_note_variants.body = t.full_text OR (
+                 ?5 != '' AND substr(s.preview, 1, length(?5)) = ?5
+                 AND ?5 || archive_note_variants.body = t.full_text
+             ))
          )",
     )?;
     let mut touched = HashSet::new();
@@ -45,12 +50,17 @@ fn store_variants(tx: &Connection, archive: &TweetArchive) -> Result<HashSet<i64
         // A complete status/Note pair may explicitly revise its previous body.
         // An orphan supplies no evidence that it supersedes a confirmed version.
         if let [note] = variants.as_slice()
-            && let Some(status) = paired.get(&(note.created_at.timestamp(), note.text.as_str()))
+            && let Some(&index) = archive.matched_note_statuses.get(id)
+                .or_else(|| paired.get(&(note.created_at.timestamp(), note.text.as_str())))
         {
             for second in seconds.query_map([id], |row| row.get::<_, i64>(0))? {
                 touched.insert(second?);
             }
-            revise.execute(params![id, status, note.text, note.created_at.to_rfc3339()])?;
+            let status = &archive.tweets[index];
+            let recipients = archive.original_previews.get(&index)
+                .and_then(|preview| ArchiveParser::reply_recipients(status, preview))
+                .unwrap_or("");
+            revise.execute(params![id, status.id, note.text, note.created_at.to_rfc3339(), recipients])?;
         }
         for note in variants {
             insert.execute(params![
@@ -276,4 +286,45 @@ mod tests {
         assert!(storage.search_fts("oystercatcher", None, 10)?.is_empty());
         Ok(())
     }
+    #[test]
+    fn retained_reply_keeps_its_recipients_through_note_only_import_and_explicit_revision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data");
+        fs::create_dir(&data)?;
+        let parser = ArchiveParser::new(dir.path());
+        let db = dir.path().join("archive.db");
+        let post = serde_json::json!([{"tweet":{
+            "id_str":"reply","created_at":"Fri Jan 09 15:12:21 +0000 2026",
+            "full_text":"@recipient A coastal walk…", "in_reply_to_status_id_str":"parent",
+            "in_reply_to_user_id_str":"7","entities":{"user_mentions":[
+                {"id_str":"7","screen_name":"recipient","indices":["0","10"]}
+            ]}
+        }}]);
+        let status = format!("window.YTD.tweets.part0 = {post}");
+        fs::write(data.join("tweets.js"), &status)?;
+        let mut storage = Storage::open(&db)?;
+        storage.store_tweet_archive(&mut parser.parse_tweet_archive()?)?;
+        drop(storage);
+        fs::remove_file(data.join("tweets.js"))?;
+        let mut storage = Storage::open(&db)?;
+        for (index, animal) in ["oystercatcher","sandpiper"].into_iter().enumerate() {
+            let core = format!("A coastal walk with a {animal}");
+            let note = serde_json::json!([{"noteTweet":{
+                "noteTweetId":"n","createdAt":"2026-01-09T15:12:21.500Z","core":{"text":core}
+            }}]);
+            fs::write(data.join("note-tweet.js"), format!("window.YTD.note_tweet.part0 = {note}"))?;
+            if index == 1 {
+                // A complete, unambiguous pair can explicitly revise its earlier Note.
+                fs::write(data.join("tweets.js"), &status)?;
+            }
+            storage.store_tweet_archive(&mut parser.parse_tweet_archive()?)?;
+            let stored = storage.get_tweet("reply")?.unwrap();
+            assert_eq!(stored.full_text, format!("@recipient {core}"));
+            assert_eq!(stored.user_mentions[0].indices, Some([0,10]));
+            assert_eq!(storage.search_fts(animal, None, 10)?.len(), 1);
+        }
+        assert!(storage.search_fts("oystercatcher", None, 10)?.is_empty());
+        Ok(())
+    }
+
 }

@@ -434,7 +434,7 @@ impl ArchiveParser {
         let mut tweets_by_second: HashMap<i64, Vec<(usize, &str)>> = HashMap::new();
         for &index in &archive.unresolved_previews {
             let tweet = &tweets[index];
-            if let Some(prefix) = Self::note_tweet_prefix(&tweet.full_text) {
+            if let Some(prefix) = Self::note_tweet_prefix(&tweet.full_text, &tweet.urls) {
                 tweets_by_second
                     .entry(tweet.created_at.timestamp())
                     .or_default()
@@ -444,10 +444,17 @@ impl ArchiveParser {
         for (note_index, (note, _)) in notes.iter().enumerate() {
             if let Some(candidates) = tweets_by_second.get(&note.created_at.timestamp()) {
                 for &(tweet_index, prefix) in candidates {
-                    if let Some(certain) = Self::match_note_preview(
-                        prefix, &tweets[tweet_index].urls, &note.text, &note.url_aliases,
-                    ) {
-                        matches[tweet_index].push((note_index, certain));
+                    let tweet = &tweets[tweet_index];
+                    let matches_body = |authored| {
+                        Self::match_note_preview(authored, &tweet.urls, &note.text, &note.url_aliases)
+                    };
+                    let matched = matches_body(prefix).map(|certain| (0, certain)).or_else(|| {
+                        let recipients = Self::reply_recipients(tweet, prefix)?;
+                        let authored = &prefix[recipients.len()..];
+                        matches_body(authored).map(|certain| (recipients.len(), certain))
+                    });
+                    if let Some((recipient_bytes, certain)) = matched {
+                        matches[tweet_index].push((note_index, recipient_bytes, certain));
                         note_matches[note_index] += 1;
                     }
                 }
@@ -459,13 +466,15 @@ impl ArchiveParser {
             .unresolved_previews
             .retain(|&index| matches[index].is_empty());
         for (index, (tweet, candidates)) in tweets.iter_mut().zip(matches).enumerate() {
-            if let [(note_index, true)] = candidates.as_slice()
+            if let [(note_index, recipient_bytes, true)] = candidates.as_slice()
                 && note_matches[*note_index] == 1
                 && notes[*note_index].1
             {
-                archive.original_previews.insert(index, std::mem::replace(
-                    &mut tweet.full_text, notes[*note_index].0.text.clone(),
-                ));
+                let note = notes[*note_index].0;
+                let mut restored = tweet.full_text[..*recipient_bytes].to_owned();
+                restored.push_str(&note.text);
+                archive.original_previews.insert(index, std::mem::replace(&mut tweet.full_text, restored));
+                archive.matched_note_statuses.insert(note.id.clone(), index);
                 archive.confirmed_notes.push(index);
             }
         }
@@ -476,13 +485,13 @@ impl ArchiveParser {
         if tweet.is_retweet || tweet.full_text.starts_with("RT @") {
             return None;
         }
-        Self::note_tweet_prefix(&tweet.full_text)
+        Self::note_tweet_prefix(&tweet.full_text, &tweet.urls)
     }
 
     pub(crate) fn stored_body_extends_preview(tweet: &Tweet, body: &str, confirmed: bool) -> bool {
         // Prior to schema v10 a stored body has no provenance. Only an unmarked
         // body is evidence of a longer post. A confirmed Note can itself end in an ellipsis.
-        (confirmed || Self::note_tweet_prefix(body).is_none())
+        (confirmed || Self::note_tweet_prefix(body, &tweet.urls).is_none())
             && Self::status_note_preview(tweet)
                 .is_some_and(|prefix| Self::match_note_preview(prefix, &tweet.urls, body, &[]) == Some(true))
     }
@@ -508,9 +517,43 @@ impl ArchiveParser {
         })
     }
 
-    /// The export can place a single link after the truncation ellipsis.
-    /// Do not shorten the prefix or use timestamp-only matching.
-    fn note_tweet_prefix(text: &str) -> Option<&str> {
+    /// Return the exact visible prefix that X added to a reply when the Note's
+    /// own body omits its recipients. ASCII handles and spaces have identical
+    /// byte, code point and UTF-16 offsets. Reject missing or conflicting ranges.
+    pub(crate) fn reply_recipients<'a>(tweet: &Tweet, text: &'a str) -> Option<&'a str> {
+        tweet.in_reply_to_status_id.as_deref().filter(|id| !id.is_empty())?;
+        let mut start = 0;
+        while let Some(rest) = text.get(start..)?.strip_prefix('@') {
+            let (handle, _) = rest.split_once(' ')?;
+            if handle.is_empty() || !handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return None;
+            }
+            let end = start + 1 + handle.len();
+            let span = [u32::try_from(start).ok()?, u32::try_from(end).ok()?];
+            let mut mentions = tweet.user_mentions.iter().filter(|m| m.indices == Some(span));
+            let mention = mentions.next()?;
+            if !handle.eq_ignore_ascii_case(&mention.screen_name)
+                || mentions.any(|other| other.id != mention.id || !handle.eq_ignore_ascii_case(&other.screen_name))
+            {
+                return None;
+            }
+            if start == 0 {
+                let user = tweet.in_reply_to_user_id.as_deref().filter(|id| !id.is_empty());
+                let name = tweet.in_reply_to_screen_name.as_deref().filter(|name| !name.is_empty());
+                if (user.is_none() && name.is_none()) || user.is_some_and(|id| id != mention.id)
+                    || name.is_some_and(|name| !handle.eq_ignore_ascii_case(name))
+                {
+                    return None;
+                }
+            }
+            start = end + 1;
+        }
+        (start > 0 && !text[start..].trim().is_empty()).then_some(&text[..start])
+    }
+
+    /// A single link can follow the ellipsis. For multiple appended links,
+    /// require a complete list of shortened URLs corroborated by this status.
+    fn note_tweet_prefix<'a>(text: &'a str, urls: &[TweetUrl]) -> Option<&'a str> {
         let text = text.trim_end();
         let prefix = text.strip_suffix('…').or_else(|| {
             let (preview, url) = text.rsplit_once(char::is_whitespace)?;
@@ -519,6 +562,17 @@ impl ArchiveParser {
             } else {
                 None
             }
+        }).or_else(|| {
+            let (preview, suffix) = text.rsplit_once('…')?;
+            let mut links = suffix.split_whitespace();
+            if !suffix.starts_with(char::is_whitespace) || links.clone().nth(1).is_none() {
+                return None;
+            }
+            links.all(|link| {
+                let token = link.strip_prefix("https://t.co/").or_else(|| link.strip_prefix("http://t.co/"));
+                token.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+                    && urls.iter().any(|entity| entity.url == link)
+            }).then_some(preview)
         })?;
         (!prefix.trim().is_empty()).then_some(prefix)
     }
@@ -656,7 +710,7 @@ impl ArchiveParser {
                     || (legacy && tweet["retweeted_status"].is_object()),
                 hashtags: Self::parse_hashtags(&tweet["entities"]["hashtags"]),
                 user_mentions: Self::parse_user_mentions(&tweet["entities"]["user_mentions"]),
-                urls: Self::parse_urls(&tweet["entities"]["urls"]),
+                urls: Self::parse_status_urls(tweet),
                 media: Self::parse_tweet_media(tweet),
             })
         })
@@ -692,9 +746,28 @@ impl ArchiveParser {
                     id: Self::status_id(m, "id_str", "id").filter(|id| !id.trim().is_empty())?,
                     screen_name: m["screen_name"].as_str()?.to_string(),
                     name: m["name"].as_str().map(String::from),
+                    indices: m["indices"].as_array().and_then(|range| {
+                        let [start, end] = range.as_slice() else { return None };
+                        Some([u32::try_from(Self::parse_i64(start)?).ok()?,
+                              u32::try_from(Self::parse_i64(end)?).ok()?])
+                    }),
                 })
             })
             .collect()
+    }
+
+    fn parse_status_urls(tweet: &Value) -> Vec<TweetUrl> {
+        let mut urls = Self::parse_urls(&tweet["entities"]["urls"]);
+        // Attachment permalinks can appear only in the media entities. Keep
+        // their t.co links alongside ordinary links across database reimports.
+        for group in ["entities", "extended_entities"] {
+            for url in Self::parse_urls(&tweet[group]["media"]) {
+                if !urls.iter().any(|known| known.url == url.url) {
+                    urls.push(url);
+                }
+            }
+        }
+        urls
     }
 
     fn parse_urls(value: &Value) -> Vec<TweetUrl> {
@@ -2139,6 +2212,81 @@ mod tests {
                 .iter()
                 .all(|t| t.full_text.ends_with("… https://t.co/preview"))
         );
+    }
+
+    #[test]
+    fn note_truncation_can_precede_multiple_attested_status_and_media_permalinks() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let body = "At the coast & the estuary we saw the whole flock";
+        write_part(&data, "note-tweet.js", &serde_json::json!([{"noteTweet":{
+            "noteTweetId":"n","createdAt":"2026-01-09T15:12:21.011Z","core":{"text":body}
+        }}]));
+        for (trailer, should_restore) in [
+            ("https://t.co/Q https://t.co/P", true),
+            ("https://t.co/Q https://t.co/Pextra", false),
+            ("https://t.co/Q https://example.org/unverified", false),
+            ("https://t.co/Q ordinary words https://t.co/P", false),
+        ] {
+            let preview = format!("At the coast &amp; the estuary… {trailer}");
+            let post = serde_json::json!({"tweet":{
+                "id_str":"status","created_at":"Fri Jan 09 15:12:21 +0000 2026","full_text":preview,
+                "entities":{"urls":[{"url":"https://t.co/Q","expanded_url":"https://x.com/other/status/9"}]},
+                "extended_entities":{"media":[{"id_str":"photo","type":"photo",
+                    "url":"https://t.co/P","expanded_url":"https://x.com/author/status/10/photo/1",
+                    "media_url_https":"https://cdn.example.org/photo.jpg"}]}
+            }});
+            write_part(&data, "tweets.js", &serde_json::json!([post]));
+            let tweets = ArchiveParser::new(archive.path()).parse_tweets().unwrap();
+            assert_eq!(tweets[0].full_text, if should_restore { body } else { &preview });
+            assert_eq!(tweets[0].media.len(), 1);
+            assert!(tweets[0].urls.iter().any(|u| u.url == "https://t.co/P"));
+        }
+    }
+
+    #[test]
+    fn replies_restore_only_after_verifying_the_original_recipients() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let preview = "@alice @Bob Building maps…";
+        let body = "Building maps of the estuary 🐦";
+        let restored = format!("@alice @Bob {body}");
+        let post = |id: &str| serde_json::json!({"tweet":{
+            "id_str":id, "created_at":"Fri Jan 09 15:12:21 +0000 2026", "full_text":preview,
+            "in_reply_to_status_id_str":"parent","in_reply_to_user_id_str":"7",
+            "in_reply_to_screen_name":"Alice","entities":{"user_mentions":[
+                {"id_str":"7","screen_name":"alice","indices":["0","6"]},
+                {"id_str":"8","screen_name":"Bob","indices":[7,11]}
+            ]}
+        }});
+        let note = |text: &str| serde_json::json!([{"noteTweet":{
+            "noteTweetId":"n","createdAt":"2026-01-09T15:12:21.501Z","core":{"text":text}
+        }}]);
+        let original = post("status");
+        for text in [body, &restored] {
+            write_part(&data, "tweets.js", &serde_json::json!([original]));
+            write_part(&data, "note-tweet.js", &note(text));
+            let tweets = ArchiveParser::new(archive.path()).parse_tweets().unwrap();
+            assert_eq!(tweets[0].full_text, restored);
+            assert_eq!(tweets[0].in_reply_to_status_id.as_deref(), Some("parent"));
+        }
+        write_part(&data, "note-tweet.js", &note(body));
+        for (path, wrong) in [
+            ("/tweet/in_reply_to_user_id_str", serde_json::json!("different")),
+            ("/tweet/in_reply_to_status_id_str", Value::Null),
+            ("/tweet/entities/user_mentions/1/indices", serde_json::json!([7,10])),
+            ("/tweet/entities/user_mentions/1/screen_name", serde_json::json!("Bobby")),
+        ] {
+            let mut broken = original.clone();
+            *broken.pointer_mut(path).unwrap() = wrong;
+            write_part(&data, "tweets.js", &serde_json::json!([broken]));
+            assert_eq!(ArchiveParser::new(archive.path()).parse_tweets().unwrap()[0].full_text, preview);
+        }
+        write_part(&data, "tweets.js", &serde_json::json!([original,post("competitor")]));
+        assert!(ArchiveParser::new(archive.path()).parse_tweets().unwrap()
+            .iter().all(|tweet| tweet.full_text == preview));
     }
 
     #[test]
