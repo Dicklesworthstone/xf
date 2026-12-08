@@ -112,15 +112,52 @@ pub fn default_fastembed_cache_dir() -> std::path::PathBuf {
     )
 }
 
-/// Whether a fastembed-managed model has already been downloaded into the
-/// resolved cache directory.
+/// Whether a complete local installation is available for offline inference.
 ///
 /// fastembed stores models in hf-hub layout: `models--<org>--<repo>` derived
 /// from the model code (e.g. `Qdrant/all-MiniLM-L6-v2-onnx` →
 /// `models--Qdrant--all-MiniLM-L6-v2-onnx`).
 #[must_use]
 pub fn fastembed_model_downloaded(model: &EmbeddingModel) -> bool {
-    cached_model_snapshot(model, &effective_fastembed_cache_dir(None)).is_ok()
+    offline_model_directory(model, &effective_fastembed_cache_dir(None), minilm_roots()).is_ok()
+}
+
+fn minilm_roots() -> impl Iterator<Item = PathBuf> {
+    [
+        dirs::data_local_dir().map(|p| p.join("xf").join("models")),
+        dirs::cache_dir().map(|p| p.join("fastembed")),
+        Some(PathBuf::from("/usr/local/share/xf/models")),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn complete_minilm_directory(root: PathBuf) -> Option<PathBuf> {
+    let directory = root.join(MODEL_DIR_NAME);
+    REQUIRED_FILES
+        .iter()
+        .all(|file| {
+            directory
+                .join(file)
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        })
+        .then_some(directory)
+}
+
+/// Older MiniLM installations contain the same model and tokenizer files in
+/// one flat directory. Never use them to satisfy a different model's request.
+fn offline_model_directory(
+    model: &EmbeddingModel,
+    cache_dir: &Path,
+    mut legacy_roots: impl Iterator<Item = PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    match cached_model_snapshot(model, cache_dir) {
+        Err(error) if matches!(model, EmbeddingModel::AllMiniLML6V2) => {
+            legacy_roots.find_map(complete_minilm_directory).ok_or(error)
+        }
+        result => result,
+    }
 }
 
 /// Match FastEmbed's `pull_from_hf`: HF_HOME overrides even an explicit cache
@@ -172,7 +209,7 @@ fn cached_model_definition(
     model: &EmbeddingModel,
     cache_dir: &Path,
 ) -> anyhow::Result<UserDefinedEmbeddingModel> {
-    let snapshot = cached_model_snapshot(model, cache_dir)?;
+    let snapshot = offline_model_directory(model, cache_dir, minilm_roots())?;
     let info = TextEmbedding::get_model_info(model)?;
     let read = |filename: &str| {
         let path = snapshot.join(filename);
@@ -350,13 +387,7 @@ impl FastEmbedder {
     ///
     /// Returns an error if no valid model is found in any location.
     pub fn try_load() -> EmbedderResult<Self> {
-        let candidates = [
-            dirs::data_local_dir().map(|p| p.join("xf").join("models")),
-            dirs::cache_dir().map(|p| p.join("fastembed")),
-            Some(std::path::PathBuf::from("/usr/local/share/xf/models")),
-        ];
-
-        for candidate in candidates.into_iter().flatten() {
+        for candidate in minilm_roots() {
             if candidate.join(MODEL_DIR_NAME).exists() {
                 if let Ok(embedder) = Self::load_from_dir(&candidate) {
                     return Ok(embedder);
@@ -400,23 +431,7 @@ impl FastEmbedder {
     /// without loading the ONNX session into memory.
     #[must_use]
     pub fn is_available() -> bool {
-        let candidates = [
-            dirs::data_local_dir().map(|p| p.join("xf").join("models")),
-            dirs::cache_dir().map(|p| p.join("fastembed")),
-            Some(std::path::PathBuf::from("/usr/local/share/xf/models")),
-        ];
-
-        for candidate in candidates.into_iter().flatten() {
-            let model_dir = candidate.join(MODEL_DIR_NAME);
-            if model_dir.is_dir()
-                && REQUIRED_FILES
-                    .iter()
-                    .all(|file| model_dir.join(file).is_file())
-            {
-                return true;
-            }
-        }
-        false
+        minilm_roots().find_map(complete_minilm_directory).is_some()
     }
 
     /// Get the expected model directory path.
@@ -771,6 +786,38 @@ mod tests {
             std::fs::write(repo.join("refs/main"), revision)?;
             assert!(cached_model_snapshot(&model, cache.path()).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn offline_minilm_resolves_complete_legacy_installation() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("xf/models");
+        let flat = root.join(MODEL_DIR_NAME);
+        let cache = tmp.path().join("hf");
+        let resolve = |model: &EmbeddingModel| {
+            offline_model_directory(model, &cache, std::iter::once(root.clone()))
+        };
+        let model = EmbeddingModel::AllMiniLML6V2;
+        std::fs::create_dir_all(&flat)?;
+        for name in REQUIRED_FILES {
+            std::fs::write(flat.join(name), name.as_bytes())?;
+        }
+        std::fs::write(flat.join("model.onnx"), b"")?;
+        assert!(resolve(&model).is_err());
+        std::fs::write(flat.join("model.onnx"), b"legacy model")?;
+        assert_eq!(resolve(&model)?, flat);
+        assert!(resolve(&EmbeddingModel::BGESmallENV15).is_err());
+
+        let repo = cache.join("models--Qdrant--all-MiniLM-L6-v2-onnx");
+        let snapshot = repo.join("snapshots/revision");
+        std::fs::create_dir_all(&snapshot)?;
+        std::fs::create_dir_all(repo.join("refs"))?;
+        std::fs::write(repo.join("refs/main"), "revision")?;
+        for name in REQUIRED_FILES {
+            std::fs::write(snapshot.join(name), name.as_bytes())?;
+        }
+        assert_eq!(resolve(&model)?, snapshot);
         Ok(())
     }
 
