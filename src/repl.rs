@@ -659,6 +659,12 @@ enum ExportFormat {
 struct RefineArgs {
     /// Optional case-insensitive text substring.
     text: Vec<String>,
+    #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    conversation: Option<String>,
+    #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    sender: Option<String>,
+    #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    participant: Option<String>,
     #[arg(long, short = 't', value_delimiter = ',')]
     types: Option<Vec<crate::SearchType>>,
     #[arg(long)]
@@ -672,6 +678,10 @@ struct RefineArgs {
 }
 
 impl RefineArgs {
+    fn has_dm_filter(&self) -> bool {
+        self.conversation.is_some() || self.sender.is_some() || self.participant.is_some()
+    }
+
     fn date_bounds(&self) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
         let parse_date = |value: Option<&str>, end, flag| {
             value
@@ -696,7 +706,23 @@ impl RefineArgs {
         results: &mut Vec<SearchResult>,
         since: Option<DateTime<Utc>>,
         until: Option<DateTime<Utc>>,
+        participant_rooms: Option<&HashSet<String>>,
     ) {
+        if self.has_dm_filter() {
+            results.retain(|row| {
+                let room = row.metadata["conversation_id"].as_str();
+                row.result_type == crate::SearchResultType::DirectMessage
+                    && self
+                        .conversation
+                        .as_deref()
+                        .is_none_or(|id| room == Some(id))
+                    && self
+                        .sender
+                        .as_deref()
+                        .is_none_or(|id| row.metadata["sender_id"].as_str() == Some(id))
+                    && participant_rooms.is_none_or(|rooms| room.is_some_and(|id| rooms.contains(id)))
+            });
+        }
         crate::search_results::apply_search_filters(
             results,
             since,
@@ -2436,6 +2462,11 @@ impl ReplSession {
 
         let args = RefineArgs::try_parse_from(refine_tokens(filter)?)?;
         let (since, until) = args.date_bounds()?;
+        anyhow::ensure!(
+            !args.has_dm_filter()
+                || args.types.as_deref().is_none_or(|types| types == [crate::SearchType::Dm]),
+            "DM conversation, sender and participant filters only support --types dm"
+        );
         if self.last_results.is_empty() {
             warn!("No cached results to refine");
             println!("{}", "No results to refine. Run a search first.".yellow());
@@ -2443,25 +2474,38 @@ impl ReplSession {
         }
 
         let original_count = self.last_results.len();
-        if self.result_dates_from_index && (since.is_some() || until.is_some()) {
-            let corrections = crate::search_results::archive_timestamp_corrections(
+        // Sender and conversation are part of each cached hit. Only participant
+        // membership (including join events) and precise dates need the archive.
+        let participant_rooms = args
+            .participant
+            .as_deref()
+            .map(|id| {
+                self.storage.list_dm_conversation_summaries(Some(id), None).map(|rooms| {
+                    rooms.into_iter().map(|room| room.conversation_id).collect::<HashSet<_>>()
+                })
+            })
+            .transpose()?;
+        let corrections = if self.result_dates_from_index && (since.is_some() || until.is_some()) {
+            crate::search_results::archive_timestamp_corrections(
                 &self.storage,
                 &self.last_results,
                 since,
                 until,
                 false,
-            )?;
-            if !corrections.is_empty() {
-                anyhow::ensure!(
-                    self.storage.lexical_generation()? == self.result_generation,
-                    "Archive changed since the cached search; run the search again for precise date refinement"
-                );
-                for (position, timestamp) in corrections {
-                    self.last_results[position].created_at = timestamp;
-                }
-            }
+            )?
+        } else {
+            Vec::new()
+        };
+        if participant_rooms.is_some() || !corrections.is_empty() {
+            anyhow::ensure!(
+                self.storage.lexical_generation()? == self.result_generation,
+                "Archive changed since the cached search; run the search again before refining"
+            );
         }
-        args.apply(&mut self.last_results, since, until);
+        for (position, timestamp) in corrections {
+            self.last_results[position].created_at = timestamp;
+        }
+        args.apply(&mut self.last_results, since, until, participant_rooms.as_ref());
         let count = self.last_results.len();
         debug!(original = original_count, filtered = count, filter = %filter, "Refined results");
         self.current_offset = 0;
@@ -3108,6 +3152,8 @@ fn print_help(command: Option<&str>) {
             );
             println!("  Filter cached results by text, type, inclusive dates, or reply status");
             println!("  Reply filters: --replies-only or --no-replies");
+            println!("  DM filters: --conversation ID, --sender ID and --participant ID");
+            println!("  Example: refine --participant 123 --sender 456");
             println!("  Aliases: r");
             println!("  Example: refine hello");
             println!("  Example: refine --types tweet --since \"last month\" --no-replies");
@@ -5866,6 +5912,80 @@ mod tests {
     }
 
     #[test]
+    fn refine_dm_scope_uses_the_cached_ranking_and_detects_membership_changes() -> Result<()> {
+        use crate::model::{DirectMessage, DmArchive, DmConversation, DmGroupDetails};
+
+        let mut session = make_stats_test_session(Storage::open_memory()?);
+        let room = "group | room";
+        let rows = [
+            (room, "shared", "author"),
+            (room, "also", "author"),
+            (room, "reply", "other"),
+            ("second", "elsewhere", "author"),
+        ];
+        let conversations = rows.into_iter().map(|(room, id, sender)| DmConversation {
+            conversation_id: room.to_owned(),
+            messages: vec![DirectMessage {
+                id: id.to_owned(),
+                conversation_id: room.to_owned(),
+                sender_id: sender.to_owned(),
+                recipient_id: "group".into(),
+                text: "needle".into(),
+                created_at: Utc::now(),
+                urls: Vec::new(),
+                media_urls: Vec::new(),
+            }],
+        }).collect();
+        let group = |id: &str| DmGroupDetails {
+            participant_ids: [id.to_owned()].into_iter().collect(),
+            ..Default::default()
+        };
+        session.storage.store_dm_archive(&DmArchive {
+            conversations,
+            groups: [(room.to_owned(), group("silent guest"))].into_iter().collect(),
+        })?;
+        let tweet = sample_stats_tweet("shared", "2025-01-01T00:00:00Z", "needle", 0, 0, &[], &[]);
+        session.storage.store_tweets(&[tweet])?;
+        session.search_mode = SearchMode::Lexical;
+        session.page_size = 1;
+        session.run_search("needle")?;
+        let ranking = session.last_results.clone();
+        assert_eq!(ranking.len(), 5);
+        let expected: Vec<_> = ranking.iter()
+            .filter(|r| r.result_type == crate::SearchResultType::DirectMessage
+                && matches!(r.id.as_str(), "shared" | "also"))
+            .map(|r| r.id.clone()).collect();
+        session.execute(r#"refine --participant "silent guest" | refine --conversation "group | room" --sender author --types dm"#)?;
+        assert_eq!(session.last_results.iter().map(|r| &r.id).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+        assert_eq!(session.last_results.len(), 2);
+        assert_eq!(session.next_offset, 1);
+        session.run_more()?;
+        session.run_show(2)?;
+        assert_eq!(session.last_selected, Some(1));
+        assert_eq!(session.history_entries.len(), 1);
+
+        // A membership event from another import must not silently change the
+        // selected room or mutate pages before the user reruns the search.
+        session.storage.store_dm_archive(&DmArchive {
+            conversations: vec![DmConversation { conversation_id: "second".into(), messages: Vec::new() }],
+            groups: [("second".into(), group("silent guest"))].into_iter().collect(),
+        })?;
+        let cached = serde_json::to_value(&session.last_results)?;
+        assert!(session.run_refine("--participant unknown") .unwrap_err().to_string().contains("Archive changed"));
+        assert_eq!(serde_json::to_value(&session.last_results)?, cached);
+        assert_eq!((session.current_offset, session.next_offset, session.last_selected), (1, 2, Some(1)));
+        // Exact sender and room are already present in the cached records.
+        session.run_refine(r#"--sender author --conversation "group | room""#)?;
+        assert_eq!(session.last_results.len(), 2);
+        session.execute(r#"search needle | refine --participant "silent guest""#)?;
+        assert_eq!(session.last_results.len(), 4);
+        assert!(session.last_results.iter().all(|r| r.result_type == crate::SearchResultType::DirectMessage));
+        session.run_refine("--participant unknown")?;
+        assert!(session.last_results.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn invalid_refinement_preserves_cached_results_and_selection() -> Result<()> {
         let mut session = make_stats_test_session(Storage::open_memory()?);
         session.last_results = vec![refinement_result(
@@ -5878,6 +5998,10 @@ mod tests {
         session.last_selected = Some(0);
         for filter in [
             "--types invalid",
+            "--participant 123 --types tweet,dm",
+            "--types all --conversation room",
+            "--sender",
+            "--conversation ''",
             "--since invalid-date",
             "--since 2025-02 --until 2025-01",
             "--replies-only --no-replies",

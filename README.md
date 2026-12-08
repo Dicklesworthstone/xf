@@ -750,6 +750,8 @@ The shell retains the complete final ranking, including matches beyond the first
 
 Use `:participant <id>` to search DMs in every room where an account was a participant, including messages from other people. Use `:sender <id>` to search only messages authored by an exact account and `:conversation <id>` to select one room. Combine these filters in any search mode. For example, `:participant 123` followed by `:sender 456` searches what 456 wrote in rooms that included 123. `list conversations --participant ID` lists matching rooms with their IDs, counts, and archived group names. The prompt displays each active filter. Changing a filter clears the previous selection and pages. Use `:participant all`, `:sender all`, or `:conversation all` to clear that filter independently. An empty selection returns no results even when models are unavailable.
 
+Use `refine --conversation ID`, `refine --sender ID`, or `refine --participant ID` to narrow the current ranking. For example, `search meeting | refine --participant 123 --sender 456` keeps messages written by 456 in rooms that included 123. If the archive has changed since the search, run it again before refining by participant.
+
 Use `context 3` to read the full archived DM conversation or tweet thread for result 3 in chronological order. The `>` marker identifies the selected result. After `show 3`, `context` opens the same conversation or thread. Use `more` to continue paging through the search results.
 
 ### `xf models`
