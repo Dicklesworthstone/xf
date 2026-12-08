@@ -5132,3 +5132,135 @@ fn grok_transcript_export_follows_search_to_one_chronological_chat() {
     assert!(html.contains("firstbody") && html.contains("responsebody"));
     assert!(html.contains("lastbody") && !html.contains("unrelatedbody"));
 }
+
+#[test]
+fn sparse_tweet_archives_preserve_threads_reply_filters_and_vectors() {
+    let tweets = r#"window.YTD.tweets.part0 = [
+        {"tweet":{"id_str":"100","full_text":"parent body","created_at":"Wed Jan 08 11:00:00 +0000 2025"}},
+        {"tweet":{"id_str":"101","full_text":"replyneedle child body","created_at":"Wed Jan 08 12:00:00 +0000 2025",
+            "in_reply_to_status_id_str":"100","in_reply_to_user_id_str":"42","in_reply_to_screen_name":"archived_parent"}}
+    ]"#;
+    let (_archive, path) = create_test_archive(Some(tweets), None, None, None, None);
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let fallback = output.path().join("absent-index");
+    let command = || xf_cmd_with_isolated_models(&db, &index);
+    command()
+        .args([
+            "index",
+            "--only",
+            "tweet",
+            "--sync-embeddings",
+            "--model",
+            "hash-fnv1a-384",
+        ])
+        .arg(path)
+        .assert()
+        .success();
+    let storage = Storage::open(&db).unwrap();
+    let generation = storage.get_embedding_generation("default").unwrap();
+    let vectors = storage.load_all_embeddings().unwrap();
+    assert!(!vectors.is_empty());
+    drop(storage);
+
+    for empty_fields in [false, true] {
+        let mut sparse = serde_json::json!({"tweet":{
+            "id_str":"101", "full_text":"replyneedle child body",
+            "created_at":"Wed Jan 08 12:00:00 +0000 2025"
+        }});
+        if empty_fields {
+            for field in [
+                "in_reply_to_status_id_str",
+                "in_reply_to_user_id_str",
+                "in_reply_to_screen_name",
+            ] {
+                sparse["tweet"][field] = serde_json::json!("");
+            }
+        }
+        let content = format!("window.YTD.tweets.part0 = {}", serde_json::json!([sparse]));
+        let (_delta, delta_path) = create_test_archive(Some(&content), None, None, None, None);
+        command()
+            .args(["index", "--only", "tweet", "--no-embeddings"])
+            .arg(delta_path)
+            .assert()
+            .success();
+        let storage = Storage::open(&db).unwrap();
+        assert_eq!(
+            storage.get_embedding_generation("default").unwrap(),
+            generation
+        );
+        assert_eq!(storage.load_all_embeddings().unwrap(), vectors);
+
+        for (selected, flag) in [("100", "--replies"), ("101", "--thread")] {
+            let transcript = command()
+                .args(["tweet", selected, flag, "--format", "jsonl"])
+                .output()
+                .unwrap();
+            assert!(
+                transcript.status.success(),
+                "{}",
+                String::from_utf8_lossy(&transcript.stderr)
+            );
+            let rows: Vec<xf::model::Tweet> =
+                serde_json::Deserializer::from_slice(&transcript.stdout)
+                    .into_iter()
+                    .collect::<serde_json::Result<_>>()
+                    .unwrap();
+            assert_eq!(
+                rows.iter()
+                    .map(|tweet| tweet.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["100", "101"]
+            );
+        }
+
+        for search_index in [&index, &fallback] {
+            for mode in ["lexical", "semantic", "hybrid"] {
+                for flag in ["--replies-only", "--no-replies"] {
+                    let found = xf_cmd_with_isolated_models(&db, search_index)
+                        .args([
+                            "search",
+                            "replyneedle",
+                            "--types",
+                            "tweet",
+                            "--mode",
+                            mode,
+                            flag,
+                            "--no-daemon",
+                            "--format",
+                            "json",
+                        ])
+                        .output()
+                        .unwrap();
+                    let hits = parse_search_results(&found);
+                    if flag == "--replies-only" {
+                        assert_eq!(hits.len(), 1);
+                        assert_eq!(hits[0].id, "101");
+                        assert_eq!(hits[0].metadata["in_reply_to_status_id"], "100");
+                    } else {
+                        assert!(hits.iter().all(|hit| hit.id != "101"));
+                    }
+                }
+            }
+        }
+
+        let exported = command()
+            .args(["export", "tweets", "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            exported.status.success(),
+            "{}",
+            String::from_utf8_lossy(&exported.stderr)
+        );
+        let rows: Vec<xf::model::Tweet> = serde_json::from_slice(&exported.stdout).unwrap();
+        let reply = rows.iter().find(|tweet| tweet.id == "101").unwrap();
+        assert_eq!(reply.in_reply_to_status_id.as_deref(), Some("100"));
+        assert_eq!(reply.in_reply_to_user_id.as_deref(), Some("42"));
+        assert_eq!(
+            reply.in_reply_to_screen_name.as_deref(),
+            Some("archived_parent")
+        );
+    }
+}

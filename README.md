@@ -514,6 +514,12 @@ searchable across partial exports; real text revisions still invalidate their
 old embeddings. `--force` starts a new archive and does not recover values from
 the cleared database.
 
+Overlapping copies of the same tweet revision also retain known reply parents
+and recipient metadata when a later export omits them. Thread navigation,
+reply filters, and exports keep those relationships. Explicit conflicting
+reply targets remain authoritative, and metadata is only recovered for
+matching tweet revisions.
+
 ```bash
 xf index ~/Downloads/x-archive
 

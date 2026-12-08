@@ -278,7 +278,7 @@ impl ArchiveParser {
         let mut positions = HashMap::<String, usize>::new();
         for tweet in self.parse_tweet_records()? {
             if let Some(&index) = positions.get(&tweet.id) {
-                tweets[index].merge_archived_entities(tweet, None, None);
+                tweets[index].merge_archived_metadata(tweet, None, None);
             } else {
                 positions.insert(tweet.id.clone(), tweets.len());
                 tweets.push(tweet);
@@ -2469,6 +2469,69 @@ mod tests {
         assert_eq!(tweets[0].favorite_count, 42);
         assert_eq!(tweets[0].hashtags, ["archive"]);
         assert_eq!(tweets[1].id, "alias");
+    }
+
+    #[test]
+    fn multipart_tweet_copies_recover_reply_ancestry_without_mixing_conflicting_targets() {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let record = |id| {
+            serde_json::json!({"tweet": {
+                "id_str": id,
+                "created_at": "Fri Jan 10 12:00:00 +0000 2025",
+                "full_text": "An unchanged archived reply"
+            }})
+        };
+        let mut first = vec![record("missing"), record("empty"), record("conflicting")];
+        for field in [
+            "in_reply_to_status_id_str",
+            "in_reply_to_user_id_str",
+            "in_reply_to_screen_name",
+        ] {
+            first[1]["tweet"][field] = serde_json::json!("");
+        }
+        first[2]["tweet"]["in_reply_to_status_id_str"] = serde_json::json!("explicit-parent");
+        write_data_part(&data_dir, "tweets.js", &serde_json::json!(first));
+        let later: Vec<_> = ["missing", "empty", "conflicting"]
+            .into_iter()
+            .map(|id| {
+                let mut value = record(id);
+                value["tweet"]["in_reply_to_status_id_str"] = serde_json::json!("9007199254740995");
+                value["tweet"]["in_reply_to_user_id_str"] = serde_json::json!("9007199254740993");
+                value["tweet"]["in_reply_to_screen_name"] = serde_json::json!("archived_target");
+                value
+            })
+            .collect();
+        write_data_part(&data_dir, "tweets-part1.js", &serde_json::json!(later));
+
+        let tweets = ArchiveParser::new(temp_dir.path()).parse_tweets().unwrap();
+        assert_eq!(tweets.len(), 3);
+        for id in ["missing", "empty"] {
+            let tweet = tweets.iter().find(|tweet| tweet.id == id).unwrap();
+            assert_eq!(
+                tweet.in_reply_to_status_id.as_deref(),
+                Some("9007199254740995")
+            );
+            assert_eq!(
+                tweet.in_reply_to_user_id.as_deref(),
+                Some("9007199254740993")
+            );
+            assert_eq!(
+                tweet.in_reply_to_screen_name.as_deref(),
+                Some("archived_target")
+            );
+        }
+        let conflicting = tweets
+            .iter()
+            .find(|tweet| tweet.id == "conflicting")
+            .unwrap();
+        assert_eq!(
+            conflicting.in_reply_to_status_id.as_deref(),
+            Some("explicit-parent")
+        );
+        assert!(conflicting.in_reply_to_user_id.is_none());
+        assert!(conflicting.in_reply_to_screen_name.is_none());
     }
 
     #[test]

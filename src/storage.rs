@@ -1775,11 +1775,11 @@ impl Storage {
         Ok(restored)
     }
 
-    /// Merge evidence from overlapping copies before reconciling Note bodies.
+    /// Merge metadata from overlapping copies before reconciling Note bodies.
     /// Return the same enriched status records that the incremental indexer should use.
     pub fn store_tweet_archive(&mut self, archive: &mut TweetArchive) -> Result<usize> {
         let tx = self.conn.savepoint()?;
-        let mut recovered = Self::recover_archived_tweet_entities(&tx, archive)?;
+        let mut recovered = Self::recover_archived_tweet_metadata(&tx, archive)?;
         for (index, tweet) in &mut recovered {
             std::mem::swap(&mut archive.tweets[*index], tweet);
         }
@@ -1792,7 +1792,7 @@ impl Storage {
         result
     }
 
-    fn recover_archived_tweet_entities(
+    fn recover_archived_tweet_metadata(
         tx: &Connection,
         archive: &TweetArchive,
     ) -> Result<Vec<(usize, Tweet)>> {
@@ -1814,7 +1814,9 @@ impl Storage {
                  FROM tweets t LEFT JOIN archive_note_sources s ON s.tweet_id = t.id
                  WHERE t.id IN ({placeholders}) AND (
                      length(t.hashtags_json) > 2 OR length(t.mentions_json) > 2 OR
-                     length(t.urls_json) > 2 OR length(t.media_json) > 2)"
+                     length(t.urls_json) > 2 OR length(t.media_json) > 2 OR
+                     length(t.in_reply_to_status_id) > 0 OR length(t.in_reply_to_user_id) > 0 OR
+                     length(t.in_reply_to_screen_name) > 0)"
             );
             let positions: HashMap<_, _> = tweets
                 .iter()
@@ -1829,7 +1831,7 @@ impl Storage {
                 let existing_preview: Option<String> = row.get(15)?;
                 let preview = archive.original_previews.get(&index).map(String::as_str);
                 let mut enriched = archive.tweets[index].clone();
-                if enriched.merge_archived_entities(other, preview, existing_preview.as_deref()) {
+                if enriched.merge_archived_metadata(other, preview, existing_preview.as_deref()) {
                     recovered.push((index, enriched));
                 }
             }
@@ -6298,6 +6300,8 @@ mod tests {
             .iter()
             .map(|slot| storage.get_embedding_generation(slot))
             .collect::<Result<Vec<_>>>()?;
+        let source_generation =
+            Storage::embedding_source_id(&storage.ensure_lexical_generation()?).to_owned();
 
         // Missing and empty archive fields both mean that this export lacks
         // the value; neither is affirmative evidence to discard older text.
@@ -6310,6 +6314,10 @@ mod tests {
             assert_eq!(storage.store_like_archive(&mut incoming)?, 1);
             assert_eq!(incoming[0].full_text, original.full_text);
             assert_eq!(incoming[0].expanded_url, original.expanded_url);
+            assert_eq!(
+                Storage::embedding_source_id(&storage.ensure_lexical_generation()?),
+                source_generation.as_str()
+            );
             let found = storage.search_likes("retainedneedle", 10)?;
             assert_eq!(found.len(), 1);
             assert_eq!(found[0].expanded_url, original.expanded_url);
@@ -7604,12 +7612,91 @@ mod tests {
     }
 
     #[test]
+    fn sparse_tweet_archives_preserve_reply_ancestry_and_vector_generations() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut reply = create_test_tweet("reply", "replyancestrymarker");
+        reply.in_reply_to_status_id = Some("parent".into());
+        reply.in_reply_to_user_id = Some("9007199254740993".into());
+        reply.in_reply_to_screen_name = Some("archived_target".into());
+        let mut parent = create_test_tweet("parent", "Parent tweet");
+        parent.created_at = reply.created_at - Duration::seconds(1);
+        let mut original = TweetArchive {
+            tweets: vec![parent, reply.clone()],
+            ..Default::default()
+        };
+        storage.store_tweet_archive(&mut original)?;
+        let slots = ["default", "fast", "quality"];
+        for slot in slots {
+            storage.store_embedding_with_model(&reply.id, "tweet", &[1.0, 0.0], None, slot)?;
+        }
+        let generations = slots
+            .iter()
+            .map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<Vec<_>>>()?;
+
+        // These records have no entities: reply metadata alone must make the
+        // prior copy eligible for recovery during a later partial import.
+        for missing in [None, Some("")] {
+            let mut incoming = reply.clone();
+            incoming.in_reply_to_status_id = missing.map(str::to_owned);
+            incoming.in_reply_to_user_id = missing.map(str::to_owned);
+            incoming.in_reply_to_screen_name = missing.map(str::to_owned);
+            let mut archive = TweetArchive {
+                tweets: vec![incoming],
+                ..Default::default()
+            };
+            storage.store_tweet_archive(&mut archive)?;
+            for tweet in [&archive.tweets[0], &storage.get_tweet("reply")?.unwrap()] {
+                assert_eq!(tweet.in_reply_to_status_id, reply.in_reply_to_status_id);
+                assert_eq!(tweet.in_reply_to_user_id, reply.in_reply_to_user_id);
+                assert_eq!(tweet.in_reply_to_screen_name, reply.in_reply_to_screen_name);
+            }
+            let thread = storage.get_tweet_thread("reply")?;
+            assert_eq!(
+                thread
+                    .iter()
+                    .map(|tweet| tweet.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["parent", "reply"]
+            );
+            let replies = storage.get_tweet_replies("parent")?;
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0].id, "reply");
+            let results = storage.search_fts("replyancestrymarker", None, 10)?;
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].metadata["in_reply_to_status_id"], "parent");
+            for (slot, generation) in slots.iter().zip(&generations) {
+                assert_eq!(storage.embedding_count_for_model(slot)?, 1);
+                assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+            }
+        }
+
+        // Raw record replacement remains available to explicit callers.
+        reply.in_reply_to_status_id = None;
+        reply.in_reply_to_user_id = None;
+        reply.in_reply_to_screen_name = None;
+        storage.store_tweets(&[reply])?;
+        assert!(
+            storage
+                .get_tweet("reply")?
+                .unwrap()
+                .in_reply_to_status_id
+                .is_none()
+        );
+        assert!(storage.get_tweet_replies("parent")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn sparse_status_reimports_keep_entities_and_reconcile_note_links() -> Result<()> {
         use crate::model::{NoteTweet, TweetMedia, TweetUrl};
 
         let mut storage = Storage::open_memory()?;
         let original = create_test_tweet("overlapping-status", "Read https://t.co/X…");
         let mut rich = original.clone();
+        rich.in_reply_to_status_id = Some("parent".into());
+        rich.in_reply_to_user_id = Some("target-user".into());
+        rich.in_reply_to_screen_name = Some("archived_target".into());
         rich.urls = vec![TweetUrl {
             url: "https://t.co/X".into(),
             expanded_url: Some("https://example.org/post".into()),
@@ -7644,6 +7731,9 @@ mod tests {
         assert!(storage.store_tweet_archive(&mut sparse).is_err());
         assert!(sparse.tweets[0].urls.is_empty());
         assert!(sparse.tweets[0].media.is_empty());
+        assert!(sparse.tweets[0].in_reply_to_status_id.is_none());
+        assert!(sparse.tweets[0].in_reply_to_user_id.is_none());
+        assert!(sparse.tweets[0].in_reply_to_screen_name.is_none());
         storage.conn.execute_batch("DROP TRIGGER reject_sparse")?;
         storage.store_tweet_archive(&mut sparse)?;
         for tweet in [
@@ -7652,6 +7742,12 @@ mod tests {
         ] {
             assert_eq!(tweet.full_text, body);
             assert_eq!(tweet.urls.len(), 1);
+            assert_eq!(tweet.in_reply_to_status_id.as_deref(), Some("parent"));
+            assert_eq!(tweet.in_reply_to_user_id.as_deref(), Some("target-user"));
+            assert_eq!(
+                tweet.in_reply_to_screen_name.as_deref(),
+                Some("archived_target")
+            );
             assert_eq!(
                 tweet.media[0].local_path.as_deref(),
                 Some("data/tweets_media/overlapping-status-pic.jpg")
@@ -7673,6 +7769,9 @@ mod tests {
         storage.store_tweet_archive(&mut edited)?;
         let saved = storage.get_tweet(&edited.tweets[0].id)?.unwrap();
         assert!(saved.media.is_empty() && saved.urls.is_empty());
+        assert!(saved.in_reply_to_status_id.is_none());
+        assert!(saved.in_reply_to_user_id.is_none());
+        assert!(saved.in_reply_to_screen_name.is_none());
         Ok(())
     }
 

@@ -35,9 +35,9 @@ impl Tweet {
         tweet_searchable_text(&self.full_text, &self.media)
     }
 
-    /// Enrich entities only when both exports describe the same revision. A
+    /// Enrich metadata only when both exports describe the same revision. A
     /// restored Note may have a different full body but the same saved preview.
-    pub(crate) fn merge_archived_entities(
+    pub(crate) fn merge_archived_metadata(
         &mut self,
         other: Self,
         preview: Option<&str>,
@@ -52,7 +52,36 @@ impl Tweet {
             return false;
         }
 
-        let mut changed = merge_urls(&mut self.urls, other.urls);
+        // A partial export can omit the immutable reply target. Preserve it
+        // only when the supplied status and user IDs agree: otherwise borrowing
+        // even a screen name could attach another target's identity to this reply.
+        let conflicting_reply = [
+            (
+                self.in_reply_to_status_id.as_deref(),
+                other.in_reply_to_status_id.as_deref(),
+            ),
+            (
+                self.in_reply_to_user_id.as_deref(),
+                other.in_reply_to_user_id.as_deref(),
+            ),
+        ]
+        .into_iter()
+        .any(|(incoming, stored)| {
+            incoming
+                .filter(|id| !id.is_empty())
+                .zip(stored.filter(|id| !id.is_empty()))
+                .is_some_and(|(incoming, stored)| incoming != stored)
+        });
+        let mut changed = false;
+        if !conflicting_reply {
+            changed |= fill_missing(&mut self.in_reply_to_status_id, other.in_reply_to_status_id);
+            changed |= fill_missing(&mut self.in_reply_to_user_id, other.in_reply_to_user_id);
+            changed |= fill_missing(
+                &mut self.in_reply_to_screen_name,
+                other.in_reply_to_screen_name,
+            );
+        }
+        changed |= merge_urls(&mut self.urls, other.urls);
         for tag in other.hashtags {
             if !self
                 .hashtags
@@ -453,6 +482,126 @@ impl std::fmt::Display for SearchResultType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn archived_reply() -> Tweet {
+        Tweet {
+            id: "reply".into(),
+            created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            full_text: "An archived reply".into(),
+            source: None,
+            favorite_count: 0,
+            retweet_count: 0,
+            lang: None,
+            in_reply_to_status_id: Some("9007199254740995".into()),
+            in_reply_to_user_id: Some("9007199254740993".into()),
+            in_reply_to_screen_name: Some("original_handle".into()),
+            is_retweet: false,
+            hashtags: Vec::new(),
+            user_mentions: Vec::new(),
+            urls: Vec::new(),
+            media: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn archived_reply_metadata_fills_sparse_fields_without_replacing_known_values() {
+        let original = archived_reply();
+        for sparse in [None, Some("")] {
+            let mut incoming = original.clone();
+            incoming.in_reply_to_status_id = sparse.map(str::to_owned);
+            incoming.in_reply_to_user_id = sparse.map(str::to_owned);
+            incoming.in_reply_to_screen_name = sparse.map(str::to_owned);
+            assert!(incoming.merge_archived_metadata(original.clone(), None, None));
+            assert_eq!(
+                incoming.in_reply_to_status_id,
+                original.in_reply_to_status_id
+            );
+            assert_eq!(incoming.in_reply_to_user_id, original.in_reply_to_user_id);
+            assert_eq!(
+                incoming.in_reply_to_screen_name,
+                original.in_reply_to_screen_name
+            );
+            assert!(!incoming.merge_archived_metadata(original.clone(), None, None));
+        }
+
+        // A changed handle need not mean a different account. Keep the supplied
+        // label while recovering the stable account ID for the same parent.
+        let mut renamed = original.clone();
+        renamed.in_reply_to_user_id = None;
+        renamed.in_reply_to_screen_name = Some("current_handle".into());
+        assert!(renamed.merge_archived_metadata(original.clone(), None, None));
+        assert_eq!(renamed.in_reply_to_user_id, original.in_reply_to_user_id);
+        assert_eq!(
+            renamed.in_reply_to_screen_name.as_deref(),
+            Some("current_handle")
+        );
+    }
+
+    #[test]
+    fn archived_reply_metadata_never_combines_conflicting_target_ids() {
+        let original = archived_reply();
+        for (parent, user) in [
+            (Some("different-parent"), None),
+            (None, Some("different-user")),
+            (Some("9007199254740995"), Some("different-user")),
+            (Some("different-parent"), Some("9007199254740993")),
+        ] {
+            let mut incoming = original.clone();
+            incoming.in_reply_to_status_id = parent.map(str::to_owned);
+            incoming.in_reply_to_user_id = user.map(str::to_owned);
+            incoming.in_reply_to_screen_name = None;
+            assert!(!incoming.merge_archived_metadata(original.clone(), None, None));
+            assert_eq!(incoming.in_reply_to_status_id.as_deref(), parent);
+            assert_eq!(incoming.in_reply_to_user_id.as_deref(), user);
+            assert!(incoming.in_reply_to_screen_name.is_none());
+        }
+    }
+
+    #[test]
+    fn archived_reply_metadata_requires_the_same_status_revision() {
+        let original = archived_reply();
+        for revision in 0..4 {
+            let mut incoming = original.clone();
+            incoming.in_reply_to_status_id = None;
+            incoming.in_reply_to_user_id = None;
+            incoming.in_reply_to_screen_name = None;
+            match revision {
+                0 => incoming.id = "different-status".into(),
+                1 => incoming.created_at += chrono::Duration::seconds(1),
+                2 => incoming.full_text = "A different revision".into(),
+                _ => incoming.is_retweet = true,
+            }
+            assert!(!incoming.merge_archived_metadata(original.clone(), None, None));
+            assert!(incoming.in_reply_to_status_id.is_none());
+            assert!(incoming.in_reply_to_user_id.is_none());
+            assert!(incoming.in_reply_to_screen_name.is_none());
+        }
+    }
+
+    #[test]
+    fn archived_reply_metadata_matches_a_restored_note_to_its_saved_preview() {
+        let mut original = archived_reply();
+        original.full_text = "A saved preview…".into();
+        let mut incoming = original.clone();
+        incoming.full_text = "A saved preview with its complete Note continuation".into();
+        incoming.in_reply_to_status_id = None;
+        incoming.in_reply_to_user_id = None;
+        incoming.in_reply_to_screen_name = None;
+        assert!(incoming.merge_archived_metadata(
+            original.clone(),
+            Some(&original.full_text),
+            None,
+        ));
+        assert_eq!(
+            incoming.in_reply_to_status_id,
+            original.in_reply_to_status_id
+        );
+        assert_eq!(incoming.in_reply_to_user_id, original.in_reply_to_user_id);
+        assert_eq!(
+            incoming.in_reply_to_screen_name,
+            original.in_reply_to_screen_name
+        );
+    }
 
     #[test]
     fn tweet_descriptions_preserve_source_bytes_and_ignore_blank_metadata() {
