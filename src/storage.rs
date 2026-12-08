@@ -49,8 +49,7 @@ fn parse_rfc3339_opt(value: Option<String>) -> Option<DateTime<Utc>> {
 }
 
 /// A text predicate after evaluating `type:` clauses for one FTS table.
-/// Complements are kept while combining nested clauses, then must have a
-/// positive text term before they can be executed by FTS5.
+/// A complemented expression excludes the FTS matches from the typed source table.
 enum FtsQuery {
     All,
     Empty,
@@ -3156,13 +3155,6 @@ impl Storage {
         );
         let prepare = |kind| {
             prepare_fts_query(&ast, kind, false)
-                .and_then(|query| {
-                    anyhow::ensure!(
-                        !matches!(query, FtsQuery::Text { excluded: true, .. }),
-                        "Exclusions need a positive text term in SQLite fallback"
-                    );
-                    Ok(query)
-                })
                 .context("SQLite fallback cannot execute this query; run 'xf doctor --fix' to restore the Tantivy index")
         };
         // Validate every branch before querying any collection.
@@ -3178,6 +3170,16 @@ impl Storage {
             let tweets = match tweet_query {
                 FtsQuery::All => self.get_all_tweets(Some(limit))?,
                 FtsQuery::Empty => Vec::new(),
+                FtsQuery::Text { expression, excluded: true } => self.collect_query(
+                    "SELECT id, created_at, full_text, source, favorite_count, retweet_count,
+                            lang, in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
+                            is_retweet, hashtags_json, mentions_json, urls_json, media_json
+                     FROM tweets
+                     WHERE id NOT IN (
+                         SELECT tweet_id FROM fts_tweets WHERE full_text MATCH ?1 AND tweet_id IS NOT NULL
+                     ) ORDER BY created_at DESC, id LIMIT ?2",
+                    params![expression, limit_to_i64(limit)],
+                )?,
                 FtsQuery::Text { expression, .. } => self.search_tweets(&expression, limit)?,
             };
             for (rank, tweet) in tweets.into_iter().enumerate() {
@@ -3213,6 +3215,13 @@ impl Storage {
             let likes = match like_query {
                 FtsQuery::All => self.collect_records::<Like>("SELECT tweet_id, full_text, expanded_url FROM likes WHERE full_text <> '' LIMIT ?", Some(limit))?,
                 FtsQuery::Empty => Vec::new(),
+                FtsQuery::Text { expression, excluded: true } => self.collect_query(
+                    "SELECT tweet_id, full_text, expanded_url FROM likes
+                     WHERE full_text <> '' AND tweet_id NOT IN (
+                         SELECT tweet_id FROM fts_likes WHERE full_text MATCH ?1 AND tweet_id IS NOT NULL
+                     ) ORDER BY tweet_id LIMIT ?2",
+                    params![expression, limit_to_i64(limit)],
+                )?,
                 FtsQuery::Text { expression, .. } => self.search_likes(&expression, limit)?,
             };
             for (rank, like) in likes.into_iter().enumerate() {
@@ -3258,6 +3267,14 @@ impl Storage {
                     rows.collect::<rusqlite::Result<Vec<_>>>()?
                 }
                 FtsQuery::Empty => Vec::new(),
+                FtsQuery::Text { expression, excluded: true } => self.collect_query(
+                    "SELECT id, conversation_id, sender_id, recipient_id, text, created_at, urls_json, media_urls_json
+                     FROM direct_messages WHERE (?2 IS NULL OR conversation_id = ?2)
+                       AND (?3 IS NULL OR sender_id = ?3) AND id NOT IN (
+                           SELECT dm_id FROM fts_dms WHERE text MATCH ?1 AND dm_id IS NOT NULL
+                       ) ORDER BY created_at DESC, id LIMIT ?4",
+                    params![expression, conversation_id, sender_id, limit_to_i64(limit)],
+                )?,
                 FtsQuery::Text { expression, .. } => {
                     self.search_ranked_dms(&expression, conversation_id, sender_id, limit)?
                 }
@@ -3284,6 +3301,13 @@ impl Storage {
             let grok_msgs = match grok_query {
                 FtsQuery::All => self.get_all_grok_messages(Some(limit))?,
                 FtsQuery::Empty => Vec::new(),
+                FtsQuery::Text { expression, excluded: true } => self.collect_query(
+                    "SELECT chat_id, message, sender, created_at, grok_mode FROM grok_messages
+                     WHERE id NOT IN (
+                         SELECT CAST(grok_id AS INTEGER) FROM fts_grok WHERE message MATCH ?1 AND grok_id IS NOT NULL
+                     ) ORDER BY created_at DESC, id LIMIT ?2",
+                    params![expression, limit_to_i64(limit)],
+                )?,
                 FtsQuery::Text { expression, .. } => self.search_grok(&expression, limit)?,
             };
             for (rank, msg) in grok_msgs.into_iter().enumerate() {
@@ -3318,6 +3342,13 @@ impl Storage {
                     Some(limit),
                 )?,
                 FtsQuery::Empty => Vec::new(),
+                FtsQuery::Text { expression, excluded: true } => self.collect_query(
+                    "SELECT tweet_id, full_text FROM bookmarks
+                     WHERE full_text <> '' AND tweet_id NOT IN (
+                         SELECT tweet_id FROM fts_bookmarks WHERE full_text MATCH ?1 AND tweet_id IS NOT NULL
+                     ) ORDER BY tweet_id LIMIT ?2",
+                    params![expression, limit_to_i64(limit)],
+                )?,
                 FtsQuery::Text { expression, .. } => self.search_bookmarks(&expression, limit)?,
             };
             for (rank, bm) in bookmarks.into_iter().enumerate() {
@@ -8729,6 +8760,11 @@ mod tests {
             ("rusta*", 5),
             ("\"async run\"*", 5),
             ("text:\"async run\"*", 5),
+            ("* NOT rust", 15),
+            ("type:tweet NOT rust", 3),
+            ("(type:tweet OR type:dm) NOT (rust OR python)", 4),
+            ("type:tweet OR (* NOT python)", 22),
+            ("(* NOT rust) OR (* NOT python)", 25),
             ("type:tweet AND text:rust", 3),
             ("(type:tweet OR type:dm) AND rust", 6),
             ("type:tweet OR python", 14),
@@ -8785,8 +8821,6 @@ mod tests {
             "created_at:[0 TO 100]",
             "rust^2",
             "\"rust python\"~3",
-            "type:tweet NOT rust",
-            "* NOT rust",
             "ru*st",
             "* OR unknown:rust",
             "text:rusta*",
@@ -8830,9 +8864,11 @@ mod tests {
                 .unwrap();
         }
         for (kind, expected) in [(DocType::Like, "03"), (DocType::Bookmark, "bm_03")] {
-            let results = storage.search_fts("", Some(&[kind]), 1).unwrap();
-            assert_eq!(results.len(), 1);
-            assert_eq!(results[0].id, expected);
+            for query in ["", "* NOT excluded"] {
+                let results = storage.search_fts(query, Some(&[kind]), 1).unwrap();
+                assert_eq!(results.len(), 1);
+                assert_eq!(results[0].id, expected);
+            }
         }
         assert_eq!(storage.get_all_likes(None).unwrap().len(), 3);
         assert_eq!(storage.get_all_bookmarks(None).unwrap().len(), 3);
@@ -8858,6 +8894,11 @@ mod tests {
                 messages: vec![strong],
             },
         ])?;
+        let complement = storage.search_filtered_dms_fts(
+            "type:dm NOT unrelated", Some(room), Some("user1"), 1,
+        )?;
+        assert_eq!(complement.len(), 1);
+        assert_eq!(complement[0].id, "match");
         assert_eq!(
             storage.conversation_message_ids(room)?,
             HashSet::from(["match".to_owned(), "latest".to_owned()])

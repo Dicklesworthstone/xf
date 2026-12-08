@@ -61,9 +61,16 @@ impl Storage {
         query: &str,
         limit: Option<usize>,
     ) -> Result<Vec<R>> {
-        let limit = limit.map_or(-1, super::limit_to_i64);
+        self.collect_query(query, [limit.map_or(-1, super::limit_to_i64)])
+    }
+
+    pub(super) fn collect_query<R: ArchiveRecord>(
+        &self,
+        query: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<R>> {
         let mut stmt = self.conn.prepare_cached(query)?;
-        let rows = stmt.query_map([limit], R::read)?;
+        let rows = stmt.query_map(params, R::read)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
