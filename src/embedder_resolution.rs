@@ -36,7 +36,7 @@ use crate::model_registry::{
 };
 use crate::storage::{EMBEDDING_PIPELINE_REVISION, Storage};
 use anyhow::Context as _;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// A usable quality tier can recover from a missing or failed fast inference
@@ -48,6 +48,22 @@ pub fn can_retry_with_quality(error: &anyhow::Error, require_daemon: bool) -> bo
         error.downcast_ref::<EmbedderError>(),
         Some(EmbedderError::Unavailable(_) | EmbedderError::EmbeddingFailed(_))
     )
+}
+
+/// Successful embeddings shared by the sources of one federated search.
+#[derive(Default)]
+pub struct QueryVectorCache {
+    vectors: parking_lot::Mutex<HashMap<QueryVectorKey, Vec<f32>>>,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct QueryVectorKey {
+    model: String,
+    dimensions: Option<usize>,
+    cache_dir: Option<std::path::PathBuf>,
+    query: String,
+    prefer_daemon: bool,
+    require_daemon: bool,
 }
 
 /// Inference for a resolved query model. Local weights are loaded on demand and
@@ -71,6 +87,40 @@ impl QueryInference {
             && self.config.dimensions == config.dimensions
             && self.config.cache_dir == config.cache_dir
             && self.config.show_progress == config.show_progress
+    }
+
+    /// Reuse a successful embedding across archives with the same query model.
+    /// A miss runs inference without holding the cache lock. An unfinished
+    /// optional-quality worker therefore cannot stall another source's deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying inference error on a miss. Errors are never cached.
+    pub fn embed_with_cache(
+        &mut self,
+        text: &str,
+        prefer_daemon: bool,
+        require_daemon: bool,
+        cache: Option<&QueryVectorCache>,
+    ) -> anyhow::Result<Vec<f32>> {
+        let Some(cache) = cache else {
+            return self.embed(text, prefer_daemon, require_daemon);
+        };
+        let key = QueryVectorKey {
+            model: ModelRegistry::canonical_name(&self.config.model)
+                .unwrap_or(&self.config.model)
+                .to_owned(),
+            dimensions: self.config.dimensions,
+            cache_dir: self.config.cache_dir.clone(),
+            query: text.to_owned(),
+            prefer_daemon,
+            require_daemon,
+        };
+        if let Some(vector) = cache.vectors.lock().get(&key).cloned() {
+            return Ok(vector);
+        }
+        let vector = self.embed(text, prefer_daemon, require_daemon)?;
+        Ok(cache.vectors.lock().entry(key).or_insert(vector).clone())
     }
 
     /// Embed a single canonical query, optionally using the model daemon.
@@ -175,6 +225,7 @@ pub struct QualityQuery {
 #[derive(Default)]
 pub struct QualityQueryCache {
     resources: Option<QualityResources>,
+    query_vectors: Option<Arc<QueryVectorCache>>,
 }
 
 struct QualityResources {
@@ -193,7 +244,23 @@ impl QualityQuery {
     /// Returns an error if the slot changes, its index or model is unavailable,
     /// or inference cannot produce a valid query vector.
     pub fn run(self) -> anyhow::Result<Vec<crate::vector::VectorSearchResult>> {
-        self.run_with_cache(&mut QualityQueryCache::default())
+        self.run_with_query_vectors(None)
+    }
+
+    /// Run one archive's quality phase with shared successful query vectors.
+    /// Its vector index, generation checks and candidate scores stay source-specific.
+    ///
+    /// # Errors
+    ///
+    /// Returns errors under the same conditions as [`Self::run`].
+    pub fn run_with_query_vectors(
+        self,
+        vectors: Option<Arc<QueryVectorCache>>,
+    ) -> anyhow::Result<Vec<crate::vector::VectorSearchResult>> {
+        self.run_with_cache(&mut QualityQueryCache {
+            resources: None,
+            query_vectors: vectors,
+        })
     }
 
     /// Retrieve quality hits while reusing the exact slot's index and query
@@ -287,10 +354,12 @@ impl QualityQuery {
         if resources.index.is_empty() || self.query.is_empty() {
             return Ok(Vec::new());
         }
-        let query =
-            resources
-                .inference
-                .embed(&self.query, self.prefer_daemon, self.require_daemon)?;
+        let query = resources.inference.embed_with_cache(
+            &self.query,
+            self.prefer_daemon,
+            self.require_daemon,
+            cache.query_vectors.as_deref(),
+        )?;
         self.ensure_current(storage)?;
         Ok(resources.index.search_top_k_in_ids(
             &query,
@@ -707,6 +776,27 @@ fn resolve_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_query_vectors_cache_only_success_and_separate_inference_policies() -> anyhow::Result<()> {
+        let shared = QueryVectorCache::default();
+        let mut config = EmbedderConfig::new("hash");
+        config.dimensions = Some(16);
+        let mut inference = QueryInference::new(config);
+        inference.local = Some(Box::new(HashEmbedder::new(8)));
+        assert!(inference.embed_with_cache("query", false, false, Some(&shared)).is_err());
+
+        inference.local = None;
+        let expected = inference.embed_with_cache("query", false, false, Some(&shared))?;
+        inference.config.model = "fnv1a".into();
+        inference.local = Some(Box::new(HashEmbedder::new(8)));
+        assert_eq!(inference.embed_with_cache("query", false, false, Some(&shared))?, expected);
+        assert!(inference.embed_with_cache("different", false, false, Some(&shared)).is_err());
+        assert!(inference.embed_with_cache("query", true, false, Some(&shared)).is_err());
+        inference.config.cache_dir = Some("another-cache".into());
+        assert!(inference.embed_with_cache("query", false, false, Some(&shared)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn local_query_inference_uses_the_models_query_instruction_once() -> anyhow::Result<()> {

@@ -1231,6 +1231,57 @@ mod search_inference {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn federated_search_embeds_once_per_distinct_model_width() -> anyhow::Result<()> {
+        let daemon = DaemonProcess::spawn().await?;
+        let mut status = DaemonClient::with_socket_path(daemon.socket_path.clone());
+        let mut sources = Vec::new();
+        for (model, width) in [("hash", 128), ("fnv1a", 128), ("hash", 256)] {
+            let dir = fixture("fast", model, width)?;
+            let storage = Storage::open(dir.path().join("archive.db"))?;
+            let mut vector = vec![0.0; width];
+            vector[0] = 1.0;
+            storage.store_embedding_with_model("42", "like", &vector, None, "quality")?;
+            storage.set_embedding_model("quality", model)?;
+            sources.push(dir);
+        }
+
+        for (i, mode) in ["semantic", "hybrid", "two-tier"].into_iter().enumerate() {
+            let mut command = archive_command(&sources[0]);
+            command
+                .env("XF_DAEMON_SOCKET", &daemon.socket_path)
+                .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "10000")
+                .args(["search-all", "needle", "--mode", mode, "--daemon", "--format", "json"]);
+            for dir in &sources {
+                command
+                    .arg("--source")
+                    .arg(dir.path().join("archive.db"))
+                    .arg(dir.path().join("index"));
+            }
+            let output = command.output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(rows.len(), 3, "{mode}");
+            let matched_sources: std::collections::HashSet<_> = rows
+                .iter()
+                .map(|row| row["source"]["database"].as_str().unwrap())
+                .collect();
+            assert_eq!(matched_sources.len(), 3, "{mode}");
+            let info = status.status().await?;
+            let model = info
+                .models
+                .iter()
+                .find(|m| m.name == "hash-fnv1a-384")
+                .unwrap();
+            assert_eq!(model.requests_served, 2 * (u64::try_from(i)? + 1), "{mode}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn forced_daemon_search_rejects_invalid_query_vectors() -> anyhow::Result<()> {
         for (vectors, expected_error) in [

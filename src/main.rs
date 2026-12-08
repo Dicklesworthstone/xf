@@ -30,7 +30,7 @@ use xf::cli;
 use xf::config::Config;
 use xf::date_parser;
 use xf::embedder::Embedder;
-use xf::embedder_resolution::{QualityQuery, QueryInference};
+use xf::embedder_resolution::{QualityQuery, QueryInference, QueryVectorCache};
 use xf::hybrid::{self, SearchMode};
 use xf::model_registry::{EmbedderConfig, ModelRegistry};
 use xf::output::{
@@ -1859,6 +1859,7 @@ struct SearchTarget {
     limit: usize,
     single_archive: bool,
     dates: Option<SearchDates>,
+    query_vectors: Option<Arc<QueryVectorCache>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1940,7 +1941,7 @@ fn collect_search_page(
     target: SearchTarget,
     mut config: Config,
 ) -> Result<SearchPage> {
-    let SearchTarget { db_path, index_path, offset, limit: effective_limit, single_archive, dates } = target;
+    let SearchTarget { db_path, index_path, offset, limit: effective_limit, single_archive, dates, query_vectors } = target;
     let cache = VectorIndexCache::new();
 
     // Determine effective search mode and blend factor from CLI flags
@@ -2203,10 +2204,11 @@ fn collect_search_page(
     };
 
     let embed_query = |model: EmbedderConfig, text: &str| -> Result<Vec<f32>> {
-        QueryInference::new(model).embed(
+        QueryInference::new(model).embed_with_cache(
             text,
             !args.no_daemon && config.semantic.daemon,
             args.daemon,
+            query_vectors.as_deref(),
         )
     };
 
@@ -2648,9 +2650,10 @@ fn collect_search_page(
                         }
                     };
                     let mut initial_shown = false;
+                    let quality_vectors = query_vectors.clone();
                     let quality_result = QualityRefiner::default().refine(
                         policy,
-                        move || quality_query.run(),
+                        move || quality_query.run_with_query_vectors(quality_vectors),
                         || {
                             // Validate before publishing either phase. A worker
                             // never owns stdout or a mutable result snapshot.
@@ -2817,6 +2820,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         limit: search_limit(args, &config),
         single_archive: true,
         dates: None,
+        query_vectors: None,
     };
     let SearchPage { results, contexts, elapsed: search_elapsed, refinement_note, .. } =
         collect_search_page(cli, args, output, target, config.clone())?;
