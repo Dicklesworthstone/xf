@@ -445,7 +445,7 @@ pub struct ExportArgs {
     /// What to export
     pub what: ExportTarget,
 
-    /// Export messages from this exact DM conversation, oldest first
+    /// Export messages from this exact DM conversation or Grok chat, oldest first
     #[arg(long, value_name = "ID")]
     pub conversation: Option<String>,
 

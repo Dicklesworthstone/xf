@@ -598,7 +598,7 @@ fn commands() -> Vec<CommandDoc> {
                 FlagDoc {
                     name: "--conversation".into(),
                     short: None,
-                    description: "Export messages for one exact conversation ID, oldest first (dms only)".into(),
+                    description: "Export messages for one exact DM conversation ID or Grok chat_id, oldest first (dms or grok)".into(),
                     default: None,
                     required: false,
                 },

@@ -683,21 +683,23 @@ xf list account --format json
 
 Export indexed records (`tweets`, `likes`, `dms`, `conversations`, `bookmarks`, `grok`, `followers`, `following`, `blocks`, `mutes`) in `json`, `jsonl`, `csv`, or `toon`. JSON, JSONL and CSV stream from a single SQLite snapshot. Use `xf export all --format jsonl` for a combined stream with a type on each record. File output replaces an existing export after the complete archive has been written.
 
-Use `conversations` to export group names, observed participants, message counts, and first and last message dates. Groups with only membership or rename events appear here with zero messages. Combined exports include these summaries alongside individual DMs, joined by `conversation_id`. To export one transcript, pass its ID to `export dms --conversation`. The transcript starts at the oldest message and includes up to `--limit N` messages when specified.
+Use `conversations` to export group names, observed participants, message counts, and first and last message dates. Groups with only membership or rename events appear here with zero messages. Combined exports include these summaries alongside individual DMs, joined by `conversation_id`. To export one transcript, use `export dms --conversation <conversation_id>` or `export grok --conversation <chat_id>`. The transcript starts at the oldest message and includes up to `--limit N` messages when specified. Grok exports retain the full timestamps, sender roles, and mode for every selected message; `chat_id` is available in Grok search results under `metadata`.
 
 ```bash
 xf export tweets --format jsonl -o tweets.jsonl
 xf export bookmarks --format toon
 xf export conversations --format jsonl -o conversations.jsonl
 xf export dms --conversation 123-456 --format jsonl -o transcript.jsonl
+xf export grok --conversation chat-123 --format jsonl -o grok-transcript.jsonl
 xf export likes --format csv -o likes.csv
 ```
 
-Use `--report html` for a self-contained report you can open offline, or `--report markdown` for a readable text copy. Reports support the same collections, limits, and chronological DM transcripts as data exports.
+Use `--report html` for a self-contained report you can open offline, or `--report markdown` for a readable text copy. Reports support the same collections, limits, and chronological DM and Grok transcripts as data exports.
 
 ```bash
 xf export all --report html -o archive.html
 xf export dms --conversation 123-456 --report markdown -o transcript.md
+xf export grok --conversation chat-123 --report html -o grok-transcript.html
 ```
 
 ### `xf doctor`

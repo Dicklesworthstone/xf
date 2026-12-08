@@ -69,8 +69,8 @@ impl<'a> Export<'a> {
         conversation: Option<&'a str>,
     ) -> Result<Self> {
         anyhow::ensure!(
-            conversation.is_none() || matches!(target, ExportTarget::Dms),
-            "--conversation can only be used with 'export dms'"
+            conversation.is_none() || matches!(target, ExportTarget::Dms | ExportTarget::Grok),
+            "--conversation can only be used with 'export dms' or 'export grok'"
         );
         Ok(Self {
             storage,
@@ -100,7 +100,14 @@ impl<'a> Export<'a> {
                 None => visit::<DirectMessage>(self.storage, self.limit, consume),
             },
             ExportTarget::Bookmarks => visit::<Bookmark>(self.storage, self.limit, consume),
-            ExportTarget::Grok => visit::<GrokMessage>(self.storage, self.limit, consume),
+            ExportTarget::Grok => match self.conversation {
+                Some(id) => self
+                    .storage
+                    .visit_grok_conversation_messages(id, self.limit, |record| {
+                        consume(serde_json::to_value(record)?)
+                    }),
+                None => visit::<GrokMessage>(self.storage, self.limit, consume),
+            },
             ExportTarget::Followers => visit::<Follower>(self.storage, self.limit, consume),
             ExportTarget::Following => visit::<Following>(self.storage, self.limit, consume),
             ExportTarget::Blocks => visit::<Block>(self.storage, self.limit, consume),
@@ -185,7 +192,8 @@ impl<'a> Export<'a> {
                         .as_object()
                         .context("Expected a record for CSV export")?;
                     if header.is_none() {
-                        let keys: Vec<_> = row.keys().cloned().collect();
+                        let mut keys: Vec<_> = row.keys().cloned().collect();
+                        keys.sort_unstable();
                         writeln!(out, "{}", keys.join(","))?;
                         header = Some(keys);
                     }
@@ -474,6 +482,110 @@ mod tests {
             let all = String::from_utf8(all)?;
             assert_eq!(all.matches("No records.").count(), SECTIONS.len());
             assert!(all.contains("Grok messages"));
+        }
+        Ok(())
+    }
+
+    fn grok_message(chat_id: &str, body: &str, sender: &str, nanos: u32) -> GrokMessage {
+        GrokMessage {
+            chat_id: chat_id.into(),
+            message: body.into(),
+            sender: sender.into(),
+            created_at: chrono::DateTime::from_timestamp(1_700_000_000, nanos).unwrap(),
+            grok_mode: Some("normal".into()),
+        }
+    }
+
+    #[test]
+    fn grok_transcript_exports_exact_chat_in_all_structured_formats() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut store = Storage::open(temp.path().join("archive.db"))?;
+        let chat = "chat_%'雪";
+        store.store_grok_messages(&[
+            grok_message(chat, "lastbody", "user", 100_000_001),
+            grok_message("chat_A'雪", "unrelatedbody", "user", 0),
+            grok_message(chat, "secondbody", "assistant", 2),
+            grok_message(chat, "firstbody", "user", 1),
+        ])?;
+        let transcript = Export::new(&store, &ExportTarget::Grok, Some(2), Some(chat))?;
+        for format in [
+            ExportFormat::Json,
+            ExportFormat::Jsonl,
+            ExportFormat::Csv,
+            ExportFormat::Toon,
+        ] {
+            let mut bytes = Vec::new();
+            transcript.write_data(&mut bytes, &format)?;
+            let text = std::str::from_utf8(&bytes)?;
+            assert!(text.contains("firstbody") && text.contains("secondbody"));
+            assert!(!text.contains("lastbody") && !text.contains("unrelatedbody"));
+            assert!(text.find("firstbody") < text.find("secondbody"));
+            let rows: Vec<GrokMessage> = match format {
+                ExportFormat::Json => serde_json::from_slice(&bytes)?,
+                ExportFormat::Jsonl => serde_json::Deserializer::from_slice(&bytes)
+                    .into_iter::<GrokMessage>()
+                    .collect::<serde_json::Result<_>>()?,
+                _ => continue,
+            };
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.iter()
+                    .all(|row| row.chat_id == chat && row.grok_mode.as_deref() == Some("normal"))
+            );
+            assert_eq!(rows[0].sender, "user");
+            assert_eq!(rows[1].sender, "assistant");
+            assert_eq!(rows[0].created_at.timestamp_subsec_nanos(), 1);
+            assert_eq!(rows[1].created_at.timestamp_subsec_nanos(), 2);
+        }
+        for (id, limit) in [(chat, Some(0)), ("missing", None)] {
+            let mut bytes = Vec::new();
+            Export::new(&store, &ExportTarget::Grok, limit, Some(id))?
+                .write_data(&mut bytes, &ExportFormat::Json)?;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes)?,
+                serde_json::json!([])
+            );
+        }
+        let mut all = Vec::new();
+        Export::new(&store, &ExportTarget::Grok, None, None)?
+            .write_data(&mut all, &ExportFormat::Json)?;
+        assert_eq!(serde_json::from_slice::<Vec<GrokMessage>>(&all)?.len(), 4);
+        assert!(Export::new(&store, &ExportTarget::Tweets, None, Some(chat)).is_err());
+        assert!(Export::new(&store, &ExportTarget::All, None, Some(chat)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn grok_transcript_reports_escape_body_and_chat_id() -> Result<()> {
+        use xf::ReportFormat;
+
+        let temp = tempfile::tempdir()?;
+        let mut store = Storage::open(temp.path().join("archive.db"))?;
+        store.store_grok_messages(&[
+            grok_message("chat<&", "<img src=x> [read](outside)", "user", 0),
+            grok_message("chat<&", "secondbody", "assistant", 1),
+            grok_message("unrelated", "unrelatedbody", "user", 0),
+        ])?;
+        for format in [ReportFormat::Html, ReportFormat::Markdown] {
+            let mut out = Vec::new();
+            Export::new(&store, &ExportTarget::Grok, Some(1), Some("chat<&"))?
+                .write_data(&mut out, &ExportFormat::Report(format))?;
+            let text = String::from_utf8(out)?;
+            assert!(text.contains("Grok messages") && text.contains("sender"));
+            assert!(!text.contains("secondbody") && !text.contains("unrelatedbody"));
+            assert!(!text.contains("<img src=x>"));
+            match format {
+                ReportFormat::Html => {
+                    assert!(text.contains("chat&lt;&amp;"));
+                    assert!(text.contains("&lt;img src=x&gt;"));
+                    assert!(text.trim_end().ends_with("</html>"));
+                }
+                ReportFormat::Markdown => {
+                    assert!(text.contains(r"chat\<\&"));
+                    assert!(text.contains(r"\[read\]\(outside\)"));
+                    assert!(text.contains(r"\<img src\=x\>"));
+                }
+            }
         }
         Ok(())
     }

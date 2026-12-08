@@ -42,6 +42,23 @@ impl Storage {
         self.visit_query(QUERY, rusqlite::params![conversation_id, limit], visit)
     }
 
+    /// Visit one Grok chat in transcript order, retaining full timestamp precision.
+    /// The exact chat restriction and limit are applied by the same cursor.
+    pub fn visit_grok_conversation_messages(
+        &self,
+        chat_id: &str,
+        limit: Option<usize>,
+        visit: impl FnMut(GrokMessage) -> Result<()>,
+    ) -> Result<()> {
+        // Stored timestamps are normalized UTC RFC3339 strings. Their lexical
+        // order preserves the subsecond precision that SQLite date functions lose.
+        const QUERY: &str = "SELECT chat_id, message, sender, created_at, grok_mode
+            FROM grok_messages WHERE chat_id = ?
+            ORDER BY created_at ASC, sender ASC, id ASC LIMIT ?";
+        let limit = limit.map_or(-1, super::limit_to_i64);
+        self.visit_query(QUERY, rusqlite::params![chat_id, limit], visit)
+    }
+
     fn visit_query<R: ArchiveRecord>(
         &self,
         query: &str,
@@ -257,5 +274,107 @@ impl ArchiveRecord for Mute {
             account_id: row.get(0)?,
             user_link: row.get(1)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grok_message(chat_id: &str, body: &str, sender: &str, nanos: u32) -> GrokMessage {
+        GrokMessage {
+            chat_id: chat_id.into(),
+            message: body.into(),
+            sender: sender.into(),
+            created_at: chrono::DateTime::from_timestamp(1_700_000_000, nanos).unwrap(),
+            grok_mode: None,
+        }
+    }
+
+    #[test]
+    fn grok_transcript_filters_exact_chat_before_limit_and_preserves_nanoseconds() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut storage = Storage::open(temp.path().join("archive.db"))?;
+        let chat = "chat_%'雪";
+        storage.store_grok_messages(&[
+            grok_message(chat, "last", "assistant", 100_000_001),
+            grok_message("chat_A'雪", "unrelated", "user", 0),
+            grok_message(chat, "one tenth", "user", 100_000_000),
+            grok_message(chat, "two nanos", "user", 2),
+            grok_message(chat, "first", "user", 0),
+            grok_message(chat, "one nano user", "user", 1),
+            grok_message(chat, "one nano assistant", "assistant", 1),
+        ])?;
+
+        let mut rows = Vec::new();
+        storage.visit_grok_conversation_messages(chat, None, |message| {
+            rows.push(message);
+            Ok(())
+        })?;
+        assert!(rows.iter().all(|message| message.chat_id == chat));
+        assert_eq!(
+            rows.iter()
+                .map(|message| message.message.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "first",
+                "one nano assistant",
+                "one nano user",
+                "two nanos",
+                "one tenth",
+                "last"
+            ]
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|message| message.created_at.timestamp_subsec_nanos())
+                .collect::<Vec<_>>(),
+            [0, 1, 1, 2, 100_000_000, 100_000_001]
+        );
+
+        let mut limited = Vec::new();
+        storage.visit_grok_conversation_messages(chat, Some(2), |message| {
+            limited.push(message.message);
+            Ok(())
+        })?;
+        assert_eq!(limited, ["first", "one nano assistant"]);
+        for (id, limit) in [(chat, Some(0)), ("missing", None)] {
+            storage.visit_grok_conversation_messages(id, limit, |_| {
+                anyhow::bail!("empty transcript must not visit a record")
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grok_transcript_keeps_one_snapshot_and_propagates_consumer_errors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("archive.db");
+        let mut storage = Storage::open(&path)?;
+        storage.store_grok_messages(&[
+            grok_message("chat", "first", "user", 0),
+            grok_message("chat", "second", "assistant", 1),
+        ])?;
+        let mut peer = Storage::open(&path)?;
+        let mut rows = Vec::new();
+        storage.visit_grok_conversation_messages("chat", None, |message| {
+            if rows.is_empty() {
+                peer.store_grok_messages(&[grok_message("chat", "later", "user", 2)])?;
+            }
+            rows.push(message.message);
+            Ok(())
+        })?;
+        assert_eq!(rows, ["first", "second"]);
+        let mut next = Vec::new();
+        storage.visit_grok_conversation_messages("chat", None, |message| {
+            next.push(message.message);
+            Ok(())
+        })?;
+        assert_eq!(next, ["first", "second", "later"]);
+        let error = storage
+            .visit_grok_conversation_messages("chat", None, |_| anyhow::bail!("consumer stopped"))
+            .unwrap_err();
+        assert!(error.to_string().contains("consumer stopped"));
+        Ok(())
     }
 }

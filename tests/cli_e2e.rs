@@ -5037,3 +5037,98 @@ fn test_search_recovers_when_index_publish_precedes_archive_rollback() {
             .is_empty()
     );
 }
+
+#[test]
+fn grok_transcript_export_follows_search_to_one_chronological_chat() {
+    let (_archive, archive_path) = create_empty_archive();
+    let chat = "chat_%'雪";
+    let records = serde_json::json!([
+        {"grokChatItem": {
+            "chatId": chat, "message": "lastbody", "sender": "user",
+            "createdAt": "2025-01-08T12:00:00.000000003Z", "grokMode": "normal"
+        }},
+        {"grokChatItem": {
+            "chatId": "chat_A'雪", "message": "unrelatedbody", "sender": "user",
+            "createdAt": "2025-01-08T11:00:00Z"
+        }},
+        {"grokChatItem": {
+            "chatId": chat, "message": "responsebody", "sender": "assistant",
+            "createdAt": "2025-01-08T12:00:00.000000002Z", "grokMode": "normal"
+        }},
+        {"grokChatItem": {
+            "chatId": chat, "message": "transcriptneedle firstbody", "sender": "user",
+            "createdAt": "2025-01-08T12:00:00.000000001Z", "grokMode": "normal"
+        }}
+    ]);
+    fs::write(
+        archive_path.join("data/grok-chat-item.js"),
+        format!("window.YTD.grok_chat_item.part0 = {records}"),
+    )
+    .unwrap();
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let command = || xf_cmd_with_isolated_models(&db, &index);
+    command()
+        .args(["index", "--only", "grok", "--no-embeddings"])
+        .arg(&archive_path)
+        .assert()
+        .success();
+    let found = command()
+        .args([
+            "search",
+            "transcriptneedle",
+            "--types",
+            "grok",
+            "--mode",
+            "lexical",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let hits = parse_search_results(&found);
+    assert_eq!(hits.len(), 1);
+    let selected_chat = hits[0].metadata["chat_id"].as_str().unwrap();
+    assert_eq!(selected_chat, chat);
+
+    let exported = command()
+        .args([
+            "export",
+            "grok",
+            "--conversation",
+            selected_chat,
+            "--limit",
+            "2",
+            "--format",
+            "jsonl",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let rows: Vec<xf::model::GrokMessage> = serde_json::Deserializer::from_slice(&exported.stdout)
+        .into_iter()
+        .collect::<serde_json::Result<_>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].message, "transcriptneedle firstbody");
+    assert_eq!(rows[1].message, "responsebody");
+    assert_eq!(rows[0].created_at.timestamp_subsec_nanos(), 1);
+    assert_eq!(rows[1].created_at.timestamp_subsec_nanos(), 2);
+    assert!(rows.iter().all(|row| row.chat_id == chat));
+
+    let report = output.path().join("grok.html");
+    command()
+        .args(["export", "grok", "--conversation", chat, "--report", "html"])
+        .arg("--output")
+        .arg(&report)
+        .assert()
+        .success();
+    let html = fs::read_to_string(report).unwrap();
+    assert!(html.contains("firstbody") && html.contains("responsebody"));
+    assert!(html.contains("lastbody") && !html.contains("unrelatedbody"));
+}
