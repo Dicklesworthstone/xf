@@ -56,6 +56,28 @@ impl Drop for QualityPermit {
 }
 
 impl QualityRefiner {
+    /// Wait for any outstanding refinement and run required work on the caller.
+    /// The closure may borrow the caller's archive and vector index.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from the required computation.
+    pub fn run_required<T>(&self, compute: impl FnOnce() -> Result<T>) -> Result<T> {
+        let mut active = self.slot.active.lock().unwrap_or_else(|e| e.into_inner());
+        if *active {
+            tracing::debug!("Waiting for earlier quality refinement before required inference");
+            active = self
+                .slot
+                .available
+                .wait_while(active, |active| *active)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *active = true;
+        drop(active);
+        let _permit = QualityPermit(Arc::clone(&self.slot));
+        compute()
+    }
+
     /// Compute quality results, publishing an initial snapshot before waiting
     /// only when optional work actually starts.
     ///
@@ -74,30 +96,24 @@ impl QualityRefiner {
         compute: impl FnOnce() -> Result<T> + Send + 'static,
         on_initial: impl FnOnce() -> Result<()>,
     ) -> Result<QualityOutcome<T>> {
-        if matches!(policy, QualityPolicy::Optional { timeout, .. } if timeout.is_zero()) {
-            return Ok(QualityOutcome::Disabled);
-        }
-
-        let mut active = self.slot.active.lock().unwrap_or_else(|e| e.into_inner());
-        if *active && matches!(policy, QualityPolicy::Optional { .. }) {
-            return Ok(QualityOutcome::Busy);
-        }
-        active = self
-            .slot
-            .available
-            .wait_while(active, |active| *active)
-            .unwrap_or_else(|e| e.into_inner());
-        *active = true;
-        drop(active);
-        let permit = QualityPermit(Arc::clone(&self.slot));
         let QualityPolicy::Optional {
             timeout,
             fallback_on_error,
         } = policy
         else {
-            let _permit = permit;
-            return compute().map(QualityOutcome::Ready);
+            return self.run_required(compute).map(QualityOutcome::Ready);
         };
+        if timeout.is_zero() {
+            return Ok(QualityOutcome::Disabled);
+        }
+
+        let mut active = self.slot.active.lock().unwrap_or_else(|e| e.into_inner());
+        if *active {
+            return Ok(QualityOutcome::Busy);
+        }
+        *active = true;
+        drop(active);
+        let permit = QualityPermit(Arc::clone(&self.slot));
 
         let start = Instant::now();
         let (sender, receiver) = mpsc::sync_channel(1);

@@ -1939,6 +1939,7 @@ fn collect_search_page(
     output: &Output,
     target: SearchTarget,
     mut config: Config,
+    quality_refiner: &QualityRefiner,
 ) -> Result<SearchPage> {
     let SearchTarget { db_path, index_path, offset, limit: effective_limit, single_archive, dates, query_vectors } = target;
     let cache = VectorIndexCache::new();
@@ -2615,7 +2616,7 @@ fn collect_search_page(
                     };
                     let mut initial_shown = false;
                     let quality_vectors = query_vectors.clone();
-                    let quality_result = QualityRefiner::default().refine(
+                    let quality_result = quality_refiner.refine(
                         policy,
                         move || quality_query.run_with_query_vectors(quality_vectors),
                         || {
@@ -2668,7 +2669,11 @@ fn collect_search_page(
                             info!("Quality refinement disabled by its zero time budget");
                             fast_results
                         }
-                        QualityOutcome::TimedOut | QualityOutcome::Busy => {
+                        QualityOutcome::Busy => {
+                            info!("Previous archive is still refining; using fast results");
+                            fast_results
+                        }
+                        QualityOutcome::TimedOut => {
                             warn!(
                                 timeout_ms = two_tier_cfg.quality_timeout_ms,
                                 "Quality refinement did not finish in time; using fast results"
@@ -2694,12 +2699,13 @@ fn collect_search_page(
                 (None, true) => {
                     // Quality-only searches have no usable fast fallback and
                     // therefore do not apply the optional-refinement deadline.
-                    let quality = cache
-                        .load_quality(&storage, &index_path)?
-                        .context("Quality vector index unavailable")?;
-                    used_tiers.push(cache.current_meta(&storage, quality)?);
-                    let hits =
-                        search_tier(quality, "quality", two_tier_cfg.quality_model.as_deref())?;
+                    let hits = quality_refiner.run_required(|| {
+                        let quality = cache
+                            .load_quality(&storage, &index_path)?
+                            .context("Quality vector index unavailable")?;
+                        used_tiers.push(cache.current_meta(&storage, quality)?);
+                        search_tier(quality, "quality", two_tier_cfg.quality_model.as_deref())
+                    })?;
                     prepare_phase(&hits)?
                 }
                 (None, false) if blend <= 0.0 || blend >= 1.0 => {
@@ -2787,7 +2793,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         query_vectors: None,
     };
     let SearchPage { results, contexts, elapsed: search_elapsed, refinement_note, .. } =
-        collect_search_page(cli, args, output, target, config.clone())?;
+        collect_search_page(cli, args, output, target, config.clone(), &QualityRefiner::default())?;
 
     if results.is_empty() {
         match cli.format {

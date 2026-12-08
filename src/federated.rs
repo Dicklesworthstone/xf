@@ -10,6 +10,7 @@ use serde::Serialize;
 use std::{cmp::Ordering, collections::HashSet, sync::Arc};
 use xf::cli::SearchAllArgs;
 use xf::embedder_resolution::QueryVectorCache;
+use xf::quality_deadline::QualityRefiner;
 
 #[derive(Serialize)]
 struct Archive {
@@ -89,6 +90,7 @@ pub(super) fn run(cli: &Cli, args: &SearchAllArgs, output: &Output) -> Result<()
         .context("Search offset plus limit is too large")?;
     let dates = SearchDates::resolve(query, cli.verbose > 0)?;
     let query_vectors = Arc::new(QueryVectorCache::default());
+    let quality_refiner = QualityRefiner::default();
     let mut paths = HashSet::new();
     let mut sources = Vec::new();
     let mut hits = Vec::new();
@@ -110,7 +112,7 @@ pub(super) fn run(cli: &Cli, args: &SearchAllArgs, output: &Output) -> Result<()
             dates: Some(dates),
             query_vectors: Some(Arc::clone(&query_vectors)),
         };
-        let page = collect_search_page(cli, query, output, target, config.clone())
+        let page = collect_search_page(cli, query, output, target, config.clone(), &quality_refiner)
             .with_context(|| format!("Search failed for archive {}", database.display()))?;
         let identity = if let Some(manifest) = page.storage.get_archive_info()? {
             Some((manifest.account_id, manifest.username))

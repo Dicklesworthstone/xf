@@ -671,6 +671,88 @@ mod search_inference {
     }
 
     #[test]
+    fn federated_timeout_keeps_one_quality_worker_and_waits_for_required_results()
+    -> anyhow::Result<()> {
+        use std::io::{BufRead, BufReader};
+        use std::sync::mpsc;
+
+        let sources = [two_tier_fixture()?, two_tier_fixture()?, TempDir::new()?];
+        // Only the third archive contains this document, and it has no fast vectors.
+        let mut required = Storage::open(sources[2].path().join("archive.db"))?;
+        required.store_likes(&[xf::model::Like {
+            tweet_id: "99".into(),
+            full_text: Some("required archive document".into()),
+            expanded_url: None,
+        }])?;
+        let mut vector = vec![0.0; 768];
+        vector[1] = 1.0;
+        required.store_embedding_with_model("99", "like", &vector, None, "quality")?;
+        required.set_embedding_model("quality", "embeddinggemma-300m")?;
+        required.set_primary_embedding_model_id("quality")?;
+        drop(required);
+
+        let (release, wait) = mpsc::channel();
+        let stub = respond_once_with(&sources[0], move |request| {
+            assert!(matches!(
+                request, Request::Embed { model, .. } if model == "embeddinggemma-300m"
+            ));
+            wait.recv_timeout(Duration::from_secs(10))?;
+            Ok(Some(quality_response()))
+        })?;
+        let mut command = archive_command(&sources[0]);
+        command
+            .env("RUST_LOG", "xf=debug")
+            .env("XF_DAEMON_SOCKET", sources[0].path().join("daemon.sock"))
+            .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "100")
+            .args(["search-all", "needle", "--mode", "two-tier", "--format", "json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for dir in &sources {
+            command
+                .arg("--source")
+                .arg(dir.path().join("archive.db"))
+                .arg(dir.path().join("index"));
+        }
+        let mut child = command.spawn()?;
+        let stderr = child.stderr.take().context("Missing CLI stderr")?;
+        // Synchronize on the required call actually waiting, independent of
+        // how long indexing or child startup takes on a busy test machine.
+        let reader = thread::spawn(move || -> std::io::Result<String> {
+            let mut diagnostics = String::new();
+            for line in BufReader::new(stderr).lines() {
+                let line = line?;
+                if line.contains("Waiting for earlier quality refinement before required inference") {
+                    let _ = release.send(());
+                }
+                diagnostics.push_str(&line);
+                diagnostics.push('\n');
+            }
+            Ok(diagnostics)
+        });
+        let output = child.wait_with_output()?;
+        let diagnostics = reader.join().expect("stderr reader panicked")?;
+        stub.join().expect("daemon stub panicked")?;
+        anyhow::ensure!(output.status.success(), "{diagnostics}");
+        assert!(
+            diagnostics.contains("Previous archive is still refining"),
+            "{diagnostics}"
+        );
+
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)?;
+        let expected: [&[&str]; 3] = [&["42", "43"], &["42", "43"], &["99"]];
+        for (source, expected) in sources.iter().zip(expected) {
+            let path = source.path().join("archive.db").canonicalize()?;
+            let ids: Vec<_> = rows
+                .iter()
+                .filter(|row| row["source"]["database"].as_str() == path.to_str())
+                .map(|row| row["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn terminal_displays_fast_page_while_quality_response_is_withheld() -> anyhow::Result<()> {
         use nix::pty::{Winsize, openpty};
         use std::sync::mpsc::{self, RecvTimeoutError};
