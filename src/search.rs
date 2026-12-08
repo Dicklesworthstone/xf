@@ -925,26 +925,14 @@ impl SearchEngine {
                 .map_err(|e| anyhow::anyhow!("Invalid search query: {e}"))?
         };
 
-        // Apply type filter if specified
+        // Type selection restricts membership. Scoring it as a search term
+        // would promote rare collections and change absolute score cutoffs.
         let query: Box<dyn Query> = if let Some(types) = doc_types {
-            let type_queries: Vec<(Occur, Box<dyn Query>)> = types
-                .iter()
-                .map(|t| {
-                    (
-                        Occur::Should,
-                        Box::new(TermQuery::new(
-                            Term::from_field_text(type_field, t.as_str()),
-                            IndexRecordOption::Basic,
-                        )) as Box<dyn Query>,
-                    )
-                })
-                .collect();
-
-            let type_filter = BooleanQuery::new(type_queries);
-
+            let terms = types.iter().map(|kind| Term::from_field_text(type_field, kind.as_str()));
+            let filter = ConstScoreQuery::new(Box::new(TermSetQuery::new(terms)), 0.0);
             Box::new(BooleanQuery::new(vec![
                 (Occur::Must, base_query),
-                (Occur::Must, Box::new(type_filter)),
+                (Occur::Must, Box::new(filter)),
             ]))
         } else {
             base_query
@@ -2174,6 +2162,33 @@ mod tests {
         assert!(has_tweet);
         assert!(has_like);
         assert!(!has_grok);
+    }
+
+    #[test]
+    fn type_filters_preserve_text_scores_order_and_top_hit() -> Result<()> {
+        let engine = SearchEngine::open_memory()?;
+        let mut writer = engine.writer(15_000_000)?;
+        let mut tweets: Vec<_> = (0..64)
+            .map(|i| create_test_tweet(&format!("filler-{i}"), "other"))
+            .collect();
+        tweets.push(create_test_tweet("strong", "needle needle needle"));
+        engine.index_tweets(&mut writer, &tweets)?;
+        engine.index_likes(&mut writer, &[create_test_like("weak", Some("needle among many other words"))])?;
+        engine.index_grok_messages(&mut writer, &[create_test_grok_message("chat", "needle")])?;
+        writer.commit()?;
+        engine.reload()?;
+
+        let expected: Vec<_> = engine.search("needle", None, 10)?.into_iter()
+            .filter(|r| matches!(r.result_type, SearchResultType::Tweet | SearchResultType::Like))
+            .map(|r| (r.id, r.score.to_bits())).collect();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(expected[0].0, "strong");
+        for limit in [1, 2] {
+            let hits = engine.search("needle", Some(&[DocType::Tweet, DocType::Like]), limit)?;
+            let actual: Vec<_> = hits.into_iter().map(|r| (r.id, r.score.to_bits())).collect();
+            assert_eq!(actual.as_slice(), &expected[..limit]);
+        }
+        Ok(())
     }
 
     #[test]
