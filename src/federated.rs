@@ -1,0 +1,289 @@
+//! Search independently indexed accounts and merge one globally paginated result set.
+
+use super::{
+    Cli, Config, DmConversationContext, Output, OutputFormat, SearchResult, SearchTarget,
+    SortOrder, Storage, build_dm_context, collect_search_page, engagement_score,
+    filter_results_fields, print_dm_context_text, print_result, search_limit,
+};
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use std::{cmp::Ordering, collections::HashSet};
+use xf::cli::SearchAllArgs;
+
+#[derive(Serialize)]
+struct Archive {
+    database: String,
+    account_id: Option<String>,
+    username: Option<String>,
+}
+
+impl Archive {
+    fn label(&self) -> String {
+        self.username.as_ref().map_or_else(
+            || self.database.clone(),
+            |username| format!("@{username} ({})", self.database),
+        )
+    }
+}
+
+struct Source {
+    archive: Archive,
+    context: Option<(Storage, Option<String>)>,
+}
+
+struct Hit {
+    source: usize,
+    rank: usize,
+    result: SearchResult,
+}
+
+// BM25, semantic-model and reranker scores come from independent collections.
+// Respect each source's ranking when interleaving equally positioned hits.
+fn order(a: &Hit, b: &Hit, sort: &SortOrder) -> Ordering {
+    let primary = match sort {
+        SortOrder::Relevance => Ordering::Equal,
+        SortOrder::Date => a.result.created_at.cmp(&b.result.created_at),
+        SortOrder::DateDesc => b.result.created_at.cmp(&a.result.created_at),
+        SortOrder::Engagement => engagement_score(&b.result)
+            .cmp(&engagement_score(&a.result))
+            .then_with(|| b.result.created_at.cmp(&a.result.created_at)),
+    };
+    primary
+        .then_with(|| a.rank.cmp(&b.rank))
+        .then_with(|| a.source.cmp(&b.source))
+}
+
+/// Probe only the requested collections. A source without eligible records can
+/// contribute an empty page even when it has no local vector or lexical index.
+pub(super) fn has_selected_documents(
+    storage: &Storage,
+    types: Option<&[xf::search::DocType]>,
+) -> Result<bool> {
+    use xf::search::DocType;
+
+    for (kind, query) in [
+        (DocType::Tweet, "SELECT EXISTS(SELECT 1 FROM tweets)"),
+        (DocType::Like, "SELECT EXISTS(SELECT 1 FROM likes WHERE full_text != '')"),
+        (DocType::DirectMessage, "SELECT EXISTS(SELECT 1 FROM direct_messages)"),
+        (DocType::GrokMessage, "SELECT EXISTS(SELECT 1 FROM grok_messages)"),
+        (DocType::Bookmark, "SELECT EXISTS(SELECT 1 FROM bookmarks WHERE full_text != '')"),
+    ] {
+        if types.is_none_or(|selected| selected.contains(&kind))
+            && storage.connection().query_row(query, [], |row| row.get::<_, bool>(0))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn run(cli: &Cli, args: &SearchAllArgs, output: &Output) -> Result<()> {
+    let query = &args.search;
+    let config = Config::load();
+    let limit = search_limit(query, &config);
+    let window = query
+        .offset
+        .checked_add(limit)
+        .context("Search offset plus limit is too large")?;
+    let mut paths = HashSet::new();
+    let mut sources = Vec::new();
+    let mut hits = Vec::new();
+    for (i, pair) in args.sources.chunks_exact(2).enumerate() {
+        let database = pair[0]
+            .canonicalize()
+            .with_context(|| format!("Cannot open archive database {}", pair[0].display()))?;
+        ensure!(
+            paths.insert(database.clone()),
+            "Duplicate archive database: {}",
+            database.display()
+        );
+        let target = SearchTarget {
+            db_path: database.clone(),
+            index_path: pair[1].clone(),
+            offset: 0,
+            limit: window,
+            single_archive: false,
+        };
+        let page = collect_search_page(cli, query, output, target, config.clone())
+            .with_context(|| format!("Search failed for archive {}", database.display()))?;
+        let identity = if let Some(manifest) = page.storage.get_archive_info()? {
+            Some((manifest.account_id, manifest.username))
+        } else {
+            page.storage.get_account()?.map(|account| (account.account_id, account.username))
+        };
+        let (account_id, username) = identity.unzip();
+        ensure!(
+            page.storage.lexical_generation()? == page.source_generation,
+            "Archive changed during search: {}; retry the query",
+            database.display()
+        );
+        sources.push(Source {
+            archive: Archive {
+                database: database.display().to_string(),
+                account_id,
+                username,
+            },
+            context: query
+                .context
+                .then_some((page.storage, page.source_generation)),
+        });
+        hits.extend(
+            page.results
+                .into_iter()
+                .enumerate()
+                .map(|(rank, result)| Hit {
+                    source: i,
+                    rank,
+                    result,
+                }),
+        );
+        hits.sort_by(|a, b| order(a, b, &query.sort));
+        hits.truncate(window);
+    }
+    let selected: Vec<_> = hits.into_iter().skip(query.offset).take(limit).collect();
+    if query.context {
+        return contexts(cli, &sources, selected, config.search.highlight, output);
+    }
+    let terms = if config.search.highlight {
+        xf::search_results::extract_terms(&query.query)
+    } else {
+        Vec::new()
+    };
+    let mut rows = Vec::new();
+    if cli.format == OutputFormat::Csv {
+        output.print_data("database,account_id,username,type,id,created_at,score,text");
+    }
+    for (i, hit) in selected.iter().enumerate() {
+        let archive = &sources[hit.source].archive;
+        let r = &hit.result;
+        match cli.format {
+            OutputFormat::Text => {
+                output.print(&archive.label());
+                print_result(i + 1, r, &terms, output);
+            }
+            OutputFormat::Compact => output.print(&format!(
+                "{} [{}] {} | {}",
+                archive.label(),
+                r.result_type,
+                r.id,
+                super::truncate(&r.text, 100)
+            )),
+            OutputFormat::Csv => {
+                let cells = [
+                    archive.database.clone(),
+                    archive.account_id.clone().unwrap_or_default(),
+                    archive.username.clone().unwrap_or_default(),
+                    r.result_type.to_string(),
+                    r.id.clone(),
+                    r.created_at.to_rfc3339(),
+                    r.score.to_string(),
+                    r.text.clone(),
+                ];
+                output.print_data(
+                    &cells
+                        .iter()
+                        .map(|s| format!("\"{}\"", xf::csv_escape_text(s)))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+            }
+            _ => {
+                let mut row = if let Some(fields) = &query.fields {
+                    filter_results_fields(std::slice::from_ref(r), fields)?.remove(0)
+                } else {
+                    serde_json::to_value(r)?
+                };
+                row["source"] = serde_json::to_value(archive)?;
+                rows.push(row);
+            }
+        }
+    }
+    if cli.format == OutputFormat::Text && selected.is_empty() {
+        output.print("No matching results in the selected archives.");
+    }
+    write_rows(cli, &rows, output)
+}
+
+// Hydrate only rooms selected by the global page. The same conversation/message
+// ID can legitimately appear in both accounts, with different private histories.
+fn contexts(
+    cli: &Cli,
+    sources: &[Source],
+    hits: Vec<Hit>,
+    highlight: bool,
+    output: &Output,
+) -> Result<()> {
+    let mut groups: Vec<Vec<SearchResult>> = (0..sources.len()).map(|_| Vec::new()).collect();
+    let mut order = Vec::new();
+    let mut seen = HashSet::new();
+    for hit in hits {
+        let room = hit
+            .result
+            .metadata
+            .get("conversation_id")
+            .and_then(serde_json::Value::as_str)
+            .context("DM result missing conversation ID")?
+            .to_owned();
+        let key = (hit.source, room);
+        if seen.insert(key.clone()) {
+            order.push(key);
+        }
+        groups[hit.source].push(hit.result);
+    }
+    let mut found = std::collections::HashMap::new();
+    for (i, messages) in groups
+        .iter()
+        .enumerate()
+        .filter(|(_, rows)| !rows.is_empty())
+    {
+        let (storage, generation) = sources[i]
+            .context
+            .as_ref()
+            .context("Missing archive for DM context")?;
+        for room in build_dm_context(messages, storage)? {
+            found.insert((i, room.conversation_id.clone()), room);
+        }
+        ensure!(
+            &storage.lexical_generation()? == generation,
+            "Archive changed during context lookup: {}; retry the query",
+            sources[i].archive.database
+        );
+    }
+    #[derive(Serialize)]
+    struct Transcript<'a> {
+        source: &'a Archive,
+        #[serde(flatten)]
+        room: DmConversationContext,
+    }
+    let mut rows = Vec::new();
+    for key in order {
+        let source = &sources[key.0].archive;
+        let room = found
+            .remove(&key)
+            .context("Missing selected DM conversation")?;
+        if cli.format == OutputFormat::Text {
+            output.print(&source.label());
+            print_dm_context_text(std::slice::from_ref(&room), highlight, output);
+        } else {
+            rows.push(Transcript { source, room });
+        }
+    }
+    write_rows(cli, &rows, output)
+}
+
+fn write_rows(cli: &Cli, rows: &[impl Serialize], output: &Output) -> Result<()> {
+    match cli.format {
+        OutputFormat::Json => output.print_data(&serde_json::to_string(rows)?),
+        OutputFormat::JsonPretty => output.print_data(&serde_json::to_string_pretty(rows)?),
+        OutputFormat::Jsonl => {
+            for row in rows {
+                output.print_data(&serde_json::to_string(row)?);
+            }
+        }
+        OutputFormat::Toon => {
+            output.print_data(&toon_rust::encode(serde_json::to_value(rows)?, None))
+        }
+        _ => {}
+    }
+    Ok(())
+}

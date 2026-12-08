@@ -104,6 +104,9 @@ pub enum Commands {
     /// Search the indexed archive
     Search(SearchArgs),
 
+    /// Search multiple indexed archives and return one source-attributed page
+    SearchAll(SearchAllArgs),
+
     /// Show archive statistics
     Stats(StatsArgs),
 
@@ -232,6 +235,16 @@ pub struct IndexArgs {
     /// MRL dimension override (128, 256, 512, 768, or 1024)
     #[arg(long, value_parser = validate_mrl_dims)]
     pub dimensions: Option<usize>,
+}
+
+#[derive(Args, Debug)]
+pub struct SearchAllArgs {
+    /// Search this database and its index directory. Repeat for each archive.
+    #[arg(long = "source", value_names = ["DATABASE", "INDEX"], num_args = 2, required = true, action = clap::ArgAction::Append)]
+    pub sources: Vec<PathBuf>,
+
+    #[command(flatten)]
+    pub search: SearchArgs,
 }
 
 #[derive(Args, Debug)]

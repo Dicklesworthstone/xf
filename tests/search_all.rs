@@ -1,0 +1,172 @@
+//! Cross-account search must preserve identities even when message and room IDs coincide.
+use assert_cmd::cargo::cargo_bin_cmd;
+use serde_json::Value;
+use std::path::Path;
+use tempfile::tempdir;
+use xf::Storage;
+use xf::model::{Account, ArchiveInfo, DirectMessage, DmConversation};
+
+fn fixture(path: &Path, name: &str, first_day: u32) {
+    let mut storage = Storage::open(path).unwrap();
+    if name == "two" {
+        storage.store_archive_info(&ArchiveInfo {
+            account_id: format!("id-{name}"), username: name.into(), display_name: None,
+            archive_size_bytes: 1024, generation_date: chrono::Utc::now(), is_partial: false,
+        }).unwrap();
+    } else {
+    storage
+        .store_account(&Account {
+            account_id: format!("id-{name}"),
+            username: name.into(),
+            display_name: None,
+            email: None,
+            created_at: None,
+            created_via: None,
+        })
+        .unwrap();
+    }
+    let messages = [("1", "signal"), ("2", "signal"), ("3", "private context")]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (id, text))| DirectMessage {
+            id: id.into(),
+            conversation_id: "shared-room".into(),
+            sender_id: "sender".into(),
+            recipient_id: "recipient".into(),
+            text: format!("{name} {text}"),
+            created_at: format!(
+                "2025-01-{:02}T12:00:00Z",
+                first_day + u32::try_from(i).unwrap() * 2
+            )
+            .parse()
+            .unwrap(),
+            urls: vec![],
+            media_urls: vec![],
+        })
+        .collect();
+    storage
+        .store_dm_conversations(&[DmConversation {
+            conversation_id: "shared-room".into(),
+            messages,
+        }])
+        .unwrap();
+    xf::generate_embeddings(&storage, false).unwrap();
+}
+
+#[test]
+fn searches_independent_archives_and_paginates_before_context_hydration() {
+    let dir = tempdir().unwrap();
+    let one = dir.path().join("one.db");
+    let two = dir.path().join("two.db");
+    fixture(&one, "one", 1);
+    fixture(&two, "two", 2);
+    let query = |flags: &[&str]| -> Vec<Value> {
+        let output = cargo_bin_cmd!("xf")
+            .env("XDG_CONFIG_HOME", dir.path())
+            .args(["search-all", "signal", "--source"])
+            .arg(&one)
+            .arg(dir.path().join("i1"))
+            .arg("--source")
+            .arg(&two)
+            .arg(dir.path().join("i2"))
+            .args(["--format", "json", "--no-daemon", "--types", "dm"])
+            .args(flags)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&output).unwrap()
+    };
+    let ids = |rows: &[Value]| -> Vec<(String, String)> {
+        rows.iter()
+            .map(|row| {
+                (
+                    row["source"]["account_id"].as_str().unwrap().into(),
+                    row["id"].as_str().unwrap().into(),
+                )
+            })
+            .collect()
+    };
+    let rows = query(&[
+        "--mode", "lexical", "--sort", "date", "--offset", "1", "--limit", "2",
+    ]);
+    assert_eq!(
+        ids(&rows),
+        vec![("id-two".into(), "1".into()), ("id-one".into(), "2".into())]
+    );
+    let lexical = query(&["--mode", "lexical"]);
+    assert_eq!(lexical.len(), 4);
+    assert_ne!(lexical[0]["source"], lexical[1]["source"]);
+    let semantic = query(&["--mode", "semantic", "--limit", "2"]);
+    assert_eq!(semantic.len(), 2);
+    assert_ne!(semantic[0]["source"], semantic[1]["source"]);
+    // An archive without DMs contributes zero hits, even without vectors.
+    let sparse = dir.path().join("sparse.db");
+    let sparse_index = dir.path().join("sparse-index");
+    let mut sparse_storage = Storage::open(&sparse).unwrap();
+    let mixed = || query(&[
+        "--mode", "semantic", "--limit", "2", "--source",
+        sparse.to_str().unwrap(), sparse_index.to_str().unwrap(),
+    ]);
+    assert_eq!(ids(&mixed()), ids(&semantic));
+    sparse_storage.store_likes(&[xf::model::Like {
+        tweet_id: "only-like".into(), full_text: Some("signal".into()), expanded_url: None,
+    }]).unwrap();
+    assert_eq!(ids(&mixed()), ids(&semantic));
+    assert!(!sparse_index.exists());
+    let transcripts = query(&[
+        "--mode",
+        "lexical",
+        "--context",
+        "--sort",
+        "date",
+        "--offset",
+        "1",
+        "--limit",
+        "2",
+    ]);
+    assert_eq!(transcripts.len(), 2);
+    for (room, (who, id)) in transcripts.iter().zip([("two", "1"), ("one", "2")]) {
+        assert_eq!(room["source"]["username"], who);
+        let messages = room["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert!(
+            messages
+                .iter()
+                .all(|m| m["text"].as_str().unwrap().starts_with(who))
+        );
+        let matched: Vec<_> = messages.iter().filter(|m| m["is_match"] == true).collect();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0]["id"], id);
+    }
+    let projected = query(&["--mode", "lexical", "--fields", "id", "--limit", "1"]);
+    assert!(projected[0].get("text").is_none());
+    assert!(projected[0]["source"]["database"].is_string());
+
+    let missing = dir.path().join("missing.db");
+    for second in [&one, &missing] {
+        let result = cargo_bin_cmd!("xf")
+            .args([
+                "search-all",
+                "signal",
+                "--mode",
+                "lexical",
+                "--format",
+                "json",
+                "--source",
+            ])
+            .arg(&one)
+            .arg(dir.path().join("i1"))
+            .arg("--source")
+            .arg(second)
+            .arg(dir.path().join("i2"))
+            .assert()
+            .failure()
+            .get_output()
+            .stdout
+            .clone();
+        assert!(result.is_empty());
+    }
+    assert!(!missing.exists());
+}

@@ -3,6 +3,7 @@
 //! Main entry point for the xf command-line tool.
 
 mod export;
+mod federated;
 mod index_input;
 
 use anyhow::{Context, Result};
@@ -240,13 +241,9 @@ impl VectorIndexCache {
     }
 }
 
-/// Global cached `VectorIndex` for semantic search.
-/// Initialized on first search, reused for subsequent searches.
-static VECTOR_INDEX_CACHE: VectorIndexCache = VectorIndexCache::new();
-
 /// Use the slot belonging to the cached primary vectors, if already loaded.
-fn primary_query_model_id(storage: &Storage) -> Result<String> {
-    VECTOR_INDEX_CACHE.meta().map_or_else(
+fn primary_query_model_id(cache: &VectorIndexCache, storage: &Storage) -> Result<String> {
+    cache.meta().map_or_else(
         || storage.primary_embedding_model_id(),
         |meta| {
             meta.ensure_generation(storage)?;
@@ -257,13 +254,14 @@ fn primary_query_model_id(storage: &Storage) -> Result<String> {
 
 /// Resolve the model and dimension belonging to the primary index without loading it.
 fn resolve_primary_query_config(
+    cache: &VectorIndexCache,
     storage: &Storage,
     index: &VectorIndex,
     configured_model: Option<&str>,
     configured_dimensions: Option<usize>,
     context: &str,
 ) -> Result<EmbedderConfig> {
-    let meta = VECTOR_INDEX_CACHE.current_meta(storage, index)?;
+    let meta = cache.current_meta(storage, index)?;
     let model_id = &meta.model_id;
     let dimension = index.dimension();
     anyhow::ensure!(
@@ -407,6 +405,7 @@ fn main() -> Result<()> {
         Some(Commands::Import(args)) => cmd_import(&cli, args, &output),
         Some(Commands::Index(args)) => cmd_index(&cli, args, &output),
         Some(Commands::Search(args)) => cmd_search(&cli, args, &output),
+        Some(Commands::SearchAll(args)) => federated::run(&cli, args, &output),
         Some(Commands::Stats(args)) => cmd_stats(&cli, args, &output),
         Some(Commands::Tweet(args)) => cmd_tweet(&cli, args, &output),
         Some(Commands::List(args)) => cmd_list(&cli, args, &output),
@@ -1789,11 +1788,48 @@ fn index_archive(
     Ok(())
 }
 
+struct SearchTarget {
+    db_path: PathBuf,
+    index_path: PathBuf,
+    offset: usize,
+    limit: usize,
+    single_archive: bool,
+}
+
+struct SearchPage {
+    results: Vec<SearchResult>,
+    contexts: Option<Vec<DmConversationContext>>,
+    storage: Storage,
+    source_generation: Option<String>,
+    elapsed: Duration,
+    refinement_note: Option<&'static str>,
+}
+
+fn search_limit(args: &cli::SearchArgs, config: &Config) -> usize {
+    let cli_limit_passed = std::env::args_os().any(|a| {
+        let s = a.to_string_lossy();
+        s == "--limit"
+            || s == "-n"
+            || s.starts_with("--limit=")
+            || (s.starts_with("-n") && s.len() > 2 && s[2..].chars().all(|c| c.is_ascii_digit()))
+    });
+    if cli_limit_passed {
+        args.limit
+    } else {
+        config.search.default_limit
+    }
+}
+
 #[allow(clippy::too_many_lines)]
-fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> {
-    let db_path = get_db_path(cli);
-    let index_path = get_index_path(cli);
-    let mut config = Config::load();
+fn collect_search_page(
+    cli: &Cli,
+    args: &cli::SearchArgs,
+    output: &Output,
+    target: SearchTarget,
+    mut config: Config,
+) -> Result<SearchPage> {
+    let SearchTarget { db_path, index_path, offset, limit: effective_limit, single_archive } = target;
+    let cache = VectorIndexCache::new();
 
     // Determine effective search mode and blend factor from CLI flags
     let effective_mode = if args.fast_only || args.quality_only || args.blend_factor.is_some() {
@@ -1827,7 +1863,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         );
     }
 
-    let storage = Storage::open(&db_path)?;
+    let storage = Storage::open_existing(&db_path)?;
     if args.replies_only && args.no_replies {
         anyhow::bail!(
             "{}",
@@ -1892,39 +1928,8 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
     }
 
     let source_generation = storage.lexical_generation()?;
-    let (mut search_engine, mut total_indexed_docs) =
-        open_lexical_index(&index_path, || storage.indexable_document_count())?;
-    if let Some(engine) = &mut search_engine {
-        engine.check_database_account(&storage)?;
-        engine.set_fuzzy(config.search.fuzzy);
-        if !engine.is_current_for_storage(&storage)? {
-            warn!(
-                "Tantivy index does not match the stored archive; using SQLite FTS5. Run 'xf doctor --fix' to rebuild it from SQLite."
-            );
-            total_indexed_docs = usize::try_from(storage.indexable_document_count()?)?;
-            search_engine = None;
-        }
-    }
-    if search_engine.is_none()
-        && config.search.fuzzy
-        && !matches!(effective_mode, SearchMode::Semantic)
-    {
-        warn!("Typo tolerance requires a Tantivy index; using exact SQLite FTS5 search");
-    }
-
-    // Use the same archive membership for both ranking phases. The final
-    // source-generation check also covers this SQLite read.
-    let scoped_ids = match (args.conversation.as_deref(), args.sender.as_deref()) {
-        (room, Some(sender)) => Some(Arc::new(storage.sender_message_ids(sender, room)?)),
-        (Some(room), None) => Some(Arc::new(storage.conversation_message_ids(room)?)),
-        (None, None) => None,
-    };
-    if let Some(ids) = &scoped_ids {
-        total_indexed_docs = ids.len();
-    }
-
     // Convert data types to search doc types
-    let doc_types: Option<Vec<search::DocType>> = if args.context || scoped_ids.is_some() {
+    let doc_types: Option<Vec<search::DocType>> = if args.context || dm_scope {
         Some(vec![search::DocType::DirectMessage])
     } else {
         args.types.as_ref().and_then(|types| {
@@ -1947,14 +1952,53 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         })
     };
 
+    // Use the same archive membership for both ranking phases. The final
+    // source-generation check also covers this SQLite read.
+    let scoped_ids = match (args.conversation.as_deref(), args.sender.as_deref()) {
+        (room, Some(sender)) => Some(Arc::new(storage.sender_message_ids(sender, room)?)),
+        (Some(room), None) => Some(Arc::new(storage.conversation_message_ids(room)?)),
+        (None, None) => None,
+    };
+    let empty_source = !single_archive && match &scoped_ids {
+        Some(ids) => ids.is_empty(),
+        None => !federated::has_selected_documents(&storage, doc_types.as_deref())?,
+    };
+    let (mut search_engine, mut total_indexed_docs) = if empty_source {
+        (None, 0)
+    } else {
+        open_lexical_index(&index_path, || storage.indexable_document_count())?
+    };
+    if let Some(engine) = &mut search_engine {
+        engine.check_database_account(&storage)?;
+        engine.set_fuzzy(config.search.fuzzy);
+        if !engine.is_current_for_storage(&storage)? {
+            warn!(
+                "Tantivy index does not match the stored archive; using SQLite FTS5. Run 'xf doctor --fix' to rebuild it from SQLite."
+            );
+            total_indexed_docs = usize::try_from(storage.indexable_document_count()?)?;
+            search_engine = None;
+        }
+    }
+    if !empty_source
+        && search_engine.is_none()
+        && config.search.fuzzy
+        && !matches!(effective_mode, SearchMode::Semantic)
+    {
+        warn!("Typo tolerance requires a Tantivy index; using exact SQLite FTS5 search");
+    }
+
+    if let Some(ids) = &scoped_ids {
+        total_indexed_docs = ids.len();
+    }
+
     // Two-tier search opens only the vector files needed for its requested blend.
-    let empty_dm_scope = scoped_ids.as_deref().is_some_and(HashSet::is_empty);
-    let vector_index = if !empty_dm_scope
+    let empty_scope = empty_source || scoped_ids.as_deref().is_some_and(HashSet::is_empty);
+    let vector_index = if !empty_scope
         && matches!(effective_mode, SearchMode::Semantic | SearchMode::Hybrid)
     {
-        let index = load_vector_index_cached(&storage, &db_path, &index_path)?;
+        let index = cache.load(&storage, &db_path, &index_path)?.0;
         if matches!(effective_mode, SearchMode::Semantic)
-            && !has_embeddings_for_types(doc_types.as_deref())
+            && !has_embeddings_for_types(&cache, doc_types.as_deref())
         {
             anyhow::bail!(
                 "{}",
@@ -1979,25 +2023,12 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         None => None,
     };
 
-    let cli_limit_passed = std::env::args_os().any(|a| {
-        let s = a.to_string_lossy();
-        s == "--limit"
-            || s == "-n"
-            || s.starts_with("--limit=")
-            || (s.starts_with("-n") && s.len() > 2 && s[2..].chars().all(|c| c.is_ascii_digit()))
-    });
-    let effective_limit = if cli_limit_passed {
-        args.limit
-    } else {
-        config.search.default_limit
-    };
-
     let mut reranker = xf::rerank_step::QueryReranker::configured(
         &config.semantic, args.rerank, args.reranker.as_deref(),
         (args.rerank_top != 100).then_some(args.rerank_top),
     );
     let rerank_enabled = reranker.is_some();
-    let limit_target = effective_limit.saturating_add(args.offset);
+    let limit_target = effective_limit.saturating_add(offset);
     let retrieval_target = reranker.as_ref().map_or(limit_target, |r| limit_target.max(r.top_k()));
     let needs_post_filter =
         since.is_some() || until.is_some() || args.replies_only || args.no_replies;
@@ -2117,7 +2148,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
 
     // Perform search based on mode
     let mut results = match effective_mode {
-        _ if empty_dm_scope => Vec::new(),
+        _ if empty_scope => Vec::new(),
         SearchMode::Lexical => {
             // Original lexical-only search (with SQLite FTS5 fallback when Tantivy is absent)
             // One lookahead distinguishes a complete boundary second from
@@ -2166,6 +2197,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             let effective_model = config.semantic.effective_model(args.model.as_deref());
             let effective_dims = config.semantic.effective_dimensions(args.dimensions);
             let query_config = resolve_primary_query_config(
+                    &cache,
                 &storage,
                 vector_index,
                 effective_model,
@@ -2178,7 +2210,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 Vec::new()
             } else {
                 let query_embedding = embed_query(query_config, &canonical_query)?;
-                VECTOR_INDEX_CACHE.current_meta(&storage, vector_index)?;
+                cache.current_meta(&storage, vector_index)?;
                 anyhow::ensure!(
                     query_embedding.len() == vector_index.dimension(),
                     "Primary query dimension mismatch"
@@ -2259,6 +2291,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 None
             } else {
                 Some(resolve_primary_query_config(
+                    &cache,
                     &storage,
                     primary_index,
                     effective_model,
@@ -2267,7 +2300,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 )?)
             };
             let canonical_query = canonicalize_for_embedding(&args.query);
-            let base_candidates = hybrid::candidate_count(effective_limit, args.offset)
+            let base_candidates = hybrid::candidate_count(effective_limit, offset)
                 .max(100)
                 .max(retrieval_target);
             let candidate_count = if needs_post_filter || needs_full_sort {
@@ -2313,7 +2346,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             } else {
                 Vec::new()
             };
-            VECTOR_INDEX_CACHE.current_meta(&storage, primary_index)?;
+            cache.current_meta(&storage, primary_index)?;
 
             // Fuse results using RRF before filtering/sorting so filters never starve top-K
             let fused = hybrid::rrf_fuse(&lexical_results, &semantic_results, fuse_limit, 0);
@@ -2373,7 +2406,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             let effective_dims = config.semantic.effective_dimensions(args.dimensions);
 
             let canonical_query = canonicalize_for_embedding(&args.query);
-            let base_candidates = hybrid::candidate_count(effective_limit, args.offset)
+            let base_candidates = hybrid::candidate_count(effective_limit, offset)
                 .max(100)
                 .max(retrieval_target);
             let candidate_count = if needs_post_filter || needs_full_sort {
@@ -2397,7 +2430,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 if index.is_empty() || canonical_query.is_empty() {
                     return Ok(Vec::new());
                 }
-                let meta = VECTOR_INDEX_CACHE.current_meta(&storage, index)?;
+                let meta = cache.current_meta(&storage, index)?;
                 let dimension = index.dimension();
                 anyhow::ensure!(
                     effective_dims.is_none_or(|dim| dim == dimension),
@@ -2444,7 +2477,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 };
             let blend = two_tier_cfg.blend_factor;
             let fast_index = if blend < 1.0 && storage.embedding_count_for_model("fast")? > 0 {
-                VECTOR_INDEX_CACHE
+                cache
                     .load_fast(&storage, &index_path)?
                     .filter(|idx| !idx.is_empty())
             } else {
@@ -2454,7 +2487,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
             let fast = fast_index
                 .map(|index| -> Result<_> {
                     let hits = search_tier(index, "fast", two_tier_cfg.fast_model.as_deref())?;
-                    Ok((VECTOR_INDEX_CACHE.current_meta(&storage, index)?, hits))
+                    Ok((cache.current_meta(&storage, index)?, hits))
                 })
                 .transpose();
             let fast = match fast {
@@ -2475,7 +2508,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                     let initial_page = search_preview_page(
                         &fast_results,
                         &args.sort,
-                        args.offset,
+                        offset,
                         effective_limit,
                     );
                     used_tiers.push(fast_meta);
@@ -2519,7 +2552,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                                 storage.lexical_generation()? == source_generation,
                                 "Archive changed during search; retry the query"
                             );
-                            if cli.format == OutputFormat::Text
+                            if single_archive && cli.format == OutputFormat::Text
                                 && output.stdout_is_tty()
                                 && !cli.quiet
                                 && !args.context
@@ -2587,10 +2620,10 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 (None, true) => {
                     // Quality-only searches have no usable fast fallback and
                     // therefore do not apply the optional-refinement deadline.
-                    let quality = VECTOR_INDEX_CACHE
+                    let quality = cache
                         .load_quality(&storage, &index_path)?
                         .context("Quality vector index unavailable")?;
-                    used_tiers.push(VECTOR_INDEX_CACHE.current_meta(&storage, quality)?);
+                    used_tiers.push(cache.current_meta(&storage, quality)?);
                     let hits =
                         search_tier(quality, "quality", two_tier_cfg.quality_model.as_deref())?;
                     prepare_phase(&hits)?
@@ -2603,8 +2636,8 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
                 }
                 (None, false) => {
                     primary_used = true;
-                    let primary = load_vector_index_cached(&storage, &db_path, &index_path)?;
-                    let model_id = primary_query_model_id(&storage)?;
+                    let primary = cache.load(&storage, &db_path, &index_path)?.0;
+                    let model_id = primary_query_model_id(&cache, &storage)?;
                     let hits = search_tier(primary, &model_id, None)?;
                     prepare_phase(&hits)?
                 }
@@ -2623,7 +2656,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
     apply_search_sort(&mut results, &args.sort);
 
     // Apply offset
-    let mut results: Vec<_> = results.into_iter().skip(args.offset).collect();
+    let mut results: Vec<_> = results.into_iter().skip(offset).collect();
     if effective_limit == 0 {
         results.clear();
     } else if results.len() > effective_limit {
@@ -2638,12 +2671,11 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
 
     // Hydrating whole conversations can span multiple SQLite reads. Finish
     // those reads before checking the source and vector generations.
-    let contexts = args
-        .context
+    let contexts = (single_archive && args.context)
         .then(|| build_dm_context(&results, &storage))
         .transpose()?;
     if primary_used {
-        let meta = VECTOR_INDEX_CACHE
+        let meta = cache
             .meta()
             .context("Missing primary vector cache metadata")?;
         anyhow::ensure!(
@@ -2666,6 +2698,21 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         "Archive changed during search; retry the query"
     );
     let search_elapsed = search_timer.stop();
+
+    Ok(SearchPage { results, contexts, storage, source_generation, elapsed: search_elapsed, refinement_note })
+}
+
+fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> {
+    let config = Config::load();
+    let target = SearchTarget {
+        db_path: get_db_path(cli),
+        index_path: get_index_path(cli),
+        offset: args.offset,
+        limit: search_limit(args, &config),
+        single_archive: true,
+    };
+    let SearchPage { results, contexts, elapsed: search_elapsed, refinement_note, .. } =
+        collect_search_page(cli, args, output, target, config.clone())?;
 
     if results.is_empty() {
         match cli.format {
@@ -2860,17 +2907,8 @@ fn open_lexical_index(
     }
 }
 
-fn load_vector_index_cached(
-    storage: &Storage,
-    db_path: &Path,
-    index_path: &Path,
-) -> Result<&'static VectorIndex> {
-    let (index, _loaded_now) = VECTOR_INDEX_CACHE.load(storage, db_path, index_path)?;
-    Ok(index)
-}
-
-fn has_embeddings_for_types(doc_types: Option<&[search::DocType]>) -> bool {
-    let Some(meta) = VECTOR_INDEX_CACHE.meta() else {
+fn has_embeddings_for_types(cache: &VectorIndexCache, doc_types: Option<&[search::DocType]>) -> bool {
+    let Some(meta) = cache.meta() else {
         return true;
     };
     if meta.embedding_count == 0 {

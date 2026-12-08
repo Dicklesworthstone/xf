@@ -1723,7 +1723,16 @@ First search after restart may be slower as the index loads. Subsequent searches
 
 ### Can I search multiple archives?
 
-Currently, `xf` supports one archive at a time. To switch archives, re-run `xf index` with the new path (use `--force` to clear the old data).
+Keep a database and index directory for each account. Pass each pair to `xf search-all` to search them together.
+
+```bash
+xf --db personal.db --index personal.idx index ~/archives/personal
+xf --db work.db --index work.idx index ~/archives/work
+xf search-all "release notes" --source personal.db personal.idx --source work.db work.idx
+xf search-all "release notes" --source personal.db personal.idx --source work.db work.idx --types dm --sort date-desc --limit 10 --format json
+```
+
+The command searches the explicitly listed archives using the same lexical, semantic, hybrid, and two-tier modes as `xf search`. Relevance interleaves each account's first match, then its second, in the source order you supplied. Date and engagement sorting apply across all accounts. `--offset` and `--limit` select a single global page. Each structured hit includes a `source` object with its database path and recorded account identity, including when you use `--fields`. With `--context`, conversations and match highlights stay tied to their originating account.
 
 ### What query syntax is supported?
 
