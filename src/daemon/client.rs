@@ -109,6 +109,8 @@ impl ClientConfig {
 /// Daemon client for sending requests to the model daemon.
 pub struct DaemonClient {
     config: ClientConfig,
+    /// Whether InferenceMode can replace this client with a local embedder.
+    allow_local_fallback: bool,
     /// Next request ID.
     next_id: u64,
 }
@@ -123,7 +125,11 @@ impl DaemonClient {
     /// Create a new client with custom configuration.
     #[must_use]
     pub const fn with_config(config: ClientConfig) -> Self {
-        Self { config, next_id: 1 }
+        Self {
+            config,
+            allow_local_fallback: true,
+            next_id: 1,
+        }
     }
 
     /// Select the configured endpoint for required or opportunistic inference.
@@ -702,9 +708,10 @@ impl InferenceMode {
     /// Create daemon-only mode (no fallback).
     #[must_use]
     pub fn daemon_only() -> Self {
-        Self::Daemon(DaemonClient::with_config(
-            ClientConfig::default().without_auto_spawn(),
-        ))
+        Self::Daemon(DaemonClient {
+            allow_local_fallback: false,
+            ..DaemonClient::with_config(ClientConfig::default().without_auto_spawn())
+        })
     }
 
     /// Create direct-only mode.
@@ -716,30 +723,20 @@ impl InferenceMode {
     /// Embed texts, falling back to direct inference on daemon failure.
     ///
     /// # Errors
-    /// Returns an error if both daemon and direct inference fail.
+    /// Returns daemon errors in daemon-only mode, or a local error if fallback fails.
     pub async fn embed(&mut self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
         match self {
             Self::Daemon(client) => match client.embed(texts, None, None).await {
                 Ok(vectors) => Ok(vectors),
+                Err(error) if !client.allow_local_fallback => Err(error),
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
                         "daemon embed failed, upgrading to direct in-process fallback"
                     );
-                    let embedder: Box<dyn crate::embedder::Embedder> =
-                        if crate::fastembed_embedder::fastembed_model_downloaded(
-                            &fastembed::EmbeddingModel::AllMiniLML6V2,
-                        ) {
-                            crate::model_registry::ModelRegistry::new()
-                                .cached_embedder_by_name(
-                                    crate::model_registry::EMBEDDER_MINILM_L6_V2,
-                                )
-                                .unwrap_or_else(|_| {
-                                    Box::new(crate::hash_embedder::HashEmbedder::default())
-                                })
-                        } else {
-                            Box::new(crate::hash_embedder::HashEmbedder::default())
-                        };
+                    let embedder = crate::model_registry::ModelRegistry::new()
+                        .cached_embedder_by_name(super::models::default_embedder_name())
+                        .unwrap_or_else(|_| Box::new(crate::hash_embedder::HashEmbedder::default()));
                     let vectors = embedder.embed_batch(texts)?;
                     *self = Self::Direct(embedder);
                     Ok(vectors)
@@ -1164,6 +1161,24 @@ mod tests {
             }
             InferenceMode::Direct(_) => panic!("expected Daemon variant"),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_only_propagates_failure_without_switching_models() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut mode = InferenceMode::daemon_only();
+        let InferenceMode::Daemon(client) = &mut mode else {
+            panic!("expected a daemon client");
+        };
+        client.config.socket_path = directory.path().join("absent.sock");
+        client.config.max_retries = 0;
+        for _ in 0..2 {
+            let error = mode.embed(&["a query"]).await.expect_err("required daemon");
+            assert!(error.to_string().contains("daemon not running"));
+            assert!(matches!(mode, InferenceMode::Daemon(_)));
+        }
+        Ok(())
     }
 
     #[test]

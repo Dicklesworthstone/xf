@@ -13,6 +13,18 @@ use crate::reranker::{Reranker, RerankerError};
 
 use super::protocol::LoadedModelInfo;
 
+/// Use installed MiniLM weights when available, otherwise use the built-in
+/// embedder. Both the protocol default and local fallback use this selection.
+pub(super) fn default_embedder_name() -> &'static str {
+    if crate::fastembed_embedder::fastembed_model_downloaded(
+        &fastembed::EmbeddingModel::AllMiniLML6V2,
+    ) {
+        crate::model_registry::EMBEDDER_MINILM_L6_V2
+    } else {
+        crate::model_registry::EMBEDDER_HASH_FNV1A_384
+    }
+}
+
 /// A completed load and the time its model became available.
 struct LoadedModel<T: ?Sized> {
     model: Arc<T>,
@@ -214,7 +226,11 @@ impl ModelManager {
     /// subsequently evicts the model. Callers need not hold the manager lock
     /// while running inference.
     pub fn get_embedder(&self, name: &str) -> Result<Arc<dyn Embedder>, EmbedderError> {
-        let name = ModelRegistry::canonical_embedder_name(name).unwrap_or(name);
+        let name = if name == "default" {
+            default_embedder_name()
+        } else {
+            ModelRegistry::canonical_embedder_name(name).unwrap_or(name)
+        };
         let (slot, retired) = {
             let mut cache = self.cache();
             if let Some(entry) = cache.embedders.get_mut(name) {
@@ -274,7 +290,15 @@ impl ModelManager {
     /// The returned handle remains valid after cache eviction, allowing
     /// inference to run without holding the manager lock.
     pub fn get_reranker(&self, name: &str) -> Result<Option<Arc<dyn Reranker>>, RerankerError> {
-        let name = ModelRegistry::canonical_reranker_name(name).unwrap_or(name);
+        let name = if name == "default" {
+            if crate::flashrank_reranker::FlashRankReranker::is_available() {
+                crate::model_registry::RERANKER_FLASHRANK_NANO
+            } else {
+                crate::model_registry::RERANKER_HASH
+            }
+        } else {
+            ModelRegistry::canonical_reranker_name(name).unwrap_or(name)
+        };
         // Handle "none" case
         if name == "none" || name.is_empty() {
             return Ok(None);
@@ -583,6 +607,31 @@ mod loading_tests {
             );
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn protocol_defaults_share_the_named_model_cache_entries() -> anyhow::Result<()> {
+        let manager = ModelManager::with_loaders(2, |_| Ok(embedder()), |_| Ok(Some(reranker())));
+        let default_embedder = manager.get_embedder("default")?;
+        let default_reranker = manager.get_reranker("default")?.unwrap();
+        let models = manager.loaded_models();
+        let embedding = models.iter().find(|m| m.model_type == "embedder").unwrap();
+        let ranking = models.iter().find(|m| m.model_type == "reranker").unwrap();
+        assert!(matches!(
+            embedding.name.as_str(),
+            crate::model_registry::EMBEDDER_HASH_FNV1A_384
+                | crate::model_registry::EMBEDDER_MINILM_L6_V2
+        ));
+        assert!(matches!(
+            ranking.name.as_str(),
+            crate::model_registry::RERANKER_HASH | crate::model_registry::RERANKER_FLASHRANK_NANO
+        ));
+        let named_embedder = manager.get_embedder(&embedding.name)?;
+        let named_reranker = manager.get_reranker(&ranking.name)?.unwrap();
+        assert!(Arc::ptr_eq(&default_embedder, &named_embedder));
+        assert!(Arc::ptr_eq(&default_reranker, &named_reranker));
+        assert_eq!(manager.total_models(), 2);
+        Ok(())
     }
 
     #[test]

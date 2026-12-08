@@ -3503,33 +3503,21 @@ async fn test_daemon_healthy_after_reranker_errors() {
     );
 }
 
-/// Test rerank with no explicit model (client uses "default" internally).
-///
-/// When `None` is passed for the model, the client substitutes `"default"`.
-/// The daemon should handle this gracefully without crashing.
+/// Omitted model names resolve to installed defaults, including on hosts with
+/// only the built-in embedder and reranker. Both requests use the real daemon.
 #[tokio::test]
 #[serial]
-async fn test_rerank_with_no_model_specified() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("xf=debug,daemon_e2e=debug")
-        .try_init();
-
-    let daemon = DaemonProcess::spawn().await.expect("spawn daemon");
+async fn daemon_serves_default_embedding_and_reranking_models() -> anyhow::Result<()> {
+    let daemon = DaemonProcess::spawn().await?;
     let mut client = DaemonClient::with_socket_path(daemon.socket_path.clone());
 
-    // None becomes "default" via client.rerank()'s unwrap_or("default")
-    let result = client.rerank("test query", &["doc"], None).await;
-
-    // Result depends on what the "default" reranker resolves to.
-    // The important thing is the daemon doesn't crash.
-    tracing::info!(
-        success = result.is_ok(),
-        "rerank with no model specified handled without crash"
-    );
-
-    // Daemon should still be healthy regardless
-    let health = client.health().await.expect("health check");
-    assert!(health.uptime_secs < 30);
+    let vectors = client.embed(&["example query"], None, None).await?;
+    assert_eq!(vectors.len(), 1);
+    assert_eq!(vectors[0].len(), 384);
+    let scores = client.rerank("example", &["example query", "other"], None).await?;
+    assert_eq!(scores.len(), 2);
+    assert!(scores.iter().all(|score| score.is_finite()));
+    Ok(())
 }
 
 // =============================================================================
