@@ -419,6 +419,102 @@ pub fn generate_embeddings(storage: &Storage, show_progress: bool) -> Result<()>
     )
 }
 
+/// Independent results of publishing the two embedding slots.
+#[derive(Debug)]
+#[must_use]
+pub struct TwoTierEmbeddingOutcome {
+    /// Fast-slot generation and publication result.
+    pub fast: Result<()>,
+    /// Quality-slot generation and publication result.
+    pub quality: Result<()>,
+}
+
+impl TwoTierEmbeddingOutcome {
+    /// Finish after preserving any successful pass.
+    ///
+    /// # Errors
+    /// Reports both pass outcomes if either pass failed.
+    pub fn into_result(self) -> Result<()> {
+        if self.fast.is_ok() && self.quality.is_ok() {
+            return Ok(());
+        }
+        let describe = |result: Result<()>| match result {
+            Ok(()) => "completed".to_string(),
+            Err(error) => format!("failed: {:#}", anyhow::Error::new(error)),
+        };
+        Err(anyhow::anyhow!(
+            "Two-tier embeddings incomplete: fast pass {}; quality pass {}",
+            describe(self.fast),
+            describe(self.quality)
+        )
+        .into())
+    }
+}
+
+/// Generate and atomically publish each SQLite embedding slot independently.
+///
+/// A failed model or slot publication does not prevent the other pass. Callers
+/// can publish vector files for successful slots before reporting partial failure.
+///
+/// # Errors
+/// Rejects invalid configuration before either pass starts. Execution errors are
+/// retained in the returned outcome for each slot.
+pub fn generate_two_tier_embeddings(
+    storage: &Storage,
+    config: &EmbeddingConfig,
+) -> Result<TwoTierEmbeddingOutcome> {
+    use crate::model_registry::{EMBEDDER_HASH_FNV1A_384, EMBEDDER_MINILM_L6_V2};
+    use colored::Colorize;
+
+    if !config.two_tier {
+        return Err(anyhow::anyhow!("Two-tier embedding generation requires two_tier").into());
+    }
+    config.validate()?;
+    if config.show_progress {
+        crate::output::Output::write_stdout_line("");
+        crate::output::Output::write_stdout_line(&format!(
+            "{}",
+            "Two-tier embedding: generating fast + quality embeddings..."
+                .bold()
+                .cyan()
+        ));
+    }
+    let run_pass = |slot: &str, label: &str, model: &str| {
+        if config.show_progress {
+            crate::output::Output::write_stdout_line(&format!(
+                "  {} {label} pass (model: {})",
+                "→".cyan(),
+                model.dimmed()
+            ));
+        }
+        let pass = EmbeddingConfig {
+            show_progress: config.show_progress,
+            model: Some(model.to_string()),
+            dimensions: config.dimensions,
+            ..EmbeddingConfig::default()
+        };
+        generate_embeddings_for_model(storage, &pass, slot)
+            .with_context(|| format!("{slot} model '{model}'"))
+    };
+    let fast = run_pass(
+        "fast",
+        "Fast",
+        config
+            .fast_model
+            .as_deref()
+            .unwrap_or(EMBEDDER_HASH_FNV1A_384),
+    );
+    let quality = run_pass(
+        "quality",
+        "Quality",
+        config
+            .quality_model
+            .as_deref()
+            .unwrap_or(EMBEDDER_MINILM_L6_V2),
+    );
+    Ok(TwoTierEmbeddingOutcome { fast, quality })
+}
+
 /// Generate embeddings with full configuration options.
 ///
 /// When `config.use_semantic` is true, uses the FastEmbed MiniLM model for
@@ -427,6 +523,8 @@ pub fn generate_embeddings(storage: &Storage, show_progress: bool) -> Result<()>
 ///
 /// When `config.use_semantic` is false (default), uses hash-based embeddings
 /// which are much faster but only capture lexical similarity.
+/// Two-tier mode attempts both passes and retains each successful slot even
+/// when its peer fails; the returned error describes both outcomes.
 ///
 /// # Errors
 ///
@@ -448,69 +546,10 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
     // Type alias for embedding records: (doc_id, doc_type, embedding, content_hash)
     type EmbedRecord = (String, String, Vec<f32>, Option<[u8; 32]>);
 
-    // Validate both tiers before the first pass can publish vectors or download weights.
-    config.validate()?;
-
-    // Two-tier mode: run two separate embedding passes
     if config.two_tier {
-        if config.show_progress {
-            crate::output::Output::write_stdout_line("");
-            crate::output::Output::write_stdout_line(&format!(
-                "{}",
-                "Two-tier embedding: generating fast + quality embeddings..."
-                    .bold()
-                    .cyan()
-            ));
-        }
-
-        // Pass 1: Fast model
-        let fast_model = config
-            .fast_model
-            .clone()
-            .unwrap_or_else(|| "hash-fnv1a-384".to_string());
-        if config.show_progress {
-            crate::output::Output::write_stdout_line(&format!(
-                "  {} Fast pass (model: {})",
-                "→".cyan(),
-                fast_model.dimmed()
-            ));
-        }
-        let fast_config = EmbeddingConfig {
-            show_progress: config.show_progress,
-            use_semantic: false,
-            model: Some(fast_model),
-            dimensions: config.dimensions,
-            two_tier: false,
-            fast_model: None,
-            quality_model: None,
-        };
-        generate_embeddings_for_model(storage, &fast_config, "fast")?;
-
-        // Pass 2: Quality model
-        let quality_model = config
-            .quality_model
-            .clone()
-            .unwrap_or_else(|| "all-MiniLM-L6-v2".to_string());
-        if config.show_progress {
-            crate::output::Output::write_stdout_line(&format!(
-                "  {} Quality pass (model: {})",
-                "→".cyan(),
-                quality_model.dimmed()
-            ));
-        }
-        let quality_config = EmbeddingConfig {
-            show_progress: config.show_progress,
-            use_semantic: true,
-            model: Some(quality_model),
-            dimensions: config.dimensions,
-            two_tier: false,
-            fast_model: None,
-            quality_model: None,
-        };
-        generate_embeddings_for_model(storage, &quality_config, "quality")?;
-
-        return Ok(());
+        return generate_two_tier_embeddings(storage, config)?.into_result();
     }
+    config.validate()?;
 
     let embed_start = Instant::now();
 
@@ -1467,6 +1506,103 @@ mod tests {
         generate_embeddings(&storage, false)?;
         assert_eq!(rows("like")?, repaired);
         assert_eq!(rows("bookmark")?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn independent_tier_outcome_preserves_nested_error_sources() {
+        let failure: crate::Result<()> = Err(anyhow::anyhow!("injected inner storage failure")
+            .context("storage publication context")
+            .into());
+        let outcome = crate::TwoTierEmbeddingOutcome {
+            fast: crate::error::ResultExt::with_context(failure, || {
+                "fast model 'hash'".to_string()
+            }),
+            quality: Ok(()),
+        };
+        let message = outcome.into_result().unwrap_err().to_string();
+        for detail in [
+            "fast pass failed",
+            "fast model 'hash'",
+            "storage publication context",
+            "injected inner storage failure",
+            "quality pass completed",
+        ] {
+            assert!(message.contains(detail), "Missing {detail:?} in {message}");
+        }
+    }
+
+    #[test]
+    fn independent_tiers_preserve_failed_slots_and_report_each_outcome() -> Result<()> {
+        use crate::{EmbeddingConfig, generate_two_tier_embeddings};
+
+        for rejected in ["fast", "quality", "both"] {
+            let mut storage = Storage::open_memory()?;
+            storage.store_likes(&[Like {
+                tweet_id: "9007199254740993".into(),
+                full_text: Some("independent tier publication".into()),
+                expanded_url: None,
+            }])?;
+            let mut config = EmbeddingConfig {
+                show_progress: false,
+                two_tier: true,
+                fast_model: Some("hash".into()),
+                quality_model: Some("hash".into()),
+                dimensions: Some(128),
+                ..EmbeddingConfig::default()
+            };
+            generate_two_tier_embeddings(&storage, &config)?.into_result()?;
+            let generations = [
+                storage.get_embedding_generation("fast")?,
+                storage.get_embedding_generation("quality")?,
+            ];
+            let predicate = match rejected {
+                "fast" => "NEW.model_id = 'fast'",
+                "quality" => "NEW.model_id = 'quality'",
+                _ => "1",
+            };
+            storage.connection().execute_batch(&format!(
+                "CREATE TRIGGER reject_tier BEFORE INSERT ON embeddings WHEN {predicate}
+                 BEGIN SELECT RAISE(ABORT, 'injected slot publication failure'); END;"
+            ))?;
+            config.dimensions = Some(256);
+            let outcome = generate_two_tier_embeddings(&storage, &config)?;
+            assert_eq!(outcome.fast.is_err(), rejected != "quality");
+            assert_eq!(outcome.quality.is_err(), rejected != "fast");
+            for (slot, previous) in ["fast", "quality"].into_iter().zip(generations) {
+                let failed = rejected == slot || rejected == "both";
+                assert_eq!(storage.embedding_count_for_model(slot)?, 1);
+                assert_eq!(
+                    storage.sample_embedding(slot)?.unwrap().len(),
+                    if failed { 128 } else { 256 }
+                );
+                assert_eq!(storage.get_embedding_generation(slot)? == previous, failed);
+                assert_eq!(
+                    storage.get_embedding_model(slot)?.as_deref(),
+                    Some("hash-fnv1a-384")
+                );
+            }
+            let message = outcome.into_result().unwrap_err().to_string();
+            assert!(
+                message.contains("injected slot publication failure"),
+                "{message}"
+            );
+            for slot in ["fast", "quality"] {
+                let status = if rejected == slot || rejected == "both" {
+                    "failed"
+                } else {
+                    "completed"
+                };
+                assert!(
+                    message.contains(&format!("{slot} pass {status}")),
+                    "{message}"
+                );
+            }
+        }
+
+        let storage = Storage::open_memory()?;
+        assert!(generate_two_tier_embeddings(&storage, &EmbeddingConfig::default()).is_err());
+        assert_eq!(storage.embedding_count()?, 0);
         Ok(())
     }
 

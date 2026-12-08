@@ -973,66 +973,79 @@ fn generate_embeddings_sync(
     index_path: &Path,
     output: &Output,
 ) -> Result<()> {
-    xf::generate_embeddings_with_config(storage, embed_config)?;
-
     if embed_config.two_tier {
-        let fast_stats = write_vector_index_named(
-            index_path,
-            storage,
-            VECTOR_INDEX_FAST_FILENAME,
-            Some("fast"),
-        )?;
-        if !quiet && fast_stats.record_count > 0 {
-            output.print(&format!(
-                "  [green]✓[/] Fast vector index written ({} records, {})",
-                format_number_usize(fast_stats.record_count),
-                format_bytes(fast_stats.file_size)
-            ));
+        let mut outcome = xf::generate_two_tier_embeddings(storage, embed_config)?;
+        let mut primary: Option<(&str, xf::vector::WriteVectorIndexStats)> = None;
+        for (slot, label, filename, result) in [
+            (
+                "fast",
+                "Fast",
+                VECTOR_INDEX_FAST_FILENAME,
+                &mut outcome.fast,
+            ),
+            (
+                "quality",
+                "Quality",
+                VECTOR_INDEX_QUALITY_FILENAME,
+                &mut outcome.quality,
+            ),
+        ] {
+            if result.is_err() {
+                continue;
+            }
+            match write_vector_index_named(index_path, storage, filename, Some(slot)) {
+                Ok(stats) => {
+                    if !quiet && stats.record_count > 0 {
+                        output.print(&format!(
+                            "  [green]✓[/] {label} vector index written ({} records, {})",
+                            format_number_usize(stats.record_count),
+                            format_bytes(stats.file_size)
+                        ));
+                    }
+                    // Prefer populated quality, then successful fast. If only an
+                    // empty tier succeeded, never promote its failed peer's old slot.
+                    if primary.is_none() || stats.record_count > 0 {
+                        primary = Some((slot, stats));
+                    }
+                }
+                Err(error) => {
+                    *result = Err(error.context(format!(
+                        "Could not publish the {slot} vector file; the completed SQLite embeddings remain available"
+                    )).into());
+                }
+            }
         }
+        if let Some((slot, stats)) = primary {
+            if let Err(error) = storage.set_primary_embedding_model_id(slot) {
+                let result = if slot == "quality" {
+                    &mut outcome.quality
+                } else {
+                    &mut outcome.fast
+                };
+                *result = Err(error
+                    .context(format!(
+                        "Could not select the published {slot} slot as primary"
+                    ))
+                    .into());
+            } else if !quiet && stats.record_count > 0 {
+                output.print(&format!(
+                    "  [green]✓[/] Vector index written ({} records, {})",
+                    format_number_usize(stats.record_count),
+                    format_bytes(stats.file_size)
+                ));
+            }
+        }
+        return outcome.into_result().map_err(Into::into);
+    }
 
-        let quality_stats = write_vector_index_named(
-            index_path,
-            storage,
-            VECTOR_INDEX_QUALITY_FILENAME,
-            Some("quality"),
-        )?;
-        if !quiet && quality_stats.record_count > 0 {
-            output.print(&format!(
-                "  [green]✓[/] Quality vector index written ({} records, {})",
-                format_number_usize(quality_stats.record_count),
-                format_bytes(quality_stats.file_size)
-            ));
-        }
-
-        // Select the primary slot without relabeling another model's vectors.
-        let primary_model_id = if quality_stats.record_count > 0 {
-            "quality"
-        } else {
-            "fast"
-        };
-        // Both canonical files are already published; select without writing one twice.
-        storage.set_primary_embedding_model_id(primary_model_id)?;
-        let vector_stats = if primary_model_id == "quality" {
-            quality_stats
-        } else {
-            fast_stats
-        };
-        if !quiet && vector_stats.record_count > 0 {
-            output.print(&format!(
-                "  [green]✓[/] Vector index written ({} records, {})",
-                format_number_usize(vector_stats.record_count),
-                format_bytes(vector_stats.file_size)
-            ));
-        }
-    } else {
-        let vector_stats = write_primary_vector_index(index_path, storage, "default")?;
-        if !quiet && vector_stats.record_count > 0 {
-            output.print(&format!(
-                "  [green]✓[/] Vector index written ({} records, {})",
-                format_number_usize(vector_stats.record_count),
-                format_bytes(vector_stats.file_size)
-            ));
-        }
+    xf::generate_embeddings_with_config(storage, embed_config)?;
+    let vector_stats = write_primary_vector_index(index_path, storage, "default")?;
+    if !quiet && vector_stats.record_count > 0 {
+        output.print(&format!(
+            "  [green]✓[/] Vector index written ({} records, {})",
+            format_number_usize(vector_stats.record_count),
+            format_bytes(vector_stats.file_size)
+        ));
     }
 
     Ok(())
@@ -6331,6 +6344,37 @@ mod cache_tests {
 
     fn store_sample_embedding(storage: &Storage, doc_id: &str) -> Result<()> {
         storage.store_embedding(doc_id, "tweet", &[0.1, 0.2], None)
+    }
+
+    #[test]
+    fn independent_empty_tier_never_promotes_its_failed_peers_previous_slot() -> Result<()> {
+        let (_dir, _db, index_path, storage) = create_storage()?;
+        let config = xf::EmbeddingConfig {
+            show_progress: false,
+            two_tier: true,
+            fast_model: Some("hash".into()),
+            quality_model: Some("hash".into()),
+            ..xf::EmbeddingConfig::default()
+        };
+        let output = xf::output::Output::new_piped();
+        super::generate_embeddings_sync(true, &config, &storage, &index_path, &output)?;
+        assert_eq!(storage.primary_embedding_model_id()?, "fast");
+
+        storage.store_embedding_with_model("old", "tweet", &[1.0, 0.0], None, "fast")?;
+        let previous = storage.get_embedding_generation("fast")?;
+        storage.connection().execute_batch(
+            "CREATE TRIGGER reject_fast BEFORE INSERT ON meta
+             WHEN NEW.key = 'embedding_model.fast'
+             BEGIN SELECT RAISE(ABORT, 'fast metadata unavailable'); END;",
+        )?;
+        let error = super::generate_embeddings_sync(true, &config, &storage, &index_path, &output)
+            .unwrap_err();
+        assert!(error.to_string().contains("fast pass failed"), "{error}");
+        assert_eq!(storage.primary_embedding_model_id()?, "quality");
+        assert_eq!(storage.embedding_count_for_model("quality")?, 0);
+        assert_eq!(storage.embedding_count_for_model("fast")?, 1);
+        assert_eq!(storage.get_embedding_generation("fast")?, previous);
+        Ok(())
     }
 
     #[test]

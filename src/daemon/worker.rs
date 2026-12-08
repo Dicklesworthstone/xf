@@ -239,7 +239,7 @@ impl EmbeddingWorker {
                         })
                         .await
                         .map_err(anyhow::Error::from)
-                        .flatten();
+                        .and_then(std::convert::identity);
                         if let Err(error) = persistence {
                             error!("Cannot persist embedding job failure: {error}");
                         }

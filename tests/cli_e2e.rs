@@ -2504,6 +2504,193 @@ fn index_tier_models_publish_the_requested_hash_widths() {
 }
 
 #[test]
+fn independent_sync_tiers_publish_the_successful_peer_after_sql_failure() {
+    for rejected in ["fast", "quality", "both"] {
+        let (_archive, archive_path) = create_minimal_archive();
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("archive.db");
+        let index = dir.path().join("index");
+        let run = |width: &str| {
+            let mut command = xf_cmd_with_isolated_models(&db, &index);
+            command.arg("index").arg(&archive_path).args([
+                "--fast-model",
+                "hash",
+                "--quality-model",
+                "hash",
+                "--dimensions",
+                width,
+                "--sync-embeddings",
+            ]);
+            command
+        };
+        run("128").assert().success();
+        let storage = Storage::open_existing(&db).unwrap();
+        let previous: Vec<_> = [
+            ("fast", xf::vector::VECTOR_INDEX_FAST_FILENAME),
+            ("quality", xf::vector::VECTOR_INDEX_QUALITY_FILENAME),
+        ]
+        .into_iter()
+        .map(|(slot, filename)| {
+            (
+                slot,
+                filename,
+                storage.get_embedding_generation(slot).unwrap(),
+                fs::read(index.join(filename)).unwrap(),
+            )
+        })
+        .collect();
+        let predicate = match rejected {
+            "fast" => "NEW.model_id = 'fast'",
+            "quality" => "NEW.model_id = 'quality'",
+            _ => "1",
+        };
+        storage
+            .connection()
+            .execute_batch(&format!(
+                "CREATE TRIGGER reject_tier BEFORE INSERT ON embeddings WHEN {predicate}
+             BEGIN SELECT RAISE(ABORT, 'injected slot publication failure'); END;"
+            ))
+            .unwrap();
+        drop(storage);
+
+        let result = run("256")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Two-tier embeddings incomplete"))
+            .stderr(predicate::str::contains(
+                "injected slot publication failure",
+            ));
+        if rejected != "both" {
+            let label = if rejected == "fast" {
+                "Quality"
+            } else {
+                "Fast"
+            };
+            result.stdout(predicate::str::contains(format!(
+                "{label} vector index written"
+            )));
+        }
+        let storage = Storage::open_existing(&db).unwrap();
+        let primary = if rejected == "quality" {
+            "fast"
+        } else {
+            "quality"
+        };
+        assert_eq!(storage.primary_embedding_model_id().unwrap(), primary);
+        for (slot, filename, generation, bytes) in previous {
+            let failed = rejected == slot || rejected == "both";
+            assert_eq!(
+                storage.get_embedding_generation(slot).unwrap() == generation,
+                failed
+            );
+            let vectors = VectorIndex::load_current_named(&index, &storage, filename, slot)
+                .unwrap()
+                .unwrap();
+            assert_eq!(vectors.dimension(), if failed { 128 } else { 256 });
+            assert_eq!(
+                storage.sample_embedding(slot).unwrap().unwrap().len(),
+                vectors.dimension()
+            );
+            if failed {
+                assert_eq!(fs::read(index.join(filename)).unwrap(), bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn independent_sync_tiers_continue_after_a_peer_cache_write_fails() {
+    for blocked_slot in ["fast", "quality"] {
+        let (_archive, archive_path) = create_minimal_archive();
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("archive.db");
+        let index = dir.path().join("index");
+        let run = |width: &str| {
+            let mut command = xf_cmd_with_isolated_models(&db, &index);
+            command.arg("index").arg(&archive_path).args([
+                "--fast-model",
+                "hash",
+                "--quality-model",
+                "hash",
+                "--dimensions",
+                width,
+                "--sync-embeddings",
+            ]);
+            command
+        };
+        run("128").assert().success();
+        let (filename, peer, peer_filename) = if blocked_slot == "fast" {
+            (
+                xf::vector::VECTOR_INDEX_FAST_FILENAME,
+                "quality",
+                xf::vector::VECTOR_INDEX_QUALITY_FILENAME,
+            )
+        } else {
+            (
+                xf::vector::VECTOR_INDEX_QUALITY_FILENAME,
+                "fast",
+                xf::vector::VECTOR_INDEX_FAST_FILENAME,
+            )
+        };
+        let previous = Storage::open_existing(&db)
+            .unwrap()
+            .get_embedding_generation(blocked_slot)
+            .unwrap();
+        let destination = index.join(filename);
+        let previous_bytes = fs::read(&destination).unwrap();
+        let old_cache = dir.path().join("previous.idx");
+        fs::rename(&destination, &old_cache).unwrap();
+        fs::create_dir(&destination).unwrap();
+
+        run("256")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "Could not publish the {blocked_slot} vector file"
+            )))
+            .stderr(predicate::str::contains(format!("{peer} pass completed")));
+        let storage = Storage::open_existing(&db).unwrap();
+        assert_eq!(storage.primary_embedding_model_id().unwrap(), peer);
+        assert_ne!(
+            storage.get_embedding_generation(blocked_slot).unwrap(),
+            previous
+        );
+        assert_eq!(
+            storage
+                .sample_embedding(blocked_slot)
+                .unwrap()
+                .unwrap()
+                .len(),
+            256
+        );
+        assert_eq!(
+            VectorIndex::load_current_named(&index, &storage, peer_filename, peer)
+                .unwrap()
+                .unwrap()
+                .dimension(),
+            256
+        );
+
+        // The old cache remains untouched and must fail the new SQLite generation check.
+        fs::rename(&destination, dir.path().join("blocked-destination")).unwrap();
+        fs::rename(&old_cache, &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), previous_bytes);
+        assert_eq!(
+            VectorIndex::load_named(&index, filename)
+                .unwrap()
+                .unwrap()
+                .dimension(),
+            128
+        );
+        assert!(
+            VectorIndex::load_current_named(&index, &storage, filename, blocked_slot)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn invalid_index_models_preserve_the_archive_before_force_or_download() {
     let (_archive, archive_path) = create_minimal_archive();
     let dir = TempDir::new().unwrap();

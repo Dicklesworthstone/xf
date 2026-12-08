@@ -544,6 +544,12 @@ supported by both models. Model names and dimension compatibility are checked
 before archive changes, model downloads, or background submission. These rules
 are the same with `--sync-embeddings` and with daemon background jobs.
 
+Synchronous two-tier indexing attempts both models independently. A successful
+tier remains available if its peer fails; `xf` reports which pass failed and exits
+nonzero. Generation or database publication failures preserve that tier's previous
+vectors. If only a vector-file write fails, the completed SQLite embeddings remain
+available for recovery, and an older cache is rejected by its generation check.
+
 ### `xf search <query>`
 
 Search the indexed archive.
