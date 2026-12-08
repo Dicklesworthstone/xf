@@ -5546,3 +5546,49 @@ fn sparse_tweet_archives_preserve_threads_reply_filters_and_vectors() {
         );
     }
 }
+
+#[test]
+fn extract_only_force_preserves_existing_archive_on_missing_or_corrupt_parts() {
+    use std::io::Write;
+
+    let dir = TempDir::new().unwrap();
+    let dest = dir.path().join("extracted");
+    let data = dest.join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("manifest.js"), SAMPLE_MANIFEST).unwrap();
+    fs::write(data.join("tweets.js"), SAMPLE_TWEETS).unwrap();
+    let source = dir.path().join("replacement.zip");
+    let db = dir.path().join("absent.db");
+    let index = dir.path().join("absent-index");
+    let manifest = format!("window.YTD.manifest = {}", serde_json::json!({
+        "userInfo": {"accountId":"999999999", "userName":"test_user"},
+        "dataTypes":{"like":{"files":[{"fileName":"data/likes-extra.js","count":"2"}]}}
+    }));
+    for extra in [None, Some("window.YTD.like.part1 = [broken"), Some(SAMPLE_LIKES)] {
+        let mut zip = zip::ZipWriter::new(fs::File::create(&source).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("data/manifest.js", options).unwrap();
+        zip.write_all(manifest.as_bytes()).unwrap();
+        if let Some(part) = extra {
+            zip.start_file("data/likes-extra.js", options).unwrap();
+            zip.write_all(part.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let result = xf_cmd_with_isolated_models(&db, &index)
+            .arg("import").arg(&source).arg("--output").arg(&dest)
+            .args(["--force", "--no-index"]).output().unwrap();
+        if extra == Some(SAMPLE_LIKES) {
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert_eq!(fs::read_to_string(data.join("likes-extra.js")).unwrap(), SAMPLE_LIKES);
+            assert!(!data.join("tweets.js").exists());
+        } else {
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("kept the existing extraction"));
+            assert_eq!(fs::read_to_string(data.join("tweets.js")).unwrap(), SAMPLE_TWEETS);
+            assert_eq!(fs::read_to_string(data.join("manifest.js")).unwrap(), SAMPLE_MANIFEST);
+        }
+        assert!(!db.exists());
+        assert!(!index.exists());
+    }
+}

@@ -722,6 +722,12 @@ fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> 
     let parser = ArchiveParser::new(&extracted);
     if replacing {
         archive_identity(&parser)?;
+        // Indexed imports retain the previous extraction until the archive
+        // transaction commits. Extract-only replacements have no later rollback.
+        if args.no_index && fs::read_dir(&output_dir)?.next().transpose()?.is_some() {
+            index_input::validate_extraction(&parser)
+                .context("Replacement archive failed validation; kept the existing extraction")?;
+        }
     } else {
         parser.parse_manifest()?;
     }

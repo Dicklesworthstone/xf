@@ -36,6 +36,18 @@ impl Collection {
     }
 }
 
+/// Check the supported record files before overwriting an existing extraction.
+/// Each collection is dropped before reading the next. This opens no database
+/// or index and does not generate embeddings.
+pub(super) fn validate_extraction(parser: &ArchiveParser) -> Result<()> {
+    parser.parse_profile().context("Reading archive profile")?;
+    for kind in DataType::all() {
+        Collection::parse(parser, &kind)
+            .with_context(|| format!("Reading {kind:?} records"))?;
+    }
+    Ok(())
+}
+
 /// Finish reading every selected input before opening either destination. The
 /// importer can then use precisely the records that passed validation, even
 /// when the source directory is modified while waiting for a writer lock.
