@@ -585,7 +585,7 @@ xf search "meeting" --types dm --context
 xf search "meeting" --types dm --context --format json
 ```
 
-To search one conversation, copy its `conversation_id` from `xf list conversations --format json`, then run `xf search "meeting" --conversation "$conversation_id"`. The restriction applies before keyword and vector ranking, reranking, and pagination in every search mode. To find what one person wrote across direct and group conversations, run `xf search "meeting" --sender "$sender_id"`. Combine `--sender` and `--conversation` to search that person's messages in one conversation. Both flags imply `--types dm`. Add `--context` to read the whole conversation with just the matching messages marked.
+To search one conversation, copy its `conversation_id` from `xf list conversations --format json`, then run `xf search "meeting" --conversation "$conversation_id"`. The restriction applies before keyword and vector ranking, reranking, and pagination in every search mode. To find what one person wrote across direct and group conversations, run `xf search "meeting" --sender "$sender_id"`. Combine `--sender` and `--conversation` to search that person's messages in one conversation. To search both sides of conversations with an account, including groups where they appear only in membership events, use `--participant ID`. For example, `xf search "meeting" --participant 123 --sender 456` finds what account 456 wrote in rooms that included 123. All three filters imply `--types dm`. Add `--context` to read the whole conversation with just the matching messages marked.
 
 **Search Modes:**
 

@@ -32,7 +32,7 @@ fn fixture(path: &Path, name: &str, first_day: u32) {
             id: id.into(),
             conversation_id: "shared-room".into(),
             sender_id: "sender".into(),
-            recipient_id: "recipient".into(),
+            recipient_id: format!("{name}-recipient"),
             text: format!("{name} {text}"),
             created_at: format!(
                 "2025-01-{:02}T12:00:00Z",
@@ -139,6 +139,16 @@ fn searches_independent_archives_and_paginates_before_context_hydration() {
         let matched: Vec<_> = messages.iter().filter(|m| m["is_match"] == true).collect();
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0]["id"], id);
+    }
+    // Room and message IDs coincide across accounts; participant membership is
+    // resolved independently in each source before the global page is selected.
+    for mode in ["lexical", "semantic", "hybrid", "two-tier"] {
+        let member = query(&[
+            "--mode", mode, "--participant", "one-recipient", "--sender", "sender",
+            "--conversation", "shared-room", "--limit", "1",
+        ]);
+        assert_eq!(member.len(), 1, "{mode}");
+        assert_eq!(member[0]["source"]["account_id"], "id-one", "{mode}");
     }
     let projected = query(&["--mode", "lexical", "--fields", "id", "--limit", "1"]);
     assert!(projected[0].get("text").is_none());

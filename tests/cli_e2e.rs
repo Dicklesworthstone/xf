@@ -803,6 +803,7 @@ fn list_conversations_matches_archived_participants_before_the_limit() {
 fn conversation_search_restricts_each_ranking_before_pagination() {
     let room = "room'42-with-an-exact-long-id";
     let sender = "sender'42";
+    let participant = "guest'42";
     let message = |id: &str, author: &str, recipient: Option<&str>| serde_json::json!({"messageCreate": {
         "id": id, "senderId": author, "recipientId": recipient, "text": "needle",
         "createdAt": "2025-01-01T00:00:00Z"
@@ -818,6 +819,7 @@ fn conversation_search_restricts_each_ranking_before_pagination() {
     let data = format!("window.YTD.direct_messages.part0 = {archive};");
     let (_archive, path) = create_test_archive(None, None, None, None, Some(&data));
     let group = serde_json::json!([{"dmConversation": {"conversationId": room, "messages": [
+        {"participantsJoin": {"userIds": [participant]}},
         message("z1", sender, None), message("z2", "other", None)
     ]}}]);
     fs::write(
@@ -838,7 +840,7 @@ fn conversation_search_restricts_each_ranking_before_pagination() {
 
     // Empty scopes require neither model files nor a running daemon.
     for mode in ["lexical", "semantic", "hybrid", "two-tier"] {
-        for flag in ["--conversation", "--sender"] {
+        for flag in ["--conversation", "--sender", "--participant"] {
             let output = command()
                 .args([
                     "search", "needle", flag, "missing", "--mode", mode,
@@ -885,6 +887,14 @@ fn conversation_search_restricts_each_ranking_before_pagination() {
             ids.sort();
             assert_eq!(ids, ["z1", "z2"]);
 
+            let by_participant = command().args([
+                "search", "needle", "--participant", participant, "--mode", mode,
+                "--limit", "2", "--no-daemon", "--format", "json",
+            ]).output().unwrap();
+            let mut in_room = parse_search_results(&by_participant);
+            in_room.sort_by(|a, b| a.id.cmp(&b.id));
+            assert_eq!(in_room.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["z1", "z2"]);
+
             let by_sender = command().args([
                 "search", "needle", "--sender", sender, "--mode", mode,
                 "--no-daemon", "--format", "json", "--limit", "2",
@@ -895,7 +905,8 @@ fn conversation_search_restricts_each_ranking_before_pagination() {
             assert!(sent.iter().all(|r| r.metadata["sender_id"] == sender));
 
             let combined = command().args([
-                "search", "needle", "--sender", sender, "--conversation", room, "--mode", mode,
+                "search", "needle", "--sender", sender, "--conversation", room,
+                "--participant", participant, "--mode", mode,
                 "--no-daemon", "--format", "json", "--limit", "1",
             ]).output().unwrap();
             let matches = parse_search_results(&combined);
@@ -915,6 +926,13 @@ fn conversation_search_restricts_each_ranking_before_pagination() {
         assert_eq!(messages.len(), 2);
         assert!(messages.iter().all(|m| m["is_match"] == (m["id"] == "z1")));
     }
+    let disjoint = command().args([
+        "search", "", "--participant", participant, "--conversation", "outside",
+        "--mode", "lexical", "--format", "json",
+    ]).output().unwrap();
+    assert!(parse_search_results(&disjoint).is_empty());
+    command().args(["search", "needle", "--participant", participant, "--types", "tweet"])
+        .assert().failure().stderr(predicate::str::contains("--participant only supports --types dm"));
     command().args(["search", "needle", "--sender", sender, "--types", "tweet"])
         .assert().failure().stderr(predicate::str::contains("--sender only supports --types dm"));
     command().args(["search", "needle", "--conversation", room, "--types", "tweet"])

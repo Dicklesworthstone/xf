@@ -306,6 +306,10 @@ pub struct SearchArgs {
     #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub sender: Option<String>,
 
+    /// Search both sides of DMs in rooms where this exact account was a participant.
+    #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub participant: Option<String>,
+
     /// Show full conversation context for DM searches.
     ///
     /// Implies --types dm. Displays all messages in matching conversations

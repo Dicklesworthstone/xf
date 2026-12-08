@@ -1892,7 +1892,7 @@ fn collect_search_page(
             );
         }
     }
-    let dm_scope = args.conversation.is_some() || args.sender.is_some();
+    let dm_scope = args.conversation.is_some() || args.sender.is_some() || args.participant.is_some();
     if (args.context || dm_scope)
         && args
             .types
@@ -1903,8 +1903,10 @@ fn collect_search_page(
             "--context"
         } else if args.conversation.is_some() {
             "--conversation"
-        } else {
+        } else if args.sender.is_some() {
             "--sender"
+        } else {
+            "--participant"
         };
         anyhow::bail!("{flag} only supports --types dm.");
     }
@@ -1954,11 +1956,12 @@ fn collect_search_page(
 
     // Use the same archive membership for both ranking phases. The final
     // source-generation check also covers this SQLite read.
-    let scoped_ids = match (args.conversation.as_deref(), args.sender.as_deref()) {
-        (room, Some(sender)) => Some(Arc::new(storage.sender_message_ids(sender, room)?)),
-        (Some(room), None) => Some(Arc::new(storage.conversation_message_ids(room)?)),
-        (None, None) => None,
-    };
+    let scope = storage.dm_search_scope(
+        args.conversation.as_deref(),
+        args.sender.as_deref(),
+        args.participant.as_deref(),
+    )?;
+    let scoped_ids = scope.as_ref().map(|scope| Arc::clone(&scope.message_ids));
     let empty_source = !single_archive && match &scoped_ids {
         Some(ids) => ids.is_empty(),
         None => !federated::has_selected_documents(&storage, doc_types.as_deref())?,
@@ -2058,13 +2061,8 @@ fn collect_search_page(
     let run_lexical = |fetch_limit: usize| -> Result<Vec<xf::SearchResult>> {
         search_engine.as_ref().map_or_else(
             || {
-                if dm_scope {
-                    storage.search_filtered_dms_fts(
-                        &args.query,
-                        args.conversation.as_deref(),
-                        args.sender.as_deref(),
-                        fetch_limit,
-                    )
+                if let Some(scope) = &scope {
+                    scope.search_fts(&storage, &args.query, fetch_limit)
                 } else {
                     storage.search_fts(&args.query, doc_types.as_deref(), fetch_limit)
                 }
