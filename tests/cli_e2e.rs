@@ -915,6 +915,255 @@ fn two_tier_search_runs_only_the_requested_vector_pass() {
 }
 
 #[test]
+fn hybrid_and_two_tier_pages_match_a_complete_ranking_in_both_lexical_engines() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    let fallback = dir.path().join("sqlite-only");
+    fs::create_dir_all(&fallback).unwrap();
+    let query = "paginationneedle";
+    let source_id = |prefix: &str, rank: usize| {
+        if rank < 39 {
+            format!("common-{rank:03}")
+        } else if rank == 120 {
+            "late-intersection".into()
+        } else {
+            format!("{prefix}-{rank:03}")
+        }
+    };
+    let make_tweet = |id: String, text: String, rank: usize| xf::model::Tweet {
+        id,
+        created_at: chrono::DateTime::from_timestamp(
+            1_700_000_000,
+            u32::try_from(rank).unwrap() * 1_000,
+        )
+        .unwrap(),
+        full_text: text,
+        source: None,
+        favorite_count: i64::try_from(200 - rank).unwrap(),
+        retweet_count: 0,
+        lang: None,
+        in_reply_to_status_id: (rank % 3 == 0).then(|| "parent".into()),
+        in_reply_to_user_id: None,
+        in_reply_to_screen_name: None,
+        is_retweet: false,
+        hashtags: Vec::new(),
+        user_mentions: Vec::new(),
+        urls: Vec::new(),
+        media: Vec::new(),
+    };
+    let mut tweets: Vec<_> = (0..200)
+        .map(|rank| {
+            make_tweet(
+                source_id("a", rank),
+                format!("{query} {}", "filler ".repeat(rank + 1)),
+                rank,
+            )
+        })
+        .collect();
+    for rank in 39..200 {
+        if rank != 120 {
+            tweets.push(make_tweet(
+                source_id("b", rank),
+                "unrelated body".into(),
+                rank,
+            ));
+        }
+    }
+    let mut storage = Storage::open(&db).unwrap();
+    storage.store_tweets(&tweets).unwrap();
+    let engine = SearchEngine::open(&index).unwrap();
+    let mut writer = engine.writer(15_000_000).unwrap();
+    engine.index_tweets(&mut writer, &tweets).unwrap();
+    engine.commit_for_storage(&mut writer, &storage).unwrap();
+    let embedder = HashEmbedder::default();
+    let query_vector = embedder.embed(query).unwrap();
+    let orthogonal_axis = query_vector.iter().position(|value| *value == 0.0).unwrap();
+    for rank in 0..200 {
+        let score = 1.0 - f32::from(u16::try_from(rank).unwrap()) * 0.004;
+        let mut vector: Vec<_> = query_vector.iter().map(|value| value * score).collect();
+        vector[orthogonal_axis] = (1.0 - score * score).sqrt();
+        for slot in ["default", "fast", "quality"] {
+            storage
+                .store_embedding_with_model(&source_id("b", rank), "tweet", &vector, None, slot)
+                .unwrap();
+        }
+    }
+    for slot in ["default", "fast", "quality"] {
+        storage
+            .set_embedding_model(slot, embedder.model_name())
+            .unwrap();
+    }
+    for path in [&index, &fallback] {
+        xf::vector::write_primary_vector_index(path, &storage, "default").unwrap();
+        xf::vector::write_vector_index_named(
+            path,
+            &storage,
+            xf::vector::VECTOR_INDEX_FAST_FILENAME,
+            Some("fast"),
+        )
+        .unwrap();
+        xf::vector::write_vector_index_named(
+            path,
+            &storage,
+            xf::vector::VECTOR_INDEX_QUALITY_FILENAME,
+            Some("quality"),
+        )
+        .unwrap();
+    }
+    drop(writer);
+    drop(engine);
+    drop(storage);
+
+    for path in [&index, &fallback] {
+        for mode in ["hybrid", "two-tier"] {
+            for extra in [
+                &[][..],
+                &[
+                    "--rerank",
+                    "--reranker",
+                    "hash-reranker",
+                    "--rerank-top",
+                    "100",
+                ][..],
+                &["--replies-only", "--sort", "date"][..],
+            ] {
+                let run = |offset: usize, limit: usize| {
+                    let output = xf_cmd_with_isolated_models(&db, path)
+                        .args([
+                            "search",
+                            query,
+                            "--mode",
+                            mode,
+                            "--format",
+                            "json",
+                            "--no-daemon",
+                        ])
+                        .arg("--offset")
+                        .arg(offset.to_string())
+                        .arg("--limit")
+                        .arg(limit.to_string())
+                        .args(extra)
+                        .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "30000")
+                        .output()
+                        .unwrap();
+                    parse_search_results(&output)
+                        .into_iter()
+                        .map(|row| {
+                            (
+                                row.id,
+                                row.result_type,
+                                row.score.to_bits(),
+                                row.rerank_score.map(f32::to_bits),
+                                row.created_at,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let complete = run(0, 60);
+                let pages: Vec<_> = [0, 20, 40]
+                    .into_iter()
+                    .flat_map(|offset| run(offset, 20))
+                    .collect();
+                assert_eq!(complete.len(), 60);
+                assert_eq!(
+                    pages,
+                    complete,
+                    "mode={mode}, engine={}, extra={extra:?}",
+                    path.display()
+                );
+                if extra.is_empty() {
+                    assert!(complete.iter().any(|row| row.0 == "late-intersection"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_quality_budget_does_not_change_the_ranking_at_an_empty_page() {
+    let (_archive, archive_path) = create_test_archive(Some(SAMPLE_TWEETS), None, None, None, None);
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    let fallback = dir.path().join("sqlite-only");
+    fs::create_dir_all(&fallback).unwrap();
+    xf_cmd_with_isolated_models(&db, &index)
+        .arg("index")
+        .arg(archive_path)
+        .arg("--no-embeddings")
+        .assert()
+        .success();
+    let storage = Storage::open(&db).unwrap();
+    let query = "qualitypaginationneedle";
+    let embedder = HashEmbedder::default();
+    let vector = embedder.embed(query).unwrap();
+    for (slot, id) in [
+        ("fast", "1234567890123456789"),
+        ("quality", "1234567890123456791"),
+    ] {
+        storage
+            .store_embedding_with_model(id, "tweet", &vector, None, slot)
+            .unwrap();
+        storage
+            .set_embedding_model(slot, embedder.model_name())
+            .unwrap();
+    }
+    for path in [&index, &fallback] {
+        xf::vector::write_vector_index_named(
+            path,
+            &storage,
+            xf::vector::VECTOR_INDEX_FAST_FILENAME,
+            Some("fast"),
+        )
+        .unwrap();
+        xf::vector::write_vector_index_named(
+            path,
+            &storage,
+            xf::vector::VECTOR_INDEX_QUALITY_FILENAME,
+            Some("quality"),
+        )
+        .unwrap();
+    }
+    drop(storage);
+    for path in [&index, &fallback] {
+        let run = |offset: usize, limit: usize, extra: &[&str]| {
+            let output = xf_cmd_with_isolated_models(&db, path)
+                .args([
+                    "search",
+                    query,
+                    "--mode",
+                    "two-tier",
+                    "--format",
+                    "json",
+                    "--no-daemon",
+                ])
+                .arg("--offset")
+                .arg(offset.to_string())
+                .arg("--limit")
+                .arg(limit.to_string())
+                .args(extra)
+                .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "0")
+                .output()
+                .unwrap();
+            parse_search_results(&output)
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(0, 10, &[]), ["1234567890123456789"]);
+        assert_eq!(run(0, 1, &[]), ["1234567890123456789"]);
+        assert!(run(1, 1, &[]).is_empty());
+        // The only fast hit is January 8. If every fast hit fails the date
+        // predicate, quality is mandatory even with an optional budget of zero.
+        assert_eq!(
+            run(0, 1, &["--since", "2025-01-10"]),
+            ["1234567890123456791"]
+        );
+    }
+}
+
+#[test]
 fn list_conversations_matches_archived_participants_before_the_limit() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("archive.db");

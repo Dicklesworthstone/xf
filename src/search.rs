@@ -27,7 +27,7 @@ use tantivy::schema::{
     TextOptions, Value,
 };
 use tantivy::snippet::SnippetGenerator;
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
+use tantivy::{DocSet, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
 use tracing::info;
 
 /// Parse metadata JSON, avoiding parse overhead for empty objects.
@@ -210,6 +210,15 @@ pub enum DocType {
     DirectMessage,
     GrokMessage,
     Bookmark,
+}
+
+/// A lexical rank entry without the document body, snippets, or metadata.
+/// Complete rankings can be fused before hydrating only the requested winners.
+#[derive(Debug, Clone)]
+pub struct RankedDocument {
+    pub id: String,
+    pub doc_type: DocType,
+    pub score: f32,
 }
 
 /// Document lookup key for batch retrieval.
@@ -888,63 +897,10 @@ impl SearchEngine {
             return Ok(Vec::new());
         }
         let searcher = self.reader.searcher();
-        let (id_field, text_field, prefix_field, type_field, created_at_field, metadata_field) =
+        let (id_field, text_field, _prefix_field, type_field, created_at_field, metadata_field) =
             self.get_fields();
-
-        // Build query
-        let trimmed = query_str.trim();
-        let mut enable_highlights = true;
-        let base_query: Box<dyn Query> = if trimmed.is_empty() {
-            enable_highlights = false;
-            Box::new(AllQuery)
-        } else {
-            // Check if query contains quoted phrases - prefix_field doesn't have positions
-            // indexed (IndexRecordOption::Basic), so phrase queries would fail on it.
-            // Only include prefix_field for queries without phrases to enable prefix matching.
-            let has_phrase = trimmed.contains('"');
-            let fields = if has_phrase {
-                vec![text_field]
-            } else {
-                vec![text_field, prefix_field]
-            };
-            let mut query_parser = QueryParser::for_index(&self.index, fields);
-            if self.fuzzy && !has_phrase {
-                query_parser.set_field_fuzzy(text_field, false, 1, true);
-            }
-            query_parser
-                .parse_query(trimmed)
-                .map_err(|e| anyhow::anyhow!("Invalid search query: {e}"))?
-        };
-
-        // Type selection restricts membership. Scoring it as a search term
-        // would promote rare collections and change absolute score cutoffs.
-        let query: Box<dyn Query> = if let Some(types) = doc_types {
-            let terms = types
-                .iter()
-                .map(|kind| Term::from_field_text(type_field, kind.as_str()));
-            let filter = ConstScoreQuery::new(Box::new(TermSetQuery::new(terms)), 0.0);
-            Box::new(BooleanQuery::new(vec![
-                (Occur::Must, base_query),
-                (Occur::Must, Box::new(filter)),
-            ]))
-        } else {
-            base_query
-        };
-
-        let query = with_date_filter(query, created_at_field, type_field, since, until);
-        let query: Box<dyn Query> = if let Some(ids) = ids {
-            if ids.is_empty() {
-                return Ok(Vec::new());
-            }
-            let terms = ids.iter().map(|id| Term::from_field_text(id_field, id));
-            let filter = ConstScoreQuery::new(Box::new(TermSetQuery::new(terms)), 0.0);
-            Box::new(BooleanQuery::new(vec![
-                (Occur::Must, query),
-                (Occur::Must, Box::new(filter)),
-            ]))
-        } else {
-            query
-        };
+        let (query, enable_highlights) =
+            self.build_search_query(query_str, doc_types, since, until, ids)?;
 
         // Execute search
         let top_docs: Vec<(f32, tantivy::DocAddress)> = if let Some(order) = date_order {
@@ -1040,6 +996,152 @@ impl SearchEngine {
         Ok(results)
     }
 
+    /// Read every matching lexical identity without decoding stored text or
+    /// metadata. The same parser and filters serve ordinary lexical retrieval.
+    /// Equal scores use a stable typed identity, independent of index segments.
+    ///
+    /// # Errors
+    ///
+    /// Returns query, index-read, or missing-identity errors.
+    #[allow(clippy::too_many_lines)]
+    pub fn search_ranked_in_ids(
+        &self,
+        query_str: &str,
+        doc_types: Option<&[DocType]>,
+        ids: Option<&HashSet<String>>,
+    ) -> Result<Vec<RankedDocument>> {
+        let (query, _) = self.build_search_query(query_str, doc_types, None, None, ids)?;
+        let searcher = self.reader.searcher();
+        let limit = usize::try_from(searcher.num_docs())?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let hits = searcher.search(&query, &TopDocs::with_limit(limit).order_by_score())?;
+        let mut by_segment = vec![HashMap::new(); searcher.segment_readers().len()];
+        for (rank, (_, address)) in hits.iter().enumerate() {
+            by_segment[address.segment_ord as usize].insert(address.doc_id, rank);
+        }
+        let mut identities = vec![(None, None); hits.len()];
+        let (id_field, _, _, type_field, _, _) = self.get_fields();
+        for (segment, ranks) in searcher.segment_readers().iter().zip(by_segment) {
+            if ranks.is_empty() {
+                continue;
+            }
+            // IDs are indexed strings in existing archives, but are not fast
+            // fields. Reverse their postings rather than loading every stored
+            // document merely to discover its identity; no rebuild is required.
+            let index = segment.inverted_index(id_field)?;
+            let mut terms = index.terms().stream()?;
+            let mut missing = ranks.len();
+            while missing > 0 && terms.advance() {
+                let mut postings =
+                    index.read_postings_from_terminfo(terms.value(), IndexRecordOption::Basic)?;
+                while postings.doc() != tantivy::TERMINATED {
+                    if let Some(&rank) = ranks.get(&postings.doc())
+                        && identities[rank].0.is_none()
+                    {
+                        identities[rank].0 = Some(std::str::from_utf8(terms.key())?.to_owned());
+                        missing -= 1;
+                    }
+                    postings.advance();
+                }
+            }
+            let index = segment.inverted_index(type_field)?;
+            for kind in [
+                DocType::Tweet,
+                DocType::Like,
+                DocType::DirectMessage,
+                DocType::GrokMessage,
+                DocType::Bookmark,
+            ] {
+                let term = Term::from_field_text(type_field, kind.as_str());
+                if let Some(mut postings) = index.read_postings(&term, IndexRecordOption::Basic)? {
+                    while postings.doc() != tantivy::TERMINATED {
+                        if let Some(&rank) = ranks.get(&postings.doc()) {
+                            identities[rank].1 = Some(kind);
+                        }
+                        postings.advance();
+                    }
+                }
+            }
+        }
+        let mut ranked = Vec::with_capacity(hits.len());
+        for ((score, _), (id, doc_type)) in hits.into_iter().zip(identities) {
+            ranked.push(RankedDocument {
+                id: id.context("Search index document has no indexed ID")?,
+                doc_type: doc_type.context("Search index document has no indexed type")?,
+                score,
+            });
+        }
+        ranked.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.doc_type.as_str().cmp(b.doc_type.as_str()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(ranked)
+    }
+
+    fn build_search_query(
+        &self,
+        query_str: &str,
+        doc_types: Option<&[DocType]>,
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+        ids: Option<&HashSet<String>>,
+    ) -> Result<(Box<dyn Query>, bool)> {
+        let (id_field, text_field, prefix_field, type_field, created_at_field, _) =
+            self.get_fields();
+        let trimmed = query_str.trim();
+        let base_query: Box<dyn Query> = if trimmed.is_empty() {
+            Box::new(AllQuery)
+        } else {
+            // Prefix fields do not store positions and cannot execute phrases.
+            let has_phrase = trimmed.contains('"');
+            let fields = if has_phrase {
+                vec![text_field]
+            } else {
+                vec![text_field, prefix_field]
+            };
+            let mut parser = QueryParser::for_index(&self.index, fields);
+            if self.fuzzy && !has_phrase {
+                parser.set_field_fuzzy(text_field, false, 1, true);
+            }
+            parser
+                .parse_query(trimmed)
+                .map_err(|error| anyhow::anyhow!("Invalid search query: {error}"))?
+        };
+        // Collection and ID restrictions affect membership, never query scores.
+        let query: Box<dyn Query> = if let Some(types) = doc_types {
+            let terms = types
+                .iter()
+                .map(|kind| Term::from_field_text(type_field, kind.as_str()));
+            let filter = ConstScoreQuery::new(Box::new(TermSetQuery::new(terms)), 0.0);
+            Box::new(BooleanQuery::new(vec![
+                (Occur::Must, base_query),
+                (Occur::Must, Box::new(filter)),
+            ]))
+        } else {
+            base_query
+        };
+        let query = with_date_filter(query, created_at_field, type_field, since, until);
+        let query: Box<dyn Query> = if let Some(ids) = ids {
+            if ids.is_empty() {
+                Box::new(EmptyQuery)
+            } else {
+                let terms = ids.iter().map(|id| Term::from_field_text(id_field, id));
+                let filter = ConstScoreQuery::new(Box::new(TermSetQuery::new(terms)), 0.0);
+                Box::new(BooleanQuery::new(vec![
+                    (Occur::Must, query),
+                    (Occur::Must, Box::new(filter)),
+                ]))
+            }
+        } else {
+            query
+        };
+        Ok((query, !trimmed.is_empty()))
+    }
+
     /// Get a single document by its ID.
     ///
     /// Returns the document if found, None if not found.
@@ -1071,6 +1173,28 @@ impl SearchEngine {
     ///
     /// Returns an error if the search operation fails.
     pub fn get_by_ids(&self, lookups: &[DocLookup<'_>]) -> Result<Vec<Option<SearchResult>>> {
+        self.get_by_ids_impl(lookups, None)
+    }
+
+    /// Hydrate selected identities and generate their query snippets, without
+    /// highlighting or decoding bodies for the rest of a complete ranking.
+    ///
+    /// # Errors
+    ///
+    /// Returns query, snippet generation, or document retrieval errors.
+    pub fn get_by_ids_with_highlights(
+        &self,
+        lookups: &[DocLookup<'_>],
+        query: &str,
+    ) -> Result<Vec<Option<SearchResult>>> {
+        self.get_by_ids_impl(lookups, Some(query))
+    }
+
+    fn get_by_ids_impl(
+        &self,
+        lookups: &[DocLookup<'_>],
+        highlight_query: Option<&str>,
+    ) -> Result<Vec<Option<SearchResult>>> {
         if lookups.is_empty() {
             return Ok(Vec::new());
         }
@@ -1096,6 +1220,13 @@ impl SearchEngine {
             .max(lookups.len());
 
         let top_docs = searcher.search(&query, &TopDocs::with_limit(max_docs).order_by_score())?;
+        let snippet_generator = highlight_query
+            .filter(|query| !query.trim().is_empty())
+            .map(|query| {
+                let (query, _) = self.build_search_query(query, None, None, None, None)?;
+                Ok::<_, anyhow::Error>(SnippetGenerator::create(&searcher, &query, text_field)?)
+            })
+            .transpose()?;
 
         // Single map: id -> (doc_type -> result). Eliminates redundant clones.
         let mut results_by_type: HashMap<String, HashMap<String, SearchResult>> =
@@ -1103,7 +1234,7 @@ impl SearchEngine {
 
         for (_score, doc_address) in top_docs {
             let doc: TantivyDocument = searcher.doc(doc_address)?;
-            let (result, doc_type) = doc_to_search_result(
+            let (mut result, doc_type) = doc_to_search_result(
                 &doc,
                 id_field,
                 text_field,
@@ -1111,6 +1242,12 @@ impl SearchEngine {
                 created_at_field,
                 metadata_field,
             );
+            if let Some(generator) = &snippet_generator {
+                let snippet = generator.snippet_from_doc(&doc);
+                if !snippet.is_empty() {
+                    result.highlights.push(snippet.to_html());
+                }
+            }
 
             results_by_type
                 .entry(result.id.clone())
@@ -1603,6 +1740,173 @@ mod tests {
             created_at: Utc::now(),
             grok_mode: None,
         }
+    }
+
+    #[test]
+    fn complete_ranked_readers_preserve_types_scopes_and_query_grammar() -> Result<()> {
+        let engine = SearchEngine::open_memory()?;
+        let mut writer = engine.writer(15_000_000)?;
+        writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+        let mut storage = Storage::open_memory()?;
+        let tweets = [
+            create_test_tweet("shared", "needle phrase"),
+            create_test_tweet("other-tweet", "elsewhere"),
+        ];
+        storage.store_tweets(&tweets)?;
+        engine.index_tweets(&mut writer, &tweets)?;
+        writer.commit()?;
+        let likes = [
+            create_test_like("shared", Some("needle phrase")),
+            create_test_like("textless", None),
+        ];
+        storage.store_likes(&likes)?;
+        engine.index_likes(&mut writer, &likes)?;
+        writer.commit()?;
+        let conversations: Vec<_> = [
+            ("alice-bob", "shared", "bob"),
+            ("alice-carol", "outside", "carol"),
+        ]
+        .into_iter()
+        .map(|(room, id, recipient)| DmConversation {
+            conversation_id: room.into(),
+            messages: vec![DirectMessage {
+                id: id.into(),
+                conversation_id: room.into(),
+                sender_id: "alice".into(),
+                recipient_id: recipient.into(),
+                text: "needle phrase".into(),
+                created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+                urls: Vec::new(),
+                media_urls: Vec::new(),
+            }],
+        })
+        .collect();
+        storage.store_dm_conversations(&conversations)?;
+        engine.index_dms(&mut writer, &conversations)?;
+        let grok: Vec<_> = [123_456_789, 987_654_321]
+            .into_iter()
+            .map(|nanos| GrokMessage {
+                chat_id: "chat_with_underscores".into(),
+                message: "needle phrase".into(),
+                sender: "assistant".into(),
+                created_at: DateTime::from_timestamp(1_700_000_000, nanos).unwrap(),
+                grok_mode: None,
+            })
+            .collect();
+        storage.store_grok_messages(&grok)?;
+        engine.index_grok_messages(&mut writer, &grok)?;
+        let bookmarks = [Bookmark {
+            tweet_id: "shared".into(),
+            full_text: Some("needle phrase".into()),
+        }];
+        storage.store_bookmarks(&bookmarks)?;
+        engine.index_bookmarks(&mut writer, &bookmarks)?;
+        engine.commit_for_storage(&mut writer, &storage)?;
+        assert!(engine.reader.searcher().segment_readers().len() >= 3);
+
+        let ranked_keys = |rows: &[RankedDocument]| {
+            let mut keys: Vec<_> = rows
+                .iter()
+                .map(|row| (row.doc_type.as_str().to_owned(), row.id.clone()))
+                .collect();
+            keys.sort();
+            keys
+        };
+        let full_keys = |rows: &[SearchResult]| {
+            let mut keys: Vec<_> = rows
+                .iter()
+                .map(|row| (row.result_type.to_string(), row.id.clone()))
+                .collect();
+            keys.sort();
+            keys
+        };
+        for query in [
+            "",
+            "needle",
+            "\"needle phrase\"",
+            "needle AND phrase",
+            "type:tweet NOT needle",
+            "(type:tweet OR type:dm) AND needle",
+        ] {
+            let indexed = engine.search_ranked_in_ids(query, None, None)?;
+            let sqlite = storage.search_fts_ranked(query, None, None)?;
+            assert_eq!(
+                ranked_keys(&indexed),
+                full_keys(&engine.search(query, None, 100)?),
+                "{query}"
+            );
+            assert_eq!(
+                ranked_keys(&sqlite),
+                full_keys(&storage.search_fts(query, None, 100)?),
+                "{query}"
+            );
+            assert_eq!(ranked_keys(&indexed), ranked_keys(&sqlite), "{query}");
+        }
+        let all = engine.search_ranked_in_ids("", None, None)?;
+        assert_eq!(all.iter().filter(|row| row.id == "shared").count(), 3);
+        for message in &grok {
+            assert!(all.iter().any(|row| row.id == message.search_document_id()));
+        }
+        let scope = storage
+            .dm_search_scope(None, Some("alice"), Some("bob"))?
+            .unwrap();
+        for query in ["", "needle", "type:dm NOT absent"] {
+            let indexed = engine.search_ranked_in_ids(
+                query,
+                Some(&[DocType::DirectMessage]),
+                Some(scope.message_ids.as_ref()),
+            )?;
+            let sqlite = storage.search_fts_ranked(query, None, Some(&scope))?;
+            assert_eq!(
+                ranked_keys(&indexed),
+                vec![("dm".to_owned(), "shared".to_owned())]
+            );
+            assert_eq!(ranked_keys(&indexed), ranked_keys(&sqlite));
+        }
+        assert!(
+            engine
+                .search_ranked_in_ids("needle", None, Some(&HashSet::new()))?
+                .is_empty()
+        );
+        assert!(storage.search_fts_ranked("needle^2", None, None).is_err());
+
+        let lookups = [
+            DocLookup::with_type("shared", "tweet"),
+            DocLookup::with_type("shared", "like"),
+        ];
+        let hydrated = engine.get_by_ids_with_highlights(&lookups, "needle")?;
+        for row in hydrated.into_iter().flatten() {
+            assert!(
+                row.highlights
+                    .iter()
+                    .any(|snippet| snippet.contains("<b>needle</b>"))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn complete_ranked_reader_uses_stable_identity_ties_and_fuzzy_queries() -> Result<()> {
+        let mut engine = SearchEngine::open_memory()?;
+        let mut writer = engine.writer(15_000_000)?;
+        writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+        for id in ["c", "a", "b"] {
+            engine.index_tweets(&mut writer, &[create_test_tweet(id, "Rust indexing")])?;
+            writer.commit()?;
+        }
+        engine.reload()?;
+        engine.set_fuzzy(true);
+        let rows = engine.search_ranked_in_ids("Ruts AND indexing", None, None)?;
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        assert!(
+            engine
+                .search_ranked_in_ids("\"Ruts indexing\"", None, None)?
+                .is_empty()
+        );
+        Ok(())
     }
 
     #[test]

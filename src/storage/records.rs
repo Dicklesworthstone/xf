@@ -1,11 +1,12 @@
 //! Typed cursors for scanning archived records without collecting an entire table.
 
-use super::{Storage, parse_rfc3339_opt, parse_rfc3339_or_epoch};
+use super::{DmSearchScope, FtsQuery, Storage, parse_rfc3339_opt, parse_rfc3339_or_epoch};
 use crate::model::{
     Block, Bookmark, DirectMessage, DmConversationSummary, DmGroupDetails, Follower, Following,
     GrokMessage, Like, Mute, Tweet,
 };
-use anyhow::Result;
+use crate::search::{DocType, RankedDocument};
+use anyhow::{Context, Result};
 use rusqlite::Row;
 
 /// A record that can be scanned in the same order as its archive listing.
@@ -18,6 +19,206 @@ pub trait ArchiveRecord: Sized {
 }
 
 impl Storage {
+    /// Read the complete SQLite lexical ranking using only IDs and timestamps.
+    /// The query grammar and per-collection rank scores match `search_fts`;
+    /// document bodies are fetched only after fusion chooses eligible winners.
+    /// Exact DM membership is applied before assigning collection ranks.
+    ///
+    /// # Errors
+    ///
+    /// Returns unsupported-query or SQLite read errors.
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    pub fn search_fts_ranked(
+        &self,
+        query: &str,
+        doc_types: Option<&[DocType]>,
+        scope: Option<&DmSearchScope<'_>>,
+    ) -> Result<Vec<RankedDocument>> {
+        use tantivy::query_grammar::{UserInputAst, UserInputLeaf};
+
+        let trimmed = query.trim();
+        let ast = if trimmed.is_empty() {
+            UserInputAst::Leaf(Box::new(UserInputLeaf::All))
+        } else {
+            tantivy::query_grammar::parse_query(trimmed)
+                .map_err(|_| anyhow::anyhow!("Invalid search query: {trimmed}"))?
+        };
+        anyhow::ensure!(
+            super::fts_has_positive_clause(&ast),
+            "Invalid search query: only excluding terms given"
+        );
+        // Validate every branch, including excluded types, as search_fts does.
+        let queries = [
+            DocType::Tweet,
+            DocType::Like,
+            DocType::DirectMessage,
+            DocType::GrokMessage,
+            DocType::Bookmark,
+        ]
+        .into_iter()
+        .map(|kind| {
+            Ok((kind, super::prepare_fts_query(&ast, kind, false)
+                .context("SQLite fallback cannot execute this query; run 'xf doctor --fix' to restore the Tantivy index")?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+        let mut ranked = Vec::new();
+        for (kind, query) in queries {
+            if doc_types.is_some_and(|types| !types.contains(&kind))
+                || (scope.is_some() && kind != DocType::DirectMessage)
+                || matches!(query, FtsQuery::Empty)
+            {
+                continue;
+            }
+            // These are trusted schema identifiers, never user query text.
+            let (table, key, fts_table, fts_key, text, identity, date, sender, eligible) =
+                match kind {
+                    DocType::Tweet => (
+                        "tweets",
+                        "id",
+                        "fts_tweets",
+                        "tweet_id",
+                        "full_text",
+                        "d.id",
+                        "d.created_at",
+                        "NULL",
+                        "1",
+                    ),
+                    DocType::Like => (
+                        "likes",
+                        "tweet_id",
+                        "fts_likes",
+                        "tweet_id",
+                        "full_text",
+                        "d.tweet_id",
+                        "NULL",
+                        "NULL",
+                        "d.full_text <> ''",
+                    ),
+                    DocType::DirectMessage => (
+                        "direct_messages",
+                        "id",
+                        "fts_dms",
+                        "dm_id",
+                        "text",
+                        "d.id",
+                        "d.created_at",
+                        "NULL",
+                        "1",
+                    ),
+                    DocType::GrokMessage => (
+                        "grok_messages",
+                        "id",
+                        "fts_grok",
+                        "grok_id",
+                        "message",
+                        "d.chat_id",
+                        "d.created_at",
+                        "d.sender",
+                        "1",
+                    ),
+                    DocType::Bookmark => (
+                        "bookmarks",
+                        "tweet_id",
+                        "fts_bookmarks",
+                        "tweet_id",
+                        "full_text",
+                        "d.tweet_id",
+                        "NULL",
+                        "NULL",
+                        "d.full_text <> ''",
+                    ),
+                };
+            let fts_id = if kind == DocType::GrokMessage {
+                format!("CAST(fts.{fts_key} AS INTEGER)")
+            } else {
+                format!("fts.{fts_key}")
+            };
+            let default_order = if matches!(kind, DocType::Like | DocType::Bookmark) {
+                format!("d.{key}")
+            } else {
+                format!("d.created_at DESC, d.{key}")
+            };
+            let (join, predicate, order, expression) = match query {
+                FtsQuery::All => (String::new(), "?1 IS NULL".into(), default_order, None),
+                FtsQuery::Empty => unreachable!("empty collections were skipped"),
+                FtsQuery::Text {
+                    expression,
+                    excluded: true,
+                } => (
+                    String::new(),
+                    format!(
+                        "d.{key} NOT IN (SELECT {fts_id} FROM {fts_table} fts WHERE fts.{text} MATCH ?1 AND fts.{fts_key} IS NOT NULL)"
+                    ),
+                    default_order,
+                    Some(expression),
+                ),
+                FtsQuery::Text {
+                    expression,
+                    excluded: false,
+                } => (
+                    format!("JOIN {fts_table} fts ON d.{key} = {fts_id}"),
+                    format!("fts.{text} MATCH ?1"),
+                    format!("fts.rank, d.{key}"),
+                    Some(expression),
+                ),
+            };
+            let dm_predicate = if kind == DocType::DirectMessage {
+                "AND (?2 IS NULL OR d.conversation_id = ?2)
+                 AND (?3 IS NULL OR d.sender_id = ?3)
+                 AND (?4 IS NULL OR d.conversation_id IN (SELECT value FROM json_each(?4)))"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "SELECT {identity}, {date}, {sender} FROM {table} d {join}
+                 WHERE {eligible} AND {predicate} {dm_predicate} ORDER BY {order}"
+            );
+            let mut statement = self.conn.prepare_cached(&sql)?;
+            let mut rows = if kind == DocType::DirectMessage {
+                statement.query(rusqlite::params![
+                    expression,
+                    scope.and_then(|scope| scope.conversation_id),
+                    scope.and_then(|scope| scope.sender_id),
+                    scope.and_then(|scope| scope.participant_rooms.as_deref()),
+                ])?
+            } else {
+                statement.query([expression])?
+            };
+            let mut rank = 0usize;
+            while let Some(row) = rows.next()? {
+                let mut id: String = row.get(0)?;
+                let created_at = parse_rfc3339_or_epoch(row.get::<_, Option<String>>(1)?);
+                if kind == DocType::GrokMessage {
+                    let sender: String = row.get(2)?;
+                    id = format!(
+                        "{id}_{}_{}_{sender}",
+                        created_at.timestamp(),
+                        created_at.timestamp_subsec_nanos()
+                    );
+                } else if kind == DocType::Bookmark {
+                    id.insert_str(0, "bm_");
+                }
+                ranked.push((
+                    created_at,
+                    RankedDocument {
+                        id,
+                        doc_type: kind,
+                        score: 1.0 / (1.0 + rank as f32),
+                    },
+                ));
+                rank += 1;
+            }
+        }
+        ranked.sort_by(|(a_time, a), (b_time, b)| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b_time.cmp(a_time))
+                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.doc_type.as_str().cmp(b.doc_type.as_str()))
+        });
+        Ok(ranked.into_iter().map(|(_, hit)| hit).collect())
+    }
+
     /// Visit records in listing order, keeping the SQLite statement open for the scan.
     pub fn visit_records<R: ArchiveRecord>(
         &self,

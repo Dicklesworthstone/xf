@@ -12,7 +12,6 @@ use colored::control;
 use index_input::Collection;
 use rayon::ThreadPoolBuilder;
 use serde::Serialize;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, IsTerminal};
@@ -2212,6 +2211,22 @@ fn collect_search_page(
         )
     };
 
+    // RRF needs complete source rankings. Expanding either source with the
+    // requested page can promote a late intersection ahead of previous pages.
+    // These readers collect typed identities and scores without loading bodies.
+    let run_ranked_lexical = || -> Result<Vec<search::RankedDocument>> {
+        search_engine.as_ref().map_or_else(
+            || storage.search_fts_ranked(&args.query, doc_types.as_deref(), scope.as_ref()),
+            |engine| {
+                engine.search_ranked_in_ids(
+                    &args.query,
+                    doc_types.as_deref(),
+                    scoped_ids.as_deref(),
+                )
+            },
+        )
+    };
+
     let hydrate_lookups =
         |lookups: &[search::DocLookup<'_>]| -> Result<Vec<Option<xf::SearchResult>>> {
             if let Some(ref engine) = search_engine {
@@ -2228,6 +2243,42 @@ fn collect_search_page(
         Ok(())
     };
     let sort_uses_date = !matches!(args.sort, SortOrder::Relevance);
+
+    let prepare_fused = |lexical: &[search::RankedDocument],
+                         semantic: &[xf::vector::VectorSearchResult]|
+     -> Result<Vec<SearchResult>> {
+        let fused = hybrid::rrf_fuse_ranked(lexical, semantic, usize::MAX, 0);
+        // A fixed reranker prefix is included on every page. Filters are applied
+        // before counting that prefix or the requested page window. Only global
+        // date/engagement sorting needs all eligible document metadata.
+        let mut rows = hybrid::hydrate_ranked_hits(
+            &fused,
+            if needs_full_sort {
+                usize::MAX
+            } else {
+                retrieval_target
+            },
+            config.search.min_score,
+            |lookups| {
+                if config.search.highlight
+                    && let Some(engine) = &search_engine
+                {
+                    engine.get_by_ids_with_highlights(lookups, &args.query)
+                } else {
+                    hydrate_lookups(lookups)
+                }
+            },
+            |batch| {
+                restore_dates(batch, false)?;
+                apply_search_filters(batch, since, until, args.replies_only, args.no_replies);
+                Ok(())
+            },
+        )?;
+        // Ties can straddle hydration batches. Resolve fractional timestamps
+        // over the whole eligible set before the common global sort.
+        restore_dates(&mut rows, sort_uses_date)?;
+        Ok(rows)
+    };
 
     // Time the search operation against performance budgets
     let search_budget = if search_engine.is_none() {
@@ -2409,22 +2460,7 @@ fn collect_search_page(
                 )?)
             };
             let canonical_query = canonicalize_for_embedding(&args.query);
-            let base_candidates = hybrid::candidate_count(effective_limit, offset)
-                .max(100)
-                .max(retrieval_target);
-            let candidate_count = if needs_post_filter || needs_full_sort {
-                max_docs.max(base_candidates)
-            } else {
-                base_candidates
-            };
-            let fuse_limit = if needs_post_filter || needs_full_sort || rerank_enabled {
-                candidate_count
-            } else {
-                retrieval_target
-            };
-
-            // Get lexical results
-            let lexical_results = run_lexical(candidate_count)?;
+            let lexical_results = run_ranked_lexical()?;
 
             // Get semantic results (if embeddings exist and query canonicalizes)
             let semantic_results = if let Some(query_config) = query_config {
@@ -2438,7 +2474,7 @@ fn collect_search_page(
                                 .map(|types| types.iter().map(|t| t.as_str()).collect());
                             primary_index.search_top_k_in_ids(
                                 &query_embedding,
-                                candidate_count,
+                                primary_index.len(),
                                 type_strs.as_deref(),
                                 scoped_ids.as_deref(),
                             )
@@ -2457,55 +2493,7 @@ fn collect_search_page(
             };
             cache.current_meta(&storage, primary_index)?;
 
-            // Fuse results using RRF before filtering/sorting so filters never starve top-K
-            let fused = hybrid::rrf_fuse(&lexical_results, &semantic_results, fuse_limit, 0);
-
-            // Convert fused hits back to SearchResults
-            let mut lookups = Vec::new();
-            let mut lookup_indices = Vec::new();
-            for (idx, hit) in fused.iter().enumerate() {
-                if hit.lexical_rank.is_none() {
-                    let lookup = if hit.doc_type.is_empty() {
-                        search::DocLookup::new(hit.doc_id)
-                    } else {
-                        search::DocLookup::with_type(hit.doc_id, hit.doc_type)
-                    };
-                    lookups.push(lookup);
-                    lookup_indices.push(idx);
-                }
-            }
-
-            let fetched = hydrate_lookups(&lookups)?;
-
-            let mut fetched_by_index = vec![None; fused.len()];
-            for (idx, result) in lookup_indices.into_iter().zip(fetched) {
-                fetched_by_index[idx] = result;
-            }
-
-            let mut results = Vec::new();
-            for (idx, hit) in fused.iter().enumerate() {
-                // Prefer lexical result (has full data)
-                if let Some(rank) = hit.lexical_rank {
-                    let mut result = lexical_results[rank].clone();
-                    result.score = hit.score;
-                    results.push(result);
-                } else if let Some(mut result) = fetched_by_index[idx].take() {
-                    result.score = hit.score;
-                    results.push(result);
-                }
-            }
-
-            restore_dates(&mut results, sort_uses_date)?;
-            if needs_post_filter {
-                apply_search_filters(
-                    &mut results,
-                    since,
-                    until,
-                    args.replies_only,
-                    args.no_replies,
-                );
-            }
-            results
+            prepare_fused(&lexical_results, &semantic_results)?
         }
 
         SearchMode::TwoTier if effective_limit == 0 => Vec::new(),
@@ -2515,22 +2503,7 @@ fn collect_search_page(
             let effective_dims = config.semantic.effective_dimensions(args.dimensions);
 
             let canonical_query = canonicalize_for_embedding(&args.query);
-            let base_candidates = hybrid::candidate_count(effective_limit, offset)
-                .max(100)
-                .max(retrieval_target);
-            let candidate_count = if needs_post_filter || needs_full_sort {
-                max_docs.max(base_candidates)
-            } else {
-                base_candidates
-            };
-            let fuse_limit = if needs_post_filter || needs_full_sort || rerank_enabled {
-                candidate_count
-            } else {
-                retrieval_target
-            };
-
-            // Lexical results
-            let lexical_results = run_lexical(candidate_count)?;
+            let lexical_results = run_ranked_lexical()?;
 
             let type_strs: Option<Vec<&'static str>> = doc_types
                 .as_ref()
@@ -2557,7 +2530,7 @@ fn collect_search_page(
                 anyhow::ensure!(query.len() == dimension, "{tier} query dimension mismatch");
                 Ok(index.search_top_k_in_ids(
                     &query,
-                    candidate_count,
+                    index.len(),
                     type_strs.as_deref(),
                     scoped_ids.as_deref(),
                 ))
@@ -2565,24 +2538,7 @@ fn collect_search_page(
 
             let prepare_phase =
                 |hits: &[xf::vector::VectorSearchResult]| -> Result<Vec<SearchResult>> {
-                    let mut rows = hybrid::fuse_and_hydrate(
-                        Cow::Borrowed(&lexical_results),
-                        hits,
-                        fuse_limit,
-                        &hydrate_lookups,
-                    )?;
-                    restore_dates(&mut rows, sort_uses_date)?;
-                    apply_search_filters(
-                        &mut rows,
-                        since,
-                        until,
-                        args.replies_only,
-                        args.no_replies,
-                    );
-                    if config.search.min_score > 0.0 {
-                        rows.retain(|row| row.score >= config.search.min_score);
-                    }
-                    Ok(rows)
+                    prepare_fused(&lexical_results, hits)
                 };
             let blend = two_tier_cfg.blend_factor;
             let fast_index = if blend < 1.0 && storage.embedding_count_for_model("fast")? > 0 {
@@ -2634,14 +2590,22 @@ fn collect_search_page(
                         dimensions: effective_dims,
                         doc_types: type_strs.clone(),
                         doc_ids: scoped_ids.clone(),
-                        candidates: candidate_count,
+                        // Read after capturing the generation: a concurrent
+                        // change then fails the worker's generation checks.
+                        // Complete quality scores keep normalization endpoints
+                        // independent of the requested page, like the fast tier.
+                        candidates: usize::try_from(
+                            storage.embedding_count_for_model("quality")?,
+                        )?,
                         prefer_daemon: !args.no_daemon && config.semantic.daemon,
                         require_daemon: args.daemon,
                         generation: generation.clone(),
                     };
-                    let policy = if initial_page.is_empty() {
-                        // No displayed page can survive a timeout. Quality must
-                        // succeed even when optional refinement is disabled.
+                    let policy = if fast_results.is_empty() {
+                        // Choose the fallback policy from the eligible ranking,
+                        // independent of the requested offset. Otherwise an
+                        // empty later page silently switches to a different
+                        // required-quality ranking than the first page used.
                         QualityPolicy::Required
                     } else {
                         QualityPolicy::Optional {

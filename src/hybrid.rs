@@ -22,6 +22,7 @@
 //! 3. Document ID (ascending)
 
 use crate::model::{SearchResult, SearchResultType};
+use crate::search::{DocLookup, RankedDocument};
 use crate::vector::VectorSearchResult;
 use clap::ValueEnum;
 use frankensearch_core::{ScoreSource, ScoredResult, VectorHit};
@@ -149,6 +150,44 @@ pub fn rrf_fuse<'a>(
     limit: usize,
     offset: usize,
 ) -> Vec<FusedHit<'a>> {
+    rrf_fuse_entries(
+        lexical
+            .iter()
+            .map(|hit| (hit.id.as_str(), result_type_str(hit.result_type), hit.score)),
+        semantic,
+        limit,
+        offset,
+    )
+}
+
+/// Fuse complete lexical identities without loading their document bodies.
+///
+/// Both input rankings must cover the same eligible corpus for every page.
+/// Truncating either source according to the requested offset can move a later
+/// intersection ahead of already displayed hits, repeating or skipping rows.
+#[must_use]
+pub fn rrf_fuse_ranked<'a>(
+    lexical: &'a [RankedDocument],
+    semantic: &'a [VectorSearchResult],
+    limit: usize,
+    offset: usize,
+) -> Vec<FusedHit<'a>> {
+    rrf_fuse_entries(
+        lexical
+            .iter()
+            .map(|hit| (hit.id.as_str(), hit.doc_type.as_str(), hit.score)),
+        semantic,
+        limit,
+        offset,
+    )
+}
+
+fn rrf_fuse_entries<'a>(
+    lexical: impl ExactSizeIterator<Item = (&'a str, &'a str, f32)>,
+    semantic: &'a [VectorSearchResult],
+    limit: usize,
+    offset: usize,
+) -> Vec<FusedHit<'a>> {
     if limit == 0 {
         return Vec::new();
     }
@@ -157,17 +196,15 @@ pub fn rrf_fuse<'a>(
         HashMap::with_capacity(lexical.len() + semantic.len());
 
     let lexical_hits: Vec<ScoredResult> = lexical
-        .iter()
-        .map(|hit| {
-            let doc_type = result_type_str(hit.result_type);
-            let key = compose_doc_key(hit.id.as_str(), doc_type);
+        .map(|(doc_id, doc_type, score)| {
+            let key = compose_doc_key(doc_id, doc_type);
             key_to_ref
                 .entry(key.clone())
-                .or_insert((hit.id.as_str(), doc_type));
+                .or_insert((doc_id, doc_type));
             ScoredResult {
                 // frankensearch now types doc_id as CompactString.
                 doc_id: key.into(),
-                score: hit.score,
+                score,
                 source: ScoreSource::Lexical,
                 // Fields added in frankensearch 0.3.0 — both optional.
                 // `index` is the internal vector-index position (not
@@ -177,7 +214,7 @@ pub fn rrf_fuse<'a>(
                 explanation: None,
                 fast_score: None,
                 quality_score: None,
-                lexical_score: Some(hit.score),
+                lexical_score: Some(score),
                 rerank_score: None,
                 metadata: None,
             }
@@ -243,6 +280,64 @@ pub fn rrf_fuse<'a>(
     let end = start.saturating_add(limit).min(fused.len());
 
     fused.into_iter().skip(start).take(end - start).collect()
+}
+
+/// Hydrate a prefix of a complete fusion ranking in bounded batches.
+///
+/// The callback may restore precise timestamps and remove ineligible rows.
+/// Missing documents and filtered rows do not consume the requested limit;
+/// retrieval continues until the eligible prefix is complete. Source ranks and
+/// scores never change as more bodies are read. Callers requiring a global date
+/// or engagement sort can request all rows, while ordinary relevance pages
+/// retain only the page window and the fixed reranker prefix.
+///
+/// # Errors
+///
+/// Returns hydration/filter failures and rejects incomplete lookup responses.
+pub fn hydrate_ranked_hits(
+    fused: &[FusedHit<'_>],
+    limit: usize,
+    min_score: f32,
+    mut hydrate: impl FnMut(&[DocLookup<'_>]) -> anyhow::Result<Vec<Option<SearchResult>>>,
+    mut prepare: impl FnMut(&mut Vec<SearchResult>) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let mut results = Vec::with_capacity(limit.min(fused.len()));
+    let mut remaining = fused;
+    while results.len() < limit && !remaining.is_empty() {
+        let count = (limit - results.len()).min(256).min(remaining.len());
+        let (batch, rest) = remaining.split_at(count);
+        remaining = rest;
+        let eligible: Vec<_> = batch
+            .iter()
+            .filter(|hit| min_score <= 0.0 || hit.score >= min_score)
+            .collect();
+        if eligible.is_empty() {
+            // Fused scores are descending, so no later hit can pass the cutoff.
+            break;
+        }
+        let lookups: Vec<_> = eligible
+            .iter()
+            .map(|hit| DocLookup::with_type(hit.doc_id, hit.doc_type))
+            .collect();
+        let fetched = hydrate(&lookups)?;
+        anyhow::ensure!(
+            fetched.len() == lookups.len(),
+            "Incomplete document hydration during search"
+        );
+        let mut rows: Vec<_> = eligible
+            .into_iter()
+            .zip(fetched)
+            .filter_map(|(hit, row)| {
+                row.map(|mut row| {
+                    row.score = hit.score;
+                    row
+                })
+            })
+            .collect();
+        prepare(&mut rows)?;
+        results.extend(rows);
+    }
+    Ok(results)
 }
 
 /// Fuse a phase's lexical and vector rankings, then hydrate missing documents
@@ -728,6 +823,111 @@ mod tests {
             doc_type: intern_doc_type(doc_type),
             score,
         }
+    }
+
+    #[test]
+    fn complete_rankings_keep_late_intersections_on_their_page() {
+        let lexical: Vec<_> = (0..200)
+            .map(|rank| RankedDocument {
+                id: if rank < 39 {
+                    format!("common-{rank:03}")
+                } else if rank == 120 {
+                    "late-intersection".into()
+                } else {
+                    format!("a-{rank:03}")
+                },
+                doc_type: crate::search::DocType::Tweet,
+                score: 1.0,
+            })
+            .collect();
+        let semantic: Vec<_> = (0..200)
+            .map(|rank| {
+                let id = if rank < 39 {
+                    format!("common-{rank:03}")
+                } else if rank == 120 {
+                    "late-intersection".into()
+                } else {
+                    format!("b-{rank:03}")
+                };
+                make_semantic_hit(&id, 1.0, "tweet")
+            })
+            .collect();
+        let complete = rrf_fuse_ranked(&lexical, &semantic, usize::MAX, 0);
+        assert_eq!(complete[39].doc_id, "late-intersection");
+        for page_size in [1, 20, 39, 60, 100] {
+            let paged: Vec<_> = (0..complete.len())
+                .step_by(page_size)
+                .flat_map(|offset| {
+                    rrf_fuse_ranked(&lexical, &semantic, page_size, offset)
+                        .into_iter()
+                        .map(|hit| (hit.doc_id, hit.doc_type, hit.score))
+                })
+                .collect();
+            let expected: Vec<_> = complete
+                .iter()
+                .map(|hit| (hit.doc_id, hit.doc_type, hit.score))
+                .collect();
+            assert_eq!(paged, expected);
+        }
+
+        // The former page-dependent prefixes repeat a-039 across pages 2/3
+        // and never display the late intersection at its true rank of 40.
+        let second = rrf_fuse_ranked(&lexical[..120], &semantic[..120], 20, 20);
+        let third = rrf_fuse_ranked(&lexical[..180], &semantic[..180], 20, 40);
+        assert_eq!(second.last().unwrap().doc_id, third[0].doc_id);
+    }
+
+    #[test]
+    fn ranked_hydration_backfills_filters_without_loading_the_corpus() -> anyhow::Result<()> {
+        let semantic: Vec<_> = (0..1000)
+            .map(|rank| make_semantic_hit(&format!("doc-{rank:04}"), 1.0, "tweet"))
+            .collect();
+        let fused = rrf_fuse_ranked(&[], &semantic, usize::MAX, 0);
+        let mut requested = Vec::new();
+        let rows = hydrate_ranked_hits(
+            &fused,
+            20,
+            0.0,
+            |lookups| {
+                assert!(lookups.len() <= 256);
+                Ok(lookups
+                    .iter()
+                    .map(|lookup| {
+                        assert_eq!(lookup.doc_type, Some("tweet"));
+                        requested.push(lookup.id.to_owned());
+                        (lookup.id != "doc-0000")
+                            .then(|| make_lexical_hit(lookup.id, 0.0, SearchResultType::Tweet))
+                    })
+                    .collect())
+            },
+            |rows| {
+                rows.retain(|row| row.id.as_str() >= "doc-0030");
+                Ok(())
+            },
+        )?;
+        assert_eq!(rows.len(), 20);
+        assert_eq!(rows.first().unwrap().id, "doc-0030");
+        assert_eq!(rows.last().unwrap().id, "doc-0049");
+        assert_eq!(requested.len(), 50);
+        assert_eq!(rows[0].score, fused[30].score);
+
+        let cutoff = fused[49].score;
+        let eligible = hydrate_ranked_hits(
+            &fused,
+            100,
+            cutoff,
+            |lookups| {
+                Ok(lookups
+                    .iter()
+                    .map(|lookup| Some(make_lexical_hit(lookup.id, 0.0, SearchResultType::Tweet)))
+                    .collect())
+            },
+            |_| Ok(()),
+        )?;
+        assert_eq!(eligible.len(), 50);
+        assert_eq!(eligible.last().unwrap().score, cutoff);
+        assert!(hydrate_ranked_hits(&fused, 1, 0.0, |_| Ok(Vec::new()), |_| Ok(())).is_err());
+        Ok(())
     }
 
     #[test]
