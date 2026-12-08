@@ -2188,6 +2188,7 @@ impl Storage {
     ) -> Result<usize> {
         let tx = self.conn.savepoint()?;
         let mut message_count = 0;
+        let mut metadata_changed = false;
         let mut inputs_changed = false;
         let mut invalidated_slots = HashSet::new();
 
@@ -2250,13 +2251,16 @@ impl Storage {
 
             for (room, conv) in conversations.iter().enumerate() {
                 // Ensure the parent exists before inserting messages without replacing it.
-                conv_stmt.execute(params![conv.conversation_id])?;
+                metadata_changed |= conv_stmt.execute(params![conv.conversation_id])? != 0;
 
                 for (index, incoming) in conv.messages.iter().enumerate() {
                     let previous = previous_stmt
                         .query_row([&incoming.id], DirectMessage::read)
                         .optional()?;
-                    let previous_text = previous.as_ref().map(|message| message.text.as_str()).unwrap_or_default();
+                    let previous_text = previous
+                        .as_ref()
+                        .map(|message| message.text.as_str())
+                        .unwrap_or_default();
                     // Duplicate metadata merging preserves the incoming message body.
                     let changed = previous_text != incoming.text.as_str();
                     inputs_changed |= changed;
@@ -2323,20 +2327,30 @@ impl Storage {
                 let mut read = tx.prepare(
                     "SELECT details_json FROM dm_group_metadata WHERE conversation_id = ?",
                 )?;
-                let mut write = tx.prepare("INSERT INTO dm_group_metadata (conversation_id, details_json) VALUES (?, ?)
-                    ON CONFLICT(conversation_id) DO UPDATE SET details_json = excluded.details_json")?;
+                let mut write = tx.prepare(
+                    "INSERT INTO dm_group_metadata (conversation_id, details_json) VALUES (?, ?)
+                    ON CONFLICT(conversation_id) DO UPDATE SET details_json = excluded.details_json
+                    WHERE dm_group_metadata.details_json IS NOT excluded.details_json",
+                )?;
                 for (id, incoming) in groups {
                     let existing: Option<String> = read.query_row([id], |r| r.get(0)).optional()?;
                     let mut merged = incoming.clone();
                     if let Some(existing) = existing {
                         merged.merge(serde_json::from_str(&existing)?);
                     }
-                    write.execute(params![id, serde_json::to_string(&merged)?])?;
+                    metadata_changed |=
+                        write.execute(params![id, serde_json::to_string(&merged)?])? != 0;
                 }
             }
         }
         Self::invalidate_embedding_slots(&tx, &invalidated_slots)?;
-        Self::invalidate_lexical_generation(&tx, message_count, inputs_changed)?;
+        // Membership and rename events can change search scopes and context
+        // without carrying messages or changing any embedding input.
+        Self::invalidate_lexical_generation(
+            &tx,
+            usize::from(message_count != 0 || metadata_changed),
+            inputs_changed,
+        )?;
         tx.commit()?;
         info!(
             "Stored {} conversations with {} messages",
@@ -6553,6 +6567,236 @@ mod tests {
         assert!(storage.get_all_dms(None)?[0].media_urls.is_empty());
         assert!(storage.search_dms("original", 10)?.is_empty());
         assert!(storage.get_embedding("overlap", "dm")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn dm_event_only_import_revises_search_scope_without_invalidating_vectors() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("archive.db");
+        let mut writer = Storage::open(&path)?;
+        writer.store_dm_conversations(&[DmConversation {
+            conversation_id: "test_conv".into(),
+            messages: vec![create_test_dm("retained", "searchmarker")],
+        }])?;
+        let mut generations = Vec::new();
+        for slot in ["default", "fast", "quality"] {
+            writer.store_embedding_with_model("retained", "dm", &[1.0, 0.0], None, slot)?;
+            generations.push((slot, writer.get_embedding_generation(slot)?));
+        }
+
+        let reader = Storage::open(&path)?;
+        let before = reader.ensure_lexical_generation()?;
+        let previous_scope = reader
+            .dm_search_scope(None, None, Some("event-member"))?
+            .unwrap();
+        assert!(previous_scope.message_ids.is_empty());
+        assert!(
+            previous_scope
+                .search_fts(&reader, "searchmarker", 10)?
+                .is_empty()
+        );
+
+        let archive = DmArchive {
+            conversations: vec![DmConversation {
+                conversation_id: "test_conv".into(),
+                messages: vec![],
+            }],
+            groups: [(
+                "test_conv".into(),
+                DmGroupDetails {
+                    latest_name: Some((epoch_utc(), "Named group".into())),
+                    participant_ids: ["event-member".into()].into_iter().collect(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        assert_eq!(writer.store_dm_archive(&archive)?, 0);
+
+        // CLI and REPL guards compare this full revision after collecting
+        // their scope, so another connection's event-only import is visible.
+        let after = reader.ensure_lexical_generation()?;
+        assert_ne!(before, after);
+        assert_eq!(
+            Storage::embedding_source_id(&before),
+            Storage::embedding_source_id(&after)
+        );
+        let current_scope = reader
+            .dm_search_scope(None, None, Some("event-member"))?
+            .unwrap();
+        assert!(current_scope.message_ids.contains("retained"));
+        let hits = current_scope.search_fts(&reader, "searchmarker", 10)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "retained");
+        assert_eq!(
+            reader.get_dm_conversation_summaries(None)?[0]
+                .name
+                .as_deref(),
+            Some("Named group")
+        );
+        assert!(previous_scope.message_ids.is_empty());
+        for (slot, generation) in generations {
+            assert_eq!(reader.get_embedding_generation(slot)?, generation);
+            assert_eq!(
+                reader.load_all_embeddings_filtered(Some(slot))?,
+                [("retained".into(), "dm".into(), vec![1.0, 0.0])]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dm_event_only_reimports_only_revise_changed_metadata() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let initial = storage.ensure_lexical_generation()?;
+        let mut archive = DmArchive {
+            conversations: vec![DmConversation {
+                conversation_id: "empty-room".into(),
+                messages: vec![],
+            }],
+            groups: Default::default(),
+        };
+        assert_eq!(storage.store_dm_archive(&archive)?, 0);
+        let created = storage.ensure_lexical_generation()?;
+        assert_ne!(initial, created);
+        assert_eq!(
+            Storage::embedding_source_id(&initial),
+            Storage::embedding_source_id(&created)
+        );
+        storage.store_dm_archive(&archive)?;
+        assert_eq!(storage.ensure_lexical_generation()?, created);
+
+        archive.groups.insert(
+            "empty-room".into(),
+            DmGroupDetails {
+                latest_name: Some((epoch_utc() + Duration::days(2), "Current name".into())),
+                participant_ids: ["alice".into(), "bob".into()].into_iter().collect(),
+            },
+        );
+        storage.store_dm_archive(&archive)?;
+        let named = storage.ensure_lexical_generation()?;
+        assert_ne!(created, named);
+        storage.store_dm_archive(&archive)?;
+        assert_eq!(storage.ensure_lexical_generation()?, named);
+
+        // Older/subset events merge to exactly the already stored metadata.
+        let details = archive.groups.get_mut("empty-room").unwrap();
+        details.latest_name = Some((epoch_utc(), "Old name".into()));
+        details.participant_ids.remove("bob");
+        storage.store_dm_archive(&archive)?;
+        assert_eq!(storage.ensure_lexical_generation()?, named);
+        let summary = &storage.get_dm_conversation_summaries(None)?[0];
+        assert_eq!(summary.name.as_deref(), Some("Current name"));
+        assert_eq!(summary.participant_ids, ["alice", "bob"]);
+
+        archive.groups.get_mut("empty-room").unwrap().latest_name =
+            Some((epoch_utc() + Duration::days(3), "Renamed group".into()));
+        storage.store_dm_archive(&archive)?;
+        let renamed = storage.ensure_lexical_generation()?;
+        assert_ne!(named, renamed);
+        assert_eq!(
+            Storage::embedding_source_id(&initial),
+            Storage::embedding_source_id(&renamed)
+        );
+        assert_eq!(
+            storage.get_dm_conversation_summaries(None)?[0]
+                .name
+                .as_deref(),
+            Some("Renamed group")
+        );
+        storage.store_dm_archive(&archive)?;
+        assert_eq!(storage.ensure_lexical_generation()?, renamed);
+        Ok(())
+    }
+
+    #[test]
+    fn dm_event_only_import_rolls_back_metadata_and_revision() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        storage.store_dm_conversations(&[DmConversation {
+            conversation_id: "test_conv".into(),
+            messages: vec![create_test_dm("retained", "searchmarker")],
+        }])?;
+        storage.store_embedding("retained", "dm", &[1.0, 0.0], None)?;
+        let before = storage.ensure_lexical_generation()?;
+        let vector_generation = storage.get_embedding_generation("default")?;
+        let archive = DmArchive {
+            conversations: vec![
+                DmConversation {
+                    conversation_id: "test_conv".into(),
+                    messages: vec![],
+                },
+                DmConversation {
+                    conversation_id: "uncommitted-room".into(),
+                    messages: vec![],
+                },
+            ],
+            groups: [(
+                "test_conv".into(),
+                DmGroupDetails {
+                    latest_name: Some((epoch_utc(), "Uncommitted name".into())),
+                    participant_ids: ["event-member".into()].into_iter().collect(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let result: Result<()> = storage.with_archive_transaction(|storage| {
+            storage.store_dm_archive(&archive)?;
+            assert_ne!(storage.ensure_lexical_generation()?, before);
+            assert!(
+                storage
+                    .dm_search_scope(None, None, Some("event-member"))?
+                    .unwrap()
+                    .message_ids
+                    .contains("retained")
+            );
+            anyhow::bail!("injected later collection failure")
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("injected later collection failure")
+        );
+        assert_eq!(storage.ensure_lexical_generation()?, before);
+        let summaries = storage.get_dm_conversation_summaries(None)?;
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].name.is_none());
+        assert_eq!(summaries[0].participant_ids, ["user1", "user2"]);
+
+        // Failing to publish the revision must also roll back metadata that
+        // was written earlier inside store_dm_records' own savepoint.
+        storage.connection().execute_batch(
+            "CREATE TEMP TRIGGER reject_dm_revision BEFORE INSERT ON meta
+             WHEN NEW.key = 'lexical_generation'
+             BEGIN SELECT RAISE(ABORT, 'injected DM revision failure'); END;",
+        )?;
+        let error = storage.store_dm_archive(&archive).unwrap_err();
+        assert!(error.to_string().contains("injected DM revision failure"));
+        assert_eq!(
+            storage.lexical_generation()?.as_deref(),
+            Some(before.as_str())
+        );
+        let summaries = storage.get_dm_conversation_summaries(None)?;
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].name.is_none());
+        assert!(
+            storage
+                .dm_search_scope(None, None, Some("event-member"))?
+                .unwrap()
+                .message_ids
+                .is_empty()
+        );
+        assert_eq!(storage.search_dms("searchmarker", 10)?.len(), 1);
+        assert_eq!(
+            storage.get_embedding("retained", "dm")?,
+            Some(vec![1.0, 0.0])
+        );
+        assert_eq!(
+            storage.get_embedding_generation("default")?,
+            vector_generation
+        );
         Ok(())
     }
 
