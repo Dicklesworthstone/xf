@@ -42,6 +42,7 @@ const DM_STEMS: &[&str] = &[
 pub struct ArchiveParser {
     archive_path: std::path::PathBuf,
     zip_media: Option<TweetMediaFiles>,
+    manifest: std::sync::OnceLock<Value>,
 }
 
 const TWEET_MEDIA_DIRS: &[&str] = &[
@@ -160,6 +161,7 @@ impl ArchiveParser {
         Self {
             archive_path: archive_path.as_ref().to_path_buf(),
             zip_media: None,
+            manifest: std::sync::OnceLock::new(),
         }
     }
 
@@ -228,17 +230,23 @@ impl ArchiveParser {
             .map(|dt| dt.with_timezone(&Utc))
     }
 
+    /// Use one manifest snapshot for account identity and declared input files.
+    fn manifest_data(&self) -> Result<&Value> {
+        if let Some(data) = self.manifest.get() {
+            return Ok(data);
+        }
+        let data = self.read_required_data_file("manifest.js")?;
+        anyhow::ensure!(data.is_object(), "Invalid manifest format: expected JSON object");
+        Ok(self.manifest.get_or_init(|| data))
+    }
+
     /// Parse archive metadata from manifest.js.
     ///
     /// # Errors
     ///
     /// Returns an error if the manifest file cannot be read or parsed.
     pub fn parse_manifest(&self) -> Result<ArchiveInfo> {
-        let data = self.read_required_data_file("manifest.js")?;
-        if !data.is_object() {
-            anyhow::bail!("Invalid manifest format: expected JSON object");
-        }
-
+        let data = self.manifest_data()?;
         let user_info = &data["userInfo"];
         let archive_info = &data["archiveInfo"];
 
@@ -1202,11 +1210,12 @@ impl ArchiveParser {
     fn data_parts(&self, stems: &[&str]) -> Result<Vec<PathBuf>> {
         let dir = self.archive_path.join("data");
         let entries = match std::fs::read_dir(&dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            result => result.with_context(|| format!("Failed to list {}", dir.display()))?,
+            Ok(entries) => Some(entries),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("Failed to list {}", dir.display())),
         };
         let mut parts = Vec::new();
-        for entry in entries {
+        for entry in entries.into_iter().flatten() {
             let path = entry?.path();
             if path.extension().is_none_or(|ext| ext != "js") {
                 continue;
@@ -1243,8 +1252,72 @@ impl ArchiveParser {
                 break;
             }
         }
+        self.add_declared_parts(&dir, stems, &mut parts)?;
         parts.sort_unstable();
         Ok(parts.into_iter().map(|(_, _, path)| path).collect())
+    }
+
+    /// A nonempty file listed by a selected dataset must be present even if
+    /// other parts were extracted successfully. Standalone dataset readers
+    /// also support collections with no usable manifest. The index command
+    /// requires a valid manifest before preparing any collection.
+    fn add_declared_parts(
+        &self,
+        data_dir: &Path,
+        stems: &[&str],
+        parts: &mut Vec<(usize, Option<u64>, PathBuf)>,
+    ) -> Result<()> {
+        let Ok(manifest) = self.manifest_data() else { return Ok(()) };
+        let Some(datasets) = manifest["dataTypes"].as_object() else { return Ok(()) };
+        let mut found: HashSet<_> = parts.iter().map(|(_, _, path)| path.clone()).collect();
+        for (dataset, inventory) in datasets {
+            // Manifest keys use lowerCamelCase, e.g. directMessagesGroup.
+            let name = dataset.replace(['-', '_'], "");
+            let Some(order) = stems.iter().position(|stem| {
+                name.eq_ignore_ascii_case(&stem.replace(['-', '_'], ""))
+            }) else { continue };
+            let Some(files) = inventory.get("files") else { continue };
+            let files = files.as_array().with_context(|| {
+                format!("Expected files array for {dataset} in manifest.js")
+            })?;
+            for (index, entry) in files.iter().enumerate() {
+                let raw = entry["fileName"].as_str().with_context(|| {
+                    format!("Missing fileName for {dataset} in manifest.js")
+                })?;
+                // Media may accompany an inventory. Only local JS record files
+                // can be consumed by the parser and ZIP staging path.
+                if raw.starts_with("https://") || raw.starts_with("http://")
+                    || Path::new(raw).extension().is_none_or(|ext| ext != "js")
+                {
+                    continue;
+                }
+                let filename = raw.strip_prefix("data/")
+                    .filter(|file| !file.contains(['/', '\\', ':', '\0']))
+                    .with_context(|| format!("Invalid data filename for {dataset} in manifest.js"))?;
+                let path = data_dir.join(filename);
+                if found.contains(&path) {
+                    continue;
+                }
+                match path.symlink_metadata() {
+                    Ok(metadata) => anyhow::ensure!(
+                        metadata.is_file(),
+                        "Expected regular file data/{filename} for {dataset} declared in manifest.js"
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                        && Self::parse_i64(&entry["count"]) == Some(0) => continue,
+                    Err(e) => return Err(e).with_context(|| format!(
+                        "Could not read data/{filename} for {dataset} declared in manifest.js"
+                    )),
+                }
+                let part = entry["globalName"].as_str()
+                    .and_then(|global| global.rsplit_once(".part"))
+                    .and_then(|(_, n)| n.parse().ok())
+                    .unwrap_or(index as u64);
+                found.insert(path.clone());
+                parts.push((order, Some(part), path));
+            }
+        }
+        Ok(())
     }
 
     /// Decode a bounded batch at a time, in base-file then numeric part order.
@@ -2421,6 +2494,60 @@ mod tests {
             format!("window.YTD.fixture.part0 = {data};"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn declared_dm_parts_merge_with_discovered_files_and_decode_group_events() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let manifest = serde_json::json!({"dataTypes": {
+            "directMessagesGroup": {"files": [
+                {"fileName":"data/slice-z.js", "globalName":"YTD.direct_messages_group.part2", "count":1},
+                {"fileName":"data/slice-a.js", "globalName":"YTD.direct_messages_group.part10", "count":"1"},
+                {"fileName":"data/direct-messages-group.js", "count":1},
+                {"fileName":"data/omitted-empty.js", "count":"0"},
+                {"fileName":"data/direct_messages_group_media/video.mp4"},
+                {"fileName":"https://example.invalid/media.js"}
+            ]},
+            "directMessagesGroupMedia": {"mediaDirectory":"data/direct_messages_group_media"},
+            "like": {"files":[{"fileName":"data/missing-likes.js", "count":"2"}]}
+        }});
+        write_part(&data, "manifest.js", &manifest);
+        let room = |event: Value| serde_json::json!([{"dmConversation":{
+            "conversationId":"room", "messages":[event]
+        }}]);
+        for (name, id) in [("direct-messages-group.js", "one"), ("slice-z.js", "two")] {
+            write_part(&data, name, &room(serde_json::json!({"messageCreate":{
+                "id":id, "senderId":"user", "createdAt":"2026-01-01T01:00:00Z", "text":id
+            }})));
+        }
+        write_part(&data, "slice-a.js", &room(serde_json::json!({"conversationNameUpdate":{
+            "name":"archived room", "createdAt":"2026-01-01T02:00:00Z"
+        }})));
+        let parser = ArchiveParser::new(archive.path());
+        let paths = parser.direct_message_files().unwrap();
+        assert_eq!(paths, ["direct-messages-group.js", "slice-z.js", "slice-a.js"].map(|name| data.join(name)));
+        let dms = parser.parse_dm_archive().unwrap();
+        assert_eq!(dms.conversations[0].messages.len(), 2);
+        assert_eq!(dms.groups["room"].latest_name.as_ref().unwrap().1, "archived room");
+        let error = format!("{:#}", parser.parse_likes().unwrap_err());
+        assert!(error.contains("data/missing-likes.js"), "{error}");
+    }
+
+    #[test]
+    fn manifest_filenames_stay_inside_the_data_directory() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        for path in ["../elsewhere.js", "data/../outside.js", "data/nested/file.js",
+                     "data/C:\\outside.js", "/data/absolute.js"] {
+            write_part(&data, "manifest.js", &serde_json::json!({"dataTypes":{
+                "like":{"files":[{"fileName":path,"count":"1"}]}
+            }}));
+            let error = format!("{:#}", ArchiveParser::new(archive.path()).parse_likes().unwrap_err());
+            assert!(error.contains("Invalid data filename for like"), "{path}: {error}");
+        }
     }
 
     #[test]

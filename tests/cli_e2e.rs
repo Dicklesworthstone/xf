@@ -4568,6 +4568,39 @@ fn test_index_preflight_failure_does_not_create_storage_destinations() {
 }
 
 #[test]
+fn missing_declared_part_prevents_force_rebuild_of_an_existing_archive() {
+    let (_archive, archive_path) = create_minimal_archive();
+    let destination = TempDir::new().unwrap();
+    let db = destination.path().join("archive.db");
+    let index = destination.path().join("index");
+    let run = |args: &[&str]| {
+        xf_cmd_with_isolated_models(&db, &index)
+            .arg("index")
+            .arg(&archive_path)
+            .arg("--no-embeddings")
+            .args(args)
+            .assert()
+    };
+    run(&[]).success();
+    let database = fs::read(&db).unwrap();
+    let lexical = fs::read(index.join("meta.json")).unwrap();
+
+    let (prefix, body) = SAMPLE_MANIFEST.split_once('=').unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_str(body).unwrap();
+    manifest["dataTypes"] = serde_json::json!({"like":{"files":[
+        {"fileName":"data/like.js","count":2},
+        {"fileName":"data/like-part1.js","count":"1"}
+    ]}});
+    fs::write(archive_path.join("data/manifest.js"), format!("{prefix}= {manifest}")).unwrap();
+    run(&["--force"])
+        .failure()
+        .stderr(predicate::str::contains("data/like-part1.js"));
+    assert_eq!(fs::read(&db).unwrap(), database);
+    assert_eq!(fs::read(index.join("meta.json")).unwrap(), lexical);
+    run(&["--only", "tweet"]).success();
+}
+
+#[test]
 fn force_checks_filters_and_later_parts_before_replacing_existing_data() {
     let (_archive, archive_path) = create_minimal_archive();
     let output = TempDir::new().unwrap();
