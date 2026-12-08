@@ -621,7 +621,7 @@ xf stats --detailed
 
 ### `xf tweet <id>`
 
-Show details for a specific tweet. For attachments, `xf tweet` shows the path inside the archive when it can match the file, with a playback URL or image URL as a fallback. The JSON output and tweet exports include available alt text, video bitrates and playback variants. Paths start at the archive root (for example, `data/tweets_media/123-photo.jpg`) and work for extracted folders and ZIP members. Indexing a ZIP reads attachment names without unpacking the media.
+Show details for a specific tweet. For attachments, `xf tweet` shows the path inside the archive when it can match the file, with a playback URL or image URL as a fallback. The JSON output and tweet exports include available alt text, video bitrates and playback variants. Paths start at the archive root (for example, `data/tweets_media/123-photo.jpg`) and work for extracted folders and ZIP members. Indexing a ZIP reads attachment names without unpacking the media. Overlapping exports of the same status revision preserve attachment paths, video variants, alt text, and expanded links. A recovered path is relative to the archive that contained the attachment.
 
 ```bash
 xf tweet 1234567890

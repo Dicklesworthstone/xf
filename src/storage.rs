@@ -1650,9 +1650,72 @@ impl Storage {
         Ok(restored)
     }
 
-    /// Merge stored Note bodies into unresolved previews and save the same text used for indexing.
+    /// Merge evidence from overlapping copies before reconciling Note bodies.
+    /// Return the same enriched status records that the incremental indexer should use.
     pub fn store_tweet_archive(&mut self, archive: &mut TweetArchive) -> Result<usize> {
         let tx = self.conn.savepoint()?;
+        let mut recovered = Self::recover_archived_tweet_entities(&tx, archive)?;
+        for (index, tweet) in &mut recovered {
+            std::mem::swap(&mut archive.tweets[*index], tweet);
+        }
+        let result = Self::write_tweet_archive(tx, archive);
+        if result.is_err() {
+            for (index, original) in recovered {
+                archive.tweets[index] = original;
+            }
+        }
+        result
+    }
+
+    fn recover_archived_tweet_entities(
+        tx: &Connection,
+        archive: &TweetArchive,
+    ) -> Result<Vec<(usize, Tweet)>> {
+        let mut recovered = Vec::new();
+        if archive.tweets.is_empty()
+            || !tx.query_row("SELECT EXISTS(SELECT 1 FROM tweets)", [], |row| {
+                row.get::<_, bool>(0)
+            })?
+        {
+            return Ok(recovered);
+        }
+        for (page, tweets) in archive.tweets.chunks(SQLITE_BATCH_SIZE).enumerate() {
+            let placeholders = vec!["?"; tweets.len()].join(",");
+            let sql = format!(
+                "SELECT t.id, t.created_at, t.full_text, t.source, t.favorite_count, t.retweet_count,
+                        t.lang, t.in_reply_to_status_id, t.in_reply_to_user_id, t.in_reply_to_screen_name,
+                        t.is_retweet, t.hashtags_json, t.mentions_json, t.urls_json, t.media_json,
+                        s.preview
+                 FROM tweets t LEFT JOIN archive_note_sources s ON s.tweet_id = t.id
+                 WHERE t.id IN ({placeholders}) AND (
+                     length(t.hashtags_json) > 2 OR length(t.mentions_json) > 2 OR
+                     length(t.urls_json) > 2 OR length(t.media_json) > 2)"
+            );
+            let positions: HashMap<_, _> = tweets
+                .iter()
+                .enumerate()
+                .map(|(i, tweet)| (tweet.id.as_str(), page * SQLITE_BATCH_SIZE + i))
+                .collect();
+            let mut stmt = tx.prepare_cached(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(tweets.iter().map(|t| &t.id)))?;
+            while let Some(row) = rows.next()? {
+                let other = Tweet::read(row)?;
+                let index = positions[other.id.as_str()];
+                let existing_preview: Option<String> = row.get(15)?;
+                let preview = archive.original_previews.get(&index).map(String::as_str);
+                let mut enriched = archive.tweets[index].clone();
+                if enriched.merge_archived_entities(other, preview, existing_preview.as_deref()) {
+                    recovered.push((index, enriched));
+                }
+            }
+        }
+        Ok(recovered)
+    }
+
+    fn write_tweet_archive(
+        tx: rusqlite::Savepoint<'_>,
+        archive: &mut TweetArchive,
+    ) -> Result<usize> {
         let mut restored = Self::stored_note_bodies(&tx, archive)?;
         let plan = notes::reconcile(&tx, archive)?;
         let mut confirmed: HashSet<_> = archive.confirmed_notes.iter().copied().collect();
@@ -6797,6 +6860,79 @@ mod tests {
             Storage::open_existing(&path)?.get_meta("check")?.as_deref(),
             Some("persisted")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_status_reimports_keep_entities_and_reconcile_note_links() -> Result<()> {
+        use crate::model::{NoteTweet, TweetMedia, TweetUrl};
+
+        let mut storage = Storage::open_memory()?;
+        let original = create_test_tweet("overlapping-status", "Read https://t.co/X…");
+        let mut rich = original.clone();
+        rich.urls = vec![TweetUrl {
+            url: "https://t.co/X".into(),
+            expanded_url: Some("https://example.org/post".into()),
+            display_url: None,
+        }];
+        rich.media = vec![TweetMedia {
+            id: "pic".into(),
+            media_type: "photo".into(),
+            url: "https://cdn/pic.jpg".into(),
+            local_path: Some("data/tweets_media/overlapping-status-pic.jpg".into()),
+            alt_text: Some("An archived photo".into()),
+            video_variants: vec![],
+        }];
+        let wrap = |tweet| TweetArchive {
+            tweets: vec![tweet],
+            ..Default::default()
+        };
+        storage.store_tweet_archive(&mut wrap(rich))?;
+        let mut sparse = wrap(original.clone());
+        sparse.tweets[0].urls.clear();
+        sparse.tweets[0].media.clear();
+        let body = "Read https://example.org/post and its long archived continuation";
+        let note = NoteTweet {
+            id: "note".into(),
+            created_at: original.created_at,
+            text: body.into(),
+        };
+        sparse.notes.insert(note.id.clone(), vec![note]);
+        storage.conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_sparse BEFORE UPDATE ON tweets BEGIN SELECT RAISE(ABORT, 'retry'); END;"
+        )?;
+        assert!(storage.store_tweet_archive(&mut sparse).is_err());
+        assert!(sparse.tweets[0].urls.is_empty());
+        assert!(sparse.tweets[0].media.is_empty());
+        storage.conn.execute_batch("DROP TRIGGER reject_sparse")?;
+        storage.store_tweet_archive(&mut sparse)?;
+        for tweet in [
+            &sparse.tweets[0],
+            &storage.get_tweet(&original.id)?.unwrap(),
+        ] {
+            assert_eq!(tweet.full_text, body);
+            assert_eq!(tweet.urls.len(), 1);
+            assert_eq!(
+                tweet.media[0].local_path.as_deref(),
+                Some("data/tweets_media/overlapping-status-pic.jpg")
+            );
+        }
+        let mut preview = wrap(original.clone());
+        preview.tweets[0].urls.clear();
+        storage.store_tweet_archive(&mut preview)?;
+        assert_eq!(preview.tweets[0].full_text, body);
+        assert_eq!(
+            preview.tweets[0].media[0].alt_text.as_deref(),
+            Some("An archived photo")
+        );
+
+        let mut edited = wrap(original);
+        edited.tweets[0].full_text = "Revised text without a link or attachment".into();
+        edited.tweets[0].urls.clear();
+        edited.tweets[0].media.clear();
+        storage.store_tweet_archive(&mut edited)?;
+        let saved = storage.get_tweet(&edited.tweets[0].id)?.unwrap();
+        assert!(saved.media.is_empty() && saved.urls.is_empty());
         Ok(())
     }
 

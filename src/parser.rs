@@ -273,9 +273,16 @@ impl ArchiveParser {
     pub fn parse_tweet_archive(&self) -> Result<TweetArchive> {
         info!("Parsing tweets...");
 
-        let mut tweets = self.parse_tweet_records()?;
-        let mut seen_ids = HashSet::new();
-        tweets.retain(|tweet| seen_ids.insert(tweet.id.clone()));
+        let mut tweets: Vec<Tweet> = Vec::new();
+        let mut positions = HashMap::<String, usize>::new();
+        for tweet in self.parse_tweet_records()? {
+            if let Some(&index) = positions.get(&tweet.id) {
+                tweets[index].merge_archived_entities(tweet, None, None);
+            } else {
+                positions.insert(tweet.id.clone(), tweets.len());
+                tweets.push(tweet);
+            }
+        }
         let mut archive = TweetArchive {
             tweets,
             ..TweetArchive::default()
@@ -1884,6 +1891,58 @@ mod tests {
         let error = format!("{:#}", parser.parse_tweets().unwrap_err());
         assert!(error.contains("twitter-circle-tweet-part10.js"), "{error}");
         assert!(error.contains("id_str"), "{error}");
+    }
+
+    #[test]
+    fn duplicate_status_parts_restore_video_links_and_note_body() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let mut sparse = serde_json::json!({
+            "id_str":"123", "full_text":"Watch https://t.co/X…", "favorite_count":"8",
+            "created_at":"Fri Jan 09 15:12:21 +0000 2026",
+            "entities":{"media":[{"id_str":"7", "type":"photo", "media_url_https":"https://cdn/poster.jpg"}]}
+        });
+        let mut rich = sparse.clone();
+        rich["entities"]["urls"] =
+            serde_json::json!([{"url":"https://t.co/X","expanded_url":"https://example.org/film"}]);
+        rich["extended_entities"] = serde_json::json!({"media":[{"id_str":"7","type":"video",
+            "media_url_https":"https://cdn/poster.jpg","ext_alt_text":"Bird in flight",
+            "video_info":{"variants":[{"content_type":"video/mp4","url":"https://cdn/video.mp4","bitrate":5000}]}
+        }]});
+        rich["favorite_count"] = serde_json::json!("2");
+        write_part(&data, "tweets.js", &serde_json::json!([{"tweet":sparse}]));
+        write_part(
+            &data,
+            "community-tweet.js",
+            &serde_json::json!([{"tweet":rich}]),
+        );
+        // Same ID, different body: do not attach the unrelated metadata.
+        sparse["full_text"] = serde_json::json!("different copy");
+        sparse["entities"]["hashtags"] = serde_json::json!([{"text":"unrelated"}]);
+        write_part(
+            &data,
+            "deleted-tweets.js",
+            &serde_json::json!([{"tweet":sparse}]),
+        );
+        let body = "Watch https://example.org/film and the rest of the long post";
+        write_part(
+            &data,
+            "note-tweet.js",
+            &serde_json::json!([{"noteTweet":{
+                "noteTweetId":"note","createdAt":"2026-01-09T15:12:21Z","core":{"text":body}
+            }}]),
+        );
+        let tweets = ArchiveParser::new(dir.path()).parse_tweets().unwrap();
+        assert_eq!(tweets.len(), 1);
+        let tweet = &tweets[0];
+        assert_eq!(tweet.full_text, body);
+        assert_eq!(tweet.favorite_count, 8);
+        assert!(tweet.hashtags.is_empty());
+        assert_eq!(tweet.media.len(), 1);
+        assert_eq!(tweet.media[0].media_type, "video");
+        assert_eq!(tweet.media[0].alt_text.as_deref(), Some("Bird in flight"));
+        assert_eq!(tweet.media[0].playback_url(), Some("https://cdn/video.mp4"));
     }
 
     #[test]

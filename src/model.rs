@@ -26,6 +26,105 @@ pub struct Tweet {
     pub media: Vec<TweetMedia>,
 }
 
+impl Tweet {
+    /// Enrich entities only when both exports describe the same revision. A
+    /// restored Note may have a different full body but the same saved preview.
+    pub(crate) fn merge_archived_entities(
+        &mut self,
+        other: Self,
+        preview: Option<&str>,
+        other_preview: Option<&str>,
+    ) -> bool {
+        if self.id != other.id
+            || self.created_at != other.created_at
+            || self.is_retweet != other.is_retweet
+            || (self.full_text != other.full_text
+                && preview.unwrap_or(&self.full_text) != other_preview.unwrap_or(&other.full_text))
+        {
+            return false;
+        }
+
+        let mut changed = merge_urls(&mut self.urls, other.urls);
+        for tag in other.hashtags {
+            if !self
+                .hashtags
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(&tag))
+            {
+                self.hashtags.push(tag);
+                changed = true;
+            }
+        }
+        for mention in other.user_mentions {
+            if let Some(known) = self.user_mentions.iter_mut().find(|m| m.id == mention.id) {
+                changed |= fill_missing(&mut known.name, mention.name);
+            } else {
+                self.user_mentions.push(mention);
+                changed = true;
+            }
+        }
+        for media in other.media {
+            if let Some(known) = self.media.iter_mut().find(|m| m.id == media.id) {
+                // Basic tweet entities represent a video's poster as a photo.
+                let old_video = matches!(media.media_type.as_str(), "video" | "animated_gif");
+                let new_video = matches!(known.media_type.as_str(), "video" | "animated_gif");
+                if known.media_type == "photo" && old_video {
+                    known.media_type = media.media_type;
+                    // A matched JPEG is a poster, never a playable local video.
+                    known.local_path = media.local_path;
+                    changed = true;
+                } else if old_video == new_video {
+                    changed |= fill_missing(&mut known.local_path, media.local_path);
+                }
+                changed |= fill_missing(&mut known.alt_text, media.alt_text);
+                for variant in media.video_variants {
+                    if let Some(existing) = known
+                        .video_variants
+                        .iter_mut()
+                        .find(|v| v.url == variant.url)
+                    {
+                        if existing.bitrate.is_none() && variant.bitrate.is_some() {
+                            existing.bitrate = variant.bitrate;
+                            changed = true;
+                        }
+                    } else {
+                        known.video_variants.push(variant);
+                        changed = true;
+                    }
+                }
+            } else {
+                self.media.push(media);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+fn fill_missing(field: &mut Option<String>, value: Option<String>) -> bool {
+    if field.as_deref().is_none_or(str::is_empty) && value.as_deref().is_some_and(|v| !v.is_empty())
+    {
+        *field = value;
+        true
+    } else {
+        false
+    }
+}
+
+fn merge_urls(urls: &mut Vec<TweetUrl>, other: Vec<TweetUrl>) -> bool {
+    let mut changed = false;
+    for url in other {
+        if let Some(known) = urls.iter_mut().find(|known| known.url == url.url) {
+            changed |= fill_missing(&mut known.expanded_url, url.expanded_url);
+            changed |= fill_missing(&mut known.display_url, url.display_url);
+        } else {
+            urls.push(url);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Status records and the unresolved truncation markers in this archive.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct TweetArchive {
@@ -188,24 +287,7 @@ impl DirectMessage {
             self.recipient_id = other.recipient_id;
             changed = true;
         }
-        for url in other.urls {
-            if let Some(known) = self.urls.iter_mut().find(|known| known.url == url.url) {
-                for (field, value) in [
-                    (&mut known.expanded_url, url.expanded_url),
-                    (&mut known.display_url, url.display_url),
-                ] {
-                    if field.as_deref().is_none_or(str::is_empty)
-                        && value.as_deref().is_some_and(|s| !s.is_empty())
-                    {
-                        *field = value;
-                        changed = true;
-                    }
-                }
-            } else {
-                self.urls.push(url);
-                changed = true;
-            }
-        }
+        changed |= merge_urls(&mut self.urls, other.urls);
         for url in other.media_urls {
             if !self.media_urls.contains(&url) {
                 self.media_urls.push(url);
