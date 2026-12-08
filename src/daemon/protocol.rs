@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 /// Version 2 requires normalized MRL vectors and full-vector Nomic centering.
 /// Version 1 peers can return incompatible vectors despite identical framing.
 pub const PROTOCOL_VERSION: u8 = 2;
+/// Maximum serialized request or response size, excluding the length prefix.
+pub(crate) const MAX_FRAME_BYTES: usize = 10 * 1024 * 1024;
 /// Older daemons reject this version before they can register a job.
 pub(crate) const DIMENSIONED_JOB_VERSION: u8 = 3;
 

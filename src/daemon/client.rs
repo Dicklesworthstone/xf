@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
-use super::protocol::{Envelope, PROTOCOL_VERSION, Request, Response};
+use super::protocol::{Envelope, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, Response};
 
 /// Job paths cross a process boundary. Resolve relative paths while they
 /// still refer to the submitting client's working directory.
@@ -273,6 +273,17 @@ impl DaemonClient {
     #[cfg(unix)]
     #[allow(clippy::cast_possible_truncation)]
     pub async fn send(&mut self, request: Request) -> anyhow::Result<Response> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let envelope = Envelope::from_request(id, &request)?;
+        let version = envelope.version;
+        let bytes = rmp_serde::to_vec(&envelope)?;
+        drop(envelope);
+        anyhow::ensure!(
+            bytes.len() <= MAX_FRAME_BYTES,
+            "daemon request is {} bytes; maximum frame size is {MAX_FRAME_BYTES}",
+            bytes.len()
+        );
         let mut last_error = None;
         let mut delay = Duration::from_millis(50);
 
@@ -283,7 +294,7 @@ impl DaemonClient {
                 delay *= 2;
             }
 
-            match self.try_send(&request).await {
+            match self.try_send(&request, id, version, &bytes).await {
                 Ok(response) => return Ok(response),
                 Err(e) if e.is::<UnconfirmedDaemonRequest>() => return Err(e),
                 Err(e) => {
@@ -303,24 +314,21 @@ impl DaemonClient {
 
     /// Try to send a request once.
     #[cfg(unix)]
-    async fn try_send(&mut self, request: &Request) -> anyhow::Result<Response> {
-        // Connect (with potential spawn)
+    async fn try_send(
+        &self,
+        request: &Request,
+        id: u64,
+        version: u8,
+        bytes: &[u8],
+    ) -> anyhow::Result<Response> {
         let mut stream = self.connect().await?;
-
-        // Create envelope
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        let envelope = Envelope::from_request(id, request)?;
-
-        // Serialize and send
-        let bytes = rmp_serde::to_vec(&envelope)?;
         let len = u32::try_from(bytes.len())?;
         let mut sent = false;
         let reply = tokio::time::timeout(self.config.request_timeout, async {
             stream.write_u32(len).await?;
-            stream.write_all(&bytes).await?;
+            stream.write_all(bytes).await?;
             sent = true;
-            Self::read_response(&mut stream, id, envelope.version).await
+            Self::read_response(&mut stream, id, version).await
         })
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("daemon request timeout")));
@@ -351,7 +359,7 @@ impl DaemonClient {
     ) -> anyhow::Result<Response> {
         let resp_len = stream.read_u32().await? as usize;
 
-        if resp_len > 10 * 1024 * 1024 {
+        if resp_len > MAX_FRAME_BYTES {
             anyhow::bail!("response too large: {resp_len} bytes");
         }
 
@@ -456,21 +464,48 @@ impl DaemonClient {
     pub async fn rerank(
         &mut self,
         query: &str,
-        documents: &[&str],
+        mut documents: &[&str],
         model: Option<&str>,
     ) -> anyhow::Result<Vec<f32>> {
-        let request = Request::Rerank {
-            query: query.to_string(),
-            documents: documents.iter().map(|s| (*s).to_string()).collect(),
-            model: model.unwrap_or("default").to_string(),
-        };
-
-        match self.send(request).await? {
-            Response::Scores { scores } => Ok(scores),
-            Response::Error { code, message } => {
-                anyhow::bail!("rerank error {code}: {message}")
+        let model = model.unwrap_or("default");
+        let mut all_scores = Vec::with_capacity(documents.len());
+        loop {
+            let size = rerank_batch_size(query, model, documents);
+            let (batch, rest) = documents.split_at(size);
+            if let [doc] = batch {
+                anyhow::ensure!(
+                    query.len().saturating_add(model.len()).saturating_add(doc.len())
+                        <= MAX_FRAME_BYTES,
+                    "query and document exceed the daemon's {MAX_FRAME_BYTES}-byte frame limit"
+                );
             }
-            other => anyhow::bail!("unexpected response: {other:?}"),
+            let request = Request::Rerank {
+                query: query.to_owned(),
+                documents: batch.iter().map(|s| (*s).to_owned()).collect(),
+                model: model.to_owned(),
+            };
+            match self.send(request).await? {
+                Response::Scores { scores } => {
+                    anyhow::ensure!(
+                        scores.len() == size,
+                        "reranker returned {} scores, expected {size}",
+                        scores.len()
+                    );
+                    anyhow::ensure!(
+                        scores.iter().all(|score| score.is_finite()),
+                        "reranker returned non-finite scores"
+                    );
+                    all_scores.extend(scores);
+                }
+                Response::Error { code, message } => {
+                    anyhow::bail!("rerank error {code}: {message}");
+                }
+                other => anyhow::bail!("unexpected response: {other:?}"),
+            }
+            if rest.is_empty() {
+                return Ok(all_scores);
+            }
+            documents = rest;
         }
     }
 
@@ -647,6 +682,24 @@ impl DaemonClient {
             }
         }
     }
+}
+
+/// The envelope's byte array uses at most two wire bytes per payload byte.
+fn rerank_batch_size(query: &str, model: &str, docs: &[&str]) -> usize {
+    // Reserve the envelope, enum tag, array headers and request ID. A string
+    // length header takes at most five payload bytes, as does one f32 score.
+    let mut budget = (MAX_FRAME_BYTES / 2 - 64)
+        .saturating_sub(query.len())
+        .saturating_sub(model.len());
+    for (i, doc) in docs.iter().enumerate() {
+        let Some(left) = budget.checked_sub(doc.len().saturating_add(5)) else {
+            // A lone ASCII document can use almost the entire frame. Let
+            // send() check the actual serialized length in that case.
+            return i.max(1);
+        };
+        budget = left;
+    }
+    docs.len()
 }
 
 /// Result of submitting an embedding job.

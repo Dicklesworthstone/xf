@@ -1408,6 +1408,56 @@ mod search_inference {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn required_daemon_reranks_large_search_results_in_original_candidate_order()
+    -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let mut storage = Storage::open(dir.path().join("archive.db"))?;
+        // Each full body fits in a frame; together the raw texts exceed 10 MiB.
+        let padding = ".".repeat(2_650_000);
+        let likes: Vec<_> = (1..=4)
+            .map(|i| xf::model::Like {
+                tweet_id: format!("4{i}"),
+                full_text: Some(format!(
+                    "{} {} {padding}",
+                    "needle ".repeat(i),
+                    "other ".repeat(5 - i),
+                )),
+                expanded_url: None,
+            })
+            .collect();
+        storage.store_likes(&likes)?;
+        drop(storage);
+        drop(likes);
+
+        let daemon = DaemonProcess::spawn().await?;
+        let search = |flag: &str| -> anyhow::Result<Vec<serde_json::Value>> {
+            let output = command(&dir)
+                .env("XF_DAEMON_SOCKET", &daemon.socket_path)
+                .args([
+                    "--mode",
+                    "lexical",
+                    "--reranker",
+                    "hash-reranker",
+                    "--fields",
+                    "id,rerank_score",
+                    flag,
+                ])
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(serde_json::from_slice(&output.stdout)?)
+        };
+        let local = search("--no-daemon")?;
+        assert_eq!(local.len(), 4);
+        assert!(local.iter().all(|row| row["rerank_score"].is_number()));
+        assert_eq!(search("--daemon")?, local);
+        Ok(())
+    }
+
     #[test]
     fn forced_daemon_reranking_rejects_invalid_scores() -> anyhow::Result<()> {
         for (scores, expected_error) in [

@@ -676,11 +676,11 @@ async fn handle_connection(
     let buf = {
         let mut shutdown = state.lock().await.shutdown_readers.subscribe();
         let read_request = async {
-            let len = stream.read_u32().await?;
-            if len > 10 * 1024 * 1024 {
+            let len = usize::try_from(stream.read_u32().await?)?;
+            if len > super::protocol::MAX_FRAME_BYTES {
                 anyhow::bail!("message too large: {len} bytes");
             }
-            let mut buf = vec![0u8; usize::try_from(len)?];
+            let mut buf = vec![0u8; len];
             stream.read_exact(&mut buf).await?;
             Ok::<_, anyhow::Error>(buf)
         };
