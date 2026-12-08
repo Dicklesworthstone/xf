@@ -2158,20 +2158,26 @@ impl Storage {
     ///
     /// Returns an error if any conversation or message insert fails.
     pub fn store_dm_conversations(&mut self, conversations: &[DmConversation]) -> Result<usize> {
-        self.store_dm_records(conversations, None, |_, _, _| {})
+        self.store_dm_records(conversations, None, false, |_, _, _| {})
     }
 
     /// Store messages and group lifecycle metadata from the same archive snapshot.
     pub fn store_dm_archive(&mut self, archive: &DmArchive) -> Result<usize> {
-        self.store_dm_records(&archive.conversations, Some(&archive.groups), |_, _, _| {})
+        self.store_dm_records(
+            &archive.conversations,
+            Some(&archive.groups),
+            true,
+            |_, _, _| {},
+        )
     }
 
-    /// Store the archive and return any recovered metadata to the incremental indexer.
+    /// Store the archive and return recovered bodies and metadata to the indexer.
     pub fn store_dm_archive_for_index(&mut self, archive: &mut DmArchive) -> Result<usize> {
         let mut recovered = Vec::new();
         let count = self.store_dm_records(
             &archive.conversations,
             Some(&archive.groups),
+            true,
             |room, index, message| recovered.push((room, index, message)),
         )?;
         for (room, index, message) in recovered {
@@ -2184,6 +2190,7 @@ impl Storage {
         &mut self,
         conversations: &[DmConversation],
         groups: Option<&std::collections::BTreeMap<String, DmGroupDetails>>,
+        preserve_archive_body: bool,
         mut on_recovered: impl FnMut(usize, usize, DirectMessage),
     ) -> Result<usize> {
         let tx = self.conn.savepoint()?;
@@ -2259,11 +2266,8 @@ impl Storage {
                         .optional()?;
                     let previous_text = previous
                         .as_ref()
-                        .map(|message| message.text.as_str())
+                        .map(|message| message.text.clone())
                         .unwrap_or_default();
-                    // Duplicate metadata merging preserves the incoming message body.
-                    let changed = previous_text != incoming.text.as_str();
-                    inputs_changed |= changed;
                     let recovered = previous.and_then(|previous| {
                         // Room moves must refresh both summaries and cannot carry
                         // the old room's private metadata into the destination.
@@ -2271,13 +2275,20 @@ impl Storage {
                             affected_conversations.insert(previous.conversation_id);
                             return None;
                         }
+                        // Raw record replacement can explicitly clear a body;
+                        // only archive imports recover text from a sparse copy.
+                        if !preserve_archive_body && previous.text != incoming.text {
+                            return None;
+                        }
                         let mut candidate = incoming.clone();
                         candidate.conversation_id.clone_from(&conv.conversation_id);
                         candidate
-                            .merge_duplicate_metadata(previous)
+                            .merge_archived_record(previous)
                             .then_some(candidate)
                     });
                     let msg = recovered.as_ref().unwrap_or(incoming);
+                    let changed = previous_text != msg.text;
+                    inputs_changed |= changed;
                     if changed || msg.text.is_empty() {
                         Self::invalidate_changed_embeddings(
                             &mut invalidate,
@@ -2464,6 +2475,29 @@ impl Storage {
     ///
     /// Returns an error if any Grok message insert fails.
     pub fn store_grok_messages(&mut self, messages: &[GrokMessage]) -> Result<usize> {
+        self.store_grok_records(messages, false, |_, _| {})
+    }
+
+    /// Merge archived Grok messages, retaining bodies and modes absent in sparse copies.
+    /// Return recovered rows only after the write succeeds so SQLite, Tantivy, and
+    /// embedding invalidation all observe the same effective content.
+    pub fn store_grok_archive(&mut self, messages: &mut [GrokMessage]) -> Result<usize> {
+        let mut recovered = Vec::new();
+        let count = self.store_grok_records(messages, true, |index, message| {
+            recovered.push((index, message));
+        })?;
+        for (index, message) in recovered {
+            messages[index] = message;
+        }
+        Ok(count)
+    }
+
+    fn store_grok_records(
+        &mut self,
+        messages: &[GrokMessage],
+        preserve_archive_fields: bool,
+        mut on_recovered: impl FnMut(usize, GrokMessage),
+    ) -> Result<usize> {
         let tx = self.conn.savepoint()?;
         let mut count = 0;
         let mut invalidated_slots = HashSet::new();
@@ -2489,12 +2523,38 @@ impl Storage {
                 "SELECT coalesce((SELECT message FROM grok_messages
                      WHERE chat_id = ?1 AND created_at = ?2 AND sender = ?3), '') != ?4",
             )?;
+            let mut previous_stmt = preserve_archive_fields
+                .then(|| {
+                    tx.prepare(
+                        "SELECT chat_id, message, sender, created_at, grok_mode FROM grok_messages
+                         WHERE chat_id = ?1 AND created_at = ?2 AND sender = ?3",
+                    )
+                })
+                .transpose()?;
             let mut invalidate = tx.prepare(
                 "DELETE FROM embeddings WHERE doc_id = ?1 AND doc_type = 'grok' RETURNING model_id",
             )?;
 
-            for msg in messages {
-                let created_at = msg.created_at.to_rfc3339();
+            for (index, incoming) in messages.iter().enumerate() {
+                let created_at = incoming.created_at.to_rfc3339();
+                let recovered = if let Some(previous_stmt) = &mut previous_stmt
+                    && (incoming.message.is_empty()
+                        || incoming.grok_mode.as_deref().is_none_or(str::is_empty))
+                {
+                    previous_stmt
+                        .query_row(
+                            params![incoming.chat_id, created_at, incoming.sender],
+                            GrokMessage::read,
+                        )
+                        .optional()?
+                        .and_then(|previous| {
+                            let mut message = incoming.clone();
+                            message.merge_archived_record(previous).then_some(message)
+                        })
+                } else {
+                    None
+                };
+                let msg = recovered.as_ref().unwrap_or(incoming);
                 let doc_id = format!(
                     "{}_{}_{}_{}",
                     msg.chat_id,
@@ -2526,6 +2586,9 @@ impl Storage {
                 )?;
                 remove_fts.execute([format!("grok_id:{grok_id}")])?;
                 fts_stmt.execute(params![grok_id.to_string(), &msg.message])?;
+                if let Some(message) = recovered {
+                    on_recovered(index, message);
+                }
                 count += 1;
             }
         }
@@ -5820,6 +5883,19 @@ mod tests {
         }
     }
 
+    fn dm_archive_for_test(messages: Vec<DirectMessage>) -> DmArchive {
+        DmArchive {
+            conversations: messages
+                .into_iter()
+                .map(|message| DmConversation {
+                    conversation_id: message.conversation_id.clone(),
+                    messages: vec![message],
+                })
+                .collect(),
+            groups: Default::default(),
+        }
+    }
+
     #[test]
     fn test_create_database() {
         let storage = Storage::open_memory().unwrap();
@@ -6567,6 +6643,405 @@ mod tests {
         assert!(storage.get_all_dms(None)?[0].media_urls.is_empty());
         assert!(storage.search_dms("original", 10)?.is_empty());
         assert!(storage.get_embedding("overlap", "dm")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_conversation_archives_preserve_bodies_vectors_and_index_rows() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut dm = create_test_dm("saved-dm", "dmrecoverneedle 🐦");
+        dm.urls.push(TweetUrl {
+            url: "short".into(),
+            expanded_url: Some("destination".into()),
+            display_url: None,
+        });
+        dm.media_urls.push("photo".into());
+        let mut grok = create_test_grok_message("chat_with_underscores", "grokrecoverneedle 🐦");
+        grok.created_at = epoch_utc() + Duration::nanoseconds(123_456_789);
+        let grok_id = grok.search_document_id();
+        storage.store_dm_archive(&dm_archive_for_test(vec![dm.clone()]))?;
+        storage.store_grok_messages(std::slice::from_ref(&grok))?;
+        let slots = ["default", "fast", "quality"];
+        for slot in slots {
+            storage.store_embedding_with_model(&dm.id, "dm", &[1.0, 0.0], None, slot)?;
+            storage.store_embedding_with_model(&grok_id, "grok", &[0.0, 1.0], None, slot)?;
+        }
+        let generations = slots
+            .iter()
+            .map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<Vec<_>>>()?;
+        let source_generation =
+            Storage::embedding_source_id(&storage.ensure_lexical_generation()?).to_owned();
+        let row_ids = |storage: &Storage| -> Result<(i64, i64)> {
+            Ok(storage.connection().query_row(
+                "SELECT (SELECT rowid FROM direct_messages WHERE id = 'saved-dm'),
+                        (SELECT rowid FROM grok_messages WHERE chat_id = 'chat_with_underscores')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        };
+        let original_row_ids = row_ids(&storage)?;
+        let directory = tempfile::tempdir()?;
+        let engine = crate::search::SearchEngine::open(directory.path())?;
+        let mut writer = engine.writer(15_000_000)?;
+
+        for mode in [None, Some("")] {
+            let mut sparse_dm = dm.clone();
+            sparse_dm.text.clear();
+            sparse_dm.recipient_id = "group".into();
+            sparse_dm.urls[0].expanded_url = None;
+            sparse_dm.urls[0].display_url = Some("label".into());
+            sparse_dm.media_urls.clear();
+            let mut incoming_dm = dm_archive_for_test(vec![sparse_dm]);
+            // The immutable archive API must recover the persisted body too.
+            storage.store_dm_archive(&incoming_dm)?;
+            assert_eq!(storage.store_dm_archive_for_index(&mut incoming_dm)?, 1);
+            let recovered_dm = &incoming_dm.conversations[0].messages[0];
+            assert_eq!(recovered_dm.text, dm.text);
+            assert_eq!(recovered_dm.recipient_id, dm.recipient_id);
+            assert_eq!(recovered_dm.media_urls, dm.media_urls);
+            assert_eq!(recovered_dm.urls[0].expanded_url, dm.urls[0].expanded_url);
+            assert_eq!(recovered_dm.urls[0].display_url.as_deref(), Some("label"));
+            assert_eq!(
+                serde_json::to_value(&storage.get_all_dms(None)?[0])?,
+                serde_json::to_value(recovered_dm)?
+            );
+
+            let mut incoming_grok = [grok.clone()];
+            incoming_grok[0].message.clear();
+            incoming_grok[0].grok_mode = mode.map(str::to_owned);
+            assert_eq!(storage.store_grok_archive(&mut incoming_grok)?, 1);
+            assert_eq!(incoming_grok[0].message, grok.message);
+            assert_eq!(incoming_grok[0].grok_mode, grok.grok_mode);
+            assert_eq!(storage.search_dms("dmrecoverneedle", 10)?.len(), 1);
+            assert_eq!(storage.search_grok("grokrecoverneedle", 10)?.len(), 1);
+            assert_eq!(row_ids(&storage)?, original_row_ids);
+            assert_eq!(
+                Storage::embedding_source_id(&storage.ensure_lexical_generation()?),
+                source_generation
+            );
+
+            // Incremental Tantivy writes consume the returned recovered rows.
+            engine.index_dms(&mut writer, &incoming_dm.conversations)?;
+            engine.index_grok_messages(&mut writer, &incoming_grok)?;
+            engine.commit_for_storage(&mut writer, &storage)?;
+            let dm_hits = engine.search("dmrecoverneedle", None, 10)?;
+            assert_eq!(dm_hits.len(), 1);
+            assert_eq!(dm_hits[0].text, dm.text);
+            assert_eq!(dm_hits[0].metadata["recipient_id"], dm.recipient_id);
+            let grok_hits = engine.search("grokrecoverneedle", None, 10)?;
+            assert_eq!(grok_hits.len(), 1);
+            assert_eq!(grok_hits[0].id, grok_id);
+            assert_eq!(grok_hits[0].text, grok.message);
+            assert_eq!(
+                grok_hits[0].metadata["grok_mode"],
+                serde_json::to_value(&grok.grok_mode)?
+            );
+            for (slot, generation) in slots.iter().zip(&generations) {
+                assert_eq!(storage.embedding_count_for_model(slot)?, 2);
+                assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+            }
+        }
+        assert_eq!(storage.store_grok_archive(&mut [])?, 0);
+        assert_eq!(
+            storage.store_dm_archive_for_index(&mut dm_archive_for_test(vec![]))?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_conversation_archives_replace_real_edits_and_honor_raw_clears() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut dm = create_test_dm("shared", "originaldmneedle");
+        dm.media_urls.push("original attachment".into());
+        let grok = create_test_grok_message("chat", "originalgrokneedle");
+        let grok_id = grok.search_document_id();
+        storage.store_dm_archive(&dm_archive_for_test(vec![dm.clone()]))?;
+        storage.store_grok_messages(std::slice::from_ref(&grok))?;
+        storage.store_likes(&[create_test_like(&dm.id, Some("independent like"))])?;
+        storage.store_tweets(&[create_test_tweet(&grok_id, "independent tweet")])?;
+        let slots = ["default", "fast", "quality"];
+        for slot in slots {
+            for (id, kind) in [
+                (&dm.id, "dm"),
+                (&dm.id, "like"),
+                (&grok_id, "grok"),
+                (&grok_id, "tweet"),
+            ] {
+                storage.store_embedding_with_model(id, kind, &[1.0, 0.0], None, slot)?;
+            }
+        }
+        let generations = slots
+            .iter()
+            .map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<Vec<_>>>()?;
+        let original_source = storage.ensure_lexical_generation()?;
+        let mut replacement_dm = dm.clone();
+        replacement_dm.text = "replacementdmneedle".into();
+        replacement_dm.recipient_id = "group".into();
+        replacement_dm.media_urls.clear();
+        let mut incoming_dm = dm_archive_for_test(vec![replacement_dm]);
+        let mut incoming_grok = [grok.clone()];
+        incoming_grok[0].message = "replacementgrokneedle".into();
+        incoming_grok[0].grok_mode = None;
+        storage.store_dm_archive_for_index(&mut incoming_dm)?;
+        storage.store_grok_archive(&mut incoming_grok)?;
+        assert_eq!(
+            incoming_dm.conversations[0].messages[0].recipient_id,
+            "group"
+        );
+        assert!(
+            incoming_dm.conversations[0].messages[0]
+                .media_urls
+                .is_empty()
+        );
+        assert!(incoming_grok[0].grok_mode.is_none());
+        assert!(storage.search_dms("originaldmneedle", 10)?.is_empty());
+        assert!(storage.search_grok("originalgrokneedle", 10)?.is_empty());
+        assert_eq!(storage.search_dms("replacementdmneedle", 10)?.len(), 1);
+        assert_eq!(storage.search_grok("replacementgrokneedle", 10)?.len(), 1);
+        assert_ne!(
+            Storage::embedding_source_id(&storage.ensure_lexical_generation()?),
+            Storage::embedding_source_id(&original_source)
+        );
+        for (slot, generation) in slots.iter().zip(generations) {
+            let remaining = storage.load_all_embeddings_filtered(Some(slot))?;
+            assert_eq!(remaining.len(), 2);
+            assert!(
+                remaining
+                    .iter()
+                    .any(|(id, kind, _)| id == &dm.id && kind == "like")
+            );
+            assert!(
+                remaining
+                    .iter()
+                    .any(|(id, kind, _)| id == &grok_id && kind == "tweet")
+            );
+            assert_ne!(storage.get_embedding_generation(slot)?, generation);
+            storage.store_embedding_with_model(&dm.id, "dm", &[1.0, 0.0], None, slot)?;
+            storage.store_embedding_with_model(&grok_id, "grok", &[1.0, 0.0], None, slot)?;
+        }
+
+        incoming_dm.conversations[0].messages[0].text.clear();
+        incoming_grok[0].message.clear();
+        storage.store_dm_conversations(&incoming_dm.conversations)?;
+        storage.store_grok_messages(&incoming_grok)?;
+        assert!(storage.get_all_dms(None)?[0].text.is_empty());
+        assert!(storage.get_all_grok_messages(None)?[0].message.is_empty());
+        assert!(storage.search_dms("replacementdmneedle", 10)?.is_empty());
+        assert!(storage.search_grok("replacementgrokneedle", 10)?.is_empty());
+        for slot in slots {
+            assert_eq!(storage.embedding_count_for_model(slot)?, 2);
+        }
+
+        // A forced archive rebuild has no old record from which to recover.
+        storage.store_dm_archive(&dm_archive_for_test(vec![dm]))?;
+        storage.store_grok_messages(&[grok])?;
+        storage.with_archive_transaction(|storage| {
+            storage.clear_archive_for_rebuild()?;
+            storage.store_dm_archive_for_index(&mut incoming_dm)?;
+            storage.store_grok_archive(&mut incoming_grok)?;
+            Ok(())
+        })?;
+        assert!(storage.get_all_dms(None)?[0].text.is_empty());
+        assert!(storage.get_all_dms(None)?[0].media_urls.is_empty());
+        assert!(storage.get_all_grok_messages(None)?[0].message.is_empty());
+        assert!(storage.get_all_grok_messages(None)?[0].grok_mode.is_none());
+        assert_eq!(storage.embedding_count()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_conversation_archives_do_not_cross_identities() -> Result<()> {
+        let mut original = create_test_dm("same-id", "privatebodyneedle");
+        original.media_urls.push("private attachment".into());
+        for conflict in 0..5 {
+            let mut storage = Storage::open_memory()?;
+            storage.store_dm_archive(&dm_archive_for_test(vec![original.clone()]))?;
+            storage.store_embedding(&original.id, "dm", &[1.0, 0.0], None)?;
+            let mut incoming = original.clone();
+            incoming.text.clear();
+            incoming.media_urls.clear();
+            match conflict {
+                0 => incoming.id = "another-id".into(),
+                1 => incoming.conversation_id = "another-room".into(),
+                2 => incoming.sender_id = "another-sender".into(),
+                3 => incoming.recipient_id = "another-recipient".into(),
+                _ => incoming.created_at += Duration::nanoseconds(1),
+            }
+            let expected = serde_json::to_value(&incoming)?;
+            let mut archive = dm_archive_for_test(vec![incoming]);
+            storage.store_dm_archive_for_index(&mut archive)?;
+            let returned = &archive.conversations[0].messages[0];
+            assert_eq!(serde_json::to_value(returned)?, expected);
+            let persisted = storage.get_all_dms(None)?;
+            let stored = persisted
+                .iter()
+                .find(|message| message.id == returned.id)
+                .unwrap();
+            assert_eq!(serde_json::to_value(stored)?, expected);
+            assert_eq!(
+                storage.search_dms("privatebodyneedle", 10)?.len(),
+                usize::from(conflict == 0)
+            );
+            assert_eq!(storage.embedding_count()?, i64::from(conflict == 0));
+            if conflict == 1 {
+                let summaries = storage.get_dm_conversation_summaries(None)?;
+                let old = summaries
+                    .iter()
+                    .find(|room| room.conversation_id == original.conversation_id)
+                    .unwrap();
+                assert_eq!(old.message_count, 0);
+                assert!(old.participant_ids.is_empty());
+                assert!(old.first_message_at.is_none() && old.last_message_at.is_none());
+                let moved = summaries
+                    .iter()
+                    .find(|room| room.conversation_id == "another-room")
+                    .unwrap();
+                assert_eq!(moved.message_count, 1);
+                assert_eq!(
+                    moved.participant_ids,
+                    [original.sender_id.as_str(), original.recipient_id.as_str()]
+                );
+            }
+        }
+
+        let mut storage = Storage::open_memory()?;
+        let mut original = create_test_grok_message("chat_with_underscores", "privategrokneedle");
+        original.created_at = epoch_utc() + Duration::nanoseconds(123_456_789);
+        let original_id = original.search_document_id();
+        storage.store_grok_messages(std::slice::from_ref(&original))?;
+        storage.store_embedding(&original_id, "grok", &[1.0, 0.0], None)?;
+        let mut incoming: Vec<_> = (0..3)
+            .map(|conflict| {
+                let mut message = original.clone();
+                message.message.clear();
+                message.grok_mode = None;
+                match conflict {
+                    0 => message.chat_id = "another_chat".into(),
+                    1 => message.sender = "grok".into(),
+                    _ => message.created_at += Duration::nanoseconds(1),
+                }
+                message
+            })
+            .collect();
+        let expected = serde_json::to_value(&incoming)?;
+        storage.store_grok_archive(&mut incoming)?;
+        assert_eq!(serde_json::to_value(&incoming)?, expected);
+        let persisted = storage.get_all_grok_messages(None)?;
+        assert_eq!(persisted.len(), 4);
+        for message in &incoming {
+            let stored = persisted
+                .iter()
+                .find(|stored| stored.search_document_id() == message.search_document_id())
+                .unwrap();
+            assert!(stored.message.is_empty() && stored.grok_mode.is_none());
+        }
+        assert_eq!(storage.search_grok("privategrokneedle", 10)?.len(), 1);
+        assert_eq!(
+            storage.get_embedding(&original_id, "grok")?,
+            Some(vec![1.0, 0.0])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_conversation_archive_recovery_rolls_back_without_mutating_inputs() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut dm = create_test_dm("saved-dm", "retaineddmneedle");
+        dm.media_urls.push("retained attachment".into());
+        let edited_dm = create_test_dm("edited-dm", "beforeeditdmneedle");
+        let grok = create_test_grok_message("saved-chat", "retainedgrokneedle");
+        let edited_grok = create_test_grok_message("edited-chat", "beforeeditgrokneedle");
+        storage.store_dm_archive(&dm_archive_for_test(vec![dm.clone(), edited_dm.clone()]))?;
+        storage.store_grok_messages(&[grok.clone(), edited_grok.clone()])?;
+        let grok_id = grok.search_document_id();
+        let edited_grok_id = edited_grok.search_document_id();
+        let slots = ["default", "fast", "quality"];
+        for slot in slots {
+            for (id, kind) in [
+                (&dm.id, "dm"),
+                (&edited_dm.id, "dm"),
+                (&grok_id, "grok"),
+                (&edited_grok_id, "grok"),
+            ] {
+                storage.store_embedding_with_model(id, kind, &[1.0, 0.0], None, slot)?;
+            }
+        }
+        let generations = slots
+            .iter()
+            .map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<Vec<_>>>()?;
+        let vectors = slots
+            .iter()
+            .map(|slot| storage.load_all_embeddings_raw_filtered(Some(slot)))
+            .collect::<Result<Vec<_>>>()?;
+        let lexical = storage.lexical_generation()?;
+        storage.connection().execute_batch(
+            "CREATE TRIGGER reject_dm BEFORE INSERT ON direct_messages
+             WHEN NEW.id = 'rejected'
+             BEGIN SELECT RAISE(ABORT, 'test DM archive failure'); END;
+             CREATE TRIGGER reject_grok BEFORE INSERT ON grok_messages
+             WHEN NEW.chat_id = 'rejected'
+             BEGIN SELECT RAISE(ABORT, 'test Grok archive failure'); END;",
+        )?;
+        let mut sparse_dm = dm.clone();
+        sparse_dm.text.clear();
+        sparse_dm.recipient_id = "group".into();
+        sparse_dm.media_urls.clear();
+        let mut replacement_dm = edited_dm.clone();
+        replacement_dm.text = "changeddmneedle".into();
+        let mut incoming_dm = dm_archive_for_test(vec![
+            sparse_dm,
+            replacement_dm,
+            create_test_dm("rejected", "rejecteddmneedle"),
+        ]);
+        let expected_dm = serde_json::to_value(&incoming_dm)?;
+        assert!(
+            storage
+                .store_dm_archive_for_index(&mut incoming_dm)
+                .is_err()
+        );
+        assert_eq!(serde_json::to_value(&incoming_dm)?, expected_dm);
+        assert_eq!(storage.get_all_dms(None)?.len(), 2);
+        assert_eq!(
+            serde_json::to_value(storage.search_dms("retaineddmneedle", 10)?)?,
+            serde_json::to_value([dm])?
+        );
+        assert_eq!(storage.search_dms("beforeeditdmneedle", 10)?.len(), 1);
+        assert!(storage.search_dms("changeddmneedle", 10)?.is_empty());
+        assert!(storage.search_dms("rejecteddmneedle", 10)?.is_empty());
+
+        let mut sparse_grok = grok.clone();
+        sparse_grok.message.clear();
+        sparse_grok.grok_mode = None;
+        let mut replacement_grok = edited_grok;
+        replacement_grok.message = "changedgrokneedle".into();
+        let mut incoming_grok = [
+            sparse_grok,
+            replacement_grok,
+            create_test_grok_message("rejected", "rejectedgrokneedle"),
+        ];
+        let expected_grok = serde_json::to_value(&incoming_grok)?;
+        assert!(storage.store_grok_archive(&mut incoming_grok).is_err());
+        assert_eq!(serde_json::to_value(&incoming_grok)?, expected_grok);
+        assert_eq!(storage.get_all_grok_messages(None)?.len(), 2);
+        assert_eq!(
+            serde_json::to_value(storage.search_grok("retainedgrokneedle", 10)?)?,
+            serde_json::to_value([grok])?
+        );
+        assert_eq!(storage.search_grok("beforeeditgrokneedle", 10)?.len(), 1);
+        assert!(storage.search_grok("changedgrokneedle", 10)?.is_empty());
+        assert!(storage.search_grok("rejectedgrokneedle", 10)?.is_empty());
+        assert_eq!(storage.lexical_generation()?, lexical);
+        for ((slot, generation), original_vectors) in slots.iter().zip(generations).zip(vectors) {
+            assert_eq!(
+                storage.load_all_embeddings_raw_filtered(Some(slot))?,
+                original_vectors
+            );
+            assert_eq!(storage.get_embedding_generation(slot)?, generation);
+        }
         Ok(())
     }
 

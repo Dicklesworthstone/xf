@@ -875,7 +875,7 @@ impl ArchiveParser {
                         match Self::parse_direct_message(mc, &id, conversation_id) {
                             Ok(dm) => {
                                 if let Some(&index) = positions.get(&id) {
-                                    parsed[index].merge_duplicate_metadata(dm);
+                                    parsed[index].merge_archived_record(dm);
                                 } else {
                                     positions.insert(id, parsed.len());
                                     parsed.push(dm);
@@ -1148,7 +1148,7 @@ impl ArchiveParser {
     /// Returns an error if the Grok messages file cannot be read or parsed.
     pub fn parse_grok_messages(&self) -> Result<Vec<GrokMessage>> {
         info!("Parsing grok-chat-item.js...");
-        let mut messages = self.parse_records(&["grok-chat-item"], |item| {
+        let records = self.parse_records(&["grok-chat-item"], |item| {
             let g = &item["grokChatItem"];
             Ok(GrokMessage {
                 chat_id: Self::required_id(g, "chatId")?.to_string(),
@@ -1161,16 +1161,26 @@ impl ArchiveParser {
                 grok_mode: g["grokMode"].as_str().map(String::from),
             })
         })?;
-        // Match the search index's document identity so overlapping export
-        // parts do not create duplicate messages.
-        let mut seen_messages = HashSet::new();
-        messages.retain(|message| {
-            seen_messages.insert((
+        // Match the index identity, retaining a complete body or mode supplied
+        // by another part instead of letting an empty first copy hide it.
+        let mut messages: Vec<GrokMessage> = Vec::new();
+        let mut positions = HashMap::new();
+        for message in records {
+            let identity = (
                 message.chat_id.clone(),
                 message.created_at,
                 message.sender.clone(),
-            ))
-        });
+            );
+            match positions.entry(identity) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(messages.len());
+                    messages.push(message);
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    messages[*entry.get()].merge_archived_record(message);
+                }
+            }
+        }
 
         info!("Parsed {} Grok messages", messages.len());
         Ok(messages)
@@ -3006,6 +3016,125 @@ mod tests {
         assert_eq!(following[1].account_id, "second");
         assert_eq!(blocks[1].account_id, "second");
         assert_eq!(mutes[1].account_id, "second");
+    }
+
+    #[test]
+    fn multipart_dm_sparse_bodies_recover_across_batches_and_parts() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let record = |id: &str, text: &str| {
+            serde_json::json!({"dmConversation": {
+                "conversationId": format!("room-{id}"),
+                "messages": [{"messageCreate": {
+                    "id": id, "senderId": "sender", "text": text,
+                    "createdAt": "2025-01-10T12:00:00.123456789Z"
+                }}]
+            }})
+        };
+        let mut records = vec![record("target", "")];
+        records.extend((0..PART_BATCH_SIZE).map(|i| record(&format!("filler-{i}"), "Filler")));
+        let mut complete = record("target", "Recovered DM body 🐦");
+        complete["dmConversation"]["messages"][0]["messageCreate"]["recipientId"] =
+            "recipient".into();
+        complete["dmConversation"]["messages"][0]["messageCreate"]["mediaUrls"] =
+            serde_json::json!(["photo"]);
+        records.push(complete);
+        write_data_part(&data, "direct-messages.js", &serde_json::json!(records));
+
+        let mut conflicting = record("target", "Different nonempty revision");
+        conflicting["dmConversation"]["messages"][0]["messageCreate"]["mediaUrls"] =
+            serde_json::json!(["wrong-revision"]);
+        let mut sparse = record("target", "");
+        sparse["dmConversation"]["messages"][0]["messageCreate"]["mediaUrls"] =
+            serde_json::json!(["clip"]);
+        write_data_part(
+            &data,
+            "direct-messages-part1.js",
+            &serde_json::json!([conflicting, sparse]),
+        );
+
+        let parser = ArchiveParser::new(dir.path());
+        let archive = parser.parse_dm_archive().unwrap();
+        assert_eq!(archive.conversations.len(), PART_BATCH_SIZE + 1);
+        let target = archive
+            .conversations
+            .iter()
+            .find(|room| room.conversation_id == "room-target")
+            .unwrap();
+        assert_eq!(target.messages.len(), 1);
+        assert_eq!(target.messages[0].text, "Recovered DM body 🐦");
+        assert_eq!(target.messages[0].recipient_id, "recipient");
+        assert_eq!(target.messages[0].media_urls, ["photo", "clip"]);
+
+        // Missing required text remains malformed when no complete copy exists.
+        let mut malformed = record("unrecoverable", "");
+        malformed["dmConversation"]["messages"][0]["messageCreate"]
+            .as_object_mut()
+            .unwrap()
+            .remove("text");
+        write_data_part(
+            &data,
+            "direct-messages-part2.js",
+            &serde_json::json!([malformed]),
+        );
+        assert!(format!("{:#}", parser.parse_dm_archive().unwrap_err()).contains("'text'"));
+    }
+
+    #[test]
+    fn multipart_grok_sparse_bodies_recover_across_batches_and_parts() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let record = |chat: &str, body: &str| {
+            serde_json::json!({"grokChatItem": {
+                "chatId": chat, "sender": "grok", "message": body,
+                "createdAt": "2025-01-10T12:00:00.123456789Z"
+            }})
+        };
+        let mut records = vec![record("target", "")];
+        records.extend((0..PART_BATCH_SIZE).map(|i| record(&format!("filler-{i}"), "Filler")));
+        let mut complete = record("target", "Recovered Grok body 🐦");
+        complete["grokChatItem"]["grokMode"] = "normal".into();
+        records.push(complete);
+        write_data_part(&data, "grok-chat-item.js", &serde_json::json!(records));
+
+        let mut conflicting = record("target", "Different nonempty revision");
+        conflicting["grokChatItem"]["grokMode"] = "wrong-revision".into();
+        let mut other_sender = record("target", "");
+        other_sender["grokChatItem"]["sender"] = "user".into();
+        let mut other_time = record("target", "");
+        other_time["grokChatItem"]["createdAt"] = "2025-01-10T12:00:00.123456790Z".into();
+        write_data_part(
+            &data,
+            "grok-chat-item-part1.js",
+            &serde_json::json!([conflicting, record("target", ""), other_sender, other_time]),
+        );
+
+        let parser = ArchiveParser::new(dir.path());
+        let messages = parser.parse_grok_messages().unwrap();
+        assert_eq!(messages.len(), PART_BATCH_SIZE + 3);
+        assert_eq!(messages[0].message, "Recovered Grok body 🐦");
+        assert_eq!(messages[0].grok_mode.as_deref(), Some("normal"));
+        assert!(
+            messages
+                .iter()
+                .skip(PART_BATCH_SIZE + 1)
+                .all(|message| message.message.is_empty() && message.grok_mode.is_none())
+        );
+
+        // A missing required body is not accepted as an empty archived message.
+        let mut malformed = record("unrecoverable", "");
+        malformed["grokChatItem"]
+            .as_object_mut()
+            .unwrap()
+            .remove("message");
+        write_data_part(
+            &data,
+            "grok-chat-item-part2.js",
+            &serde_json::json!([malformed]),
+        );
+        assert!(format!("{:#}", parser.parse_grok_messages().unwrap_err()).contains("'message'"));
     }
 
     #[test]

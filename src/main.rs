@@ -1650,9 +1650,9 @@ fn index_archive(
                     output,
                 );
             }
-            Collection::Grok(messages) => {
+            Collection::Grok(mut messages) => {
                 pb.set_message("Grok");
-                storage.store_grok_messages(&messages)?;
+                storage.store_grok_archive(&mut messages)?;
                 if !rebuild_lexical_index {
                     search_engine.index_grok_messages(&mut writer, &messages)?;
                 }

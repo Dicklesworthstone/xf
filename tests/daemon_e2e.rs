@@ -881,9 +881,8 @@ mod search_inference {
     #[test]
     fn filtered_fast_hits_cannot_skip_the_only_matching_quality_result() -> anyhow::Result<()> {
         for (options, expected) in [
-            (vec!["--since", "2025-01-01"], Some("reply")),
-            (vec!["--replies-only"], Some("reply")),
-            (vec!["--offset", "2"], None),
+            (vec!["--since", "2025-01-01"], "reply"),
+            (vec!["--replies-only"], "reply"),
         ] {
             let dir = two_tier_fixture()?;
             let mut storage = Storage::open(dir.path().join("archive.db"))?;
@@ -908,8 +907,8 @@ mod search_inference {
             vector[1] = 1.0;
             storage.store_embedding_with_model("reply", "tweet", &vector, None, "quality")?;
             drop(storage);
-            // Two fast likes cannot answer a date/reply filter or fill page
-            // three. The quality slot adds the only eligible reply.
+            // Two fast likes cannot answer a date/reply filter. The quality
+            // slot adds the only eligible reply.
             let stub = respond_once(&dir, quality_response())?;
             let output = command(&dir)
                 .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "0")
@@ -917,10 +916,7 @@ mod search_inference {
                 .args(options)
                 .output()?;
             let ids = result_ids(&output)?;
-            assert_eq!(ids.len(), 1);
-            if let Some(expected) = expected {
-                assert_eq!(ids[0], expected);
-            }
+            assert_eq!(ids, [expected]);
             assert!(matches!(
                 stub.join().expect("daemon stub panicked")?,
                 Request::Embed {
@@ -1049,11 +1045,13 @@ mod search_inference {
         let dir = two_tier_fixture()?;
         let listener = UnixListener::bind(dir.path().join("daemon.sock"))?;
         listener.set_nonblocking(true)?;
-        let output = command(&dir)
-            .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "0")
-            .args(["--mode", "two-tier"])
-            .output()?;
-        assert_eq!(result_ids(&output)?, ["42", "43"]);
+        for (offset, expected) in [("0", vec!["42", "43"]), ("2", vec![])] {
+            let output = command(&dir)
+                .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "0")
+                .args(["--mode", "two-tier", "--offset", offset])
+                .output()?;
+            assert_eq!(result_ids(&output)?, expected);
+        }
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock,

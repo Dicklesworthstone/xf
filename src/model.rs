@@ -324,13 +324,14 @@ pub struct DirectMessage {
 }
 
 impl DirectMessage {
-    /// Recover optional fields from another copy of the same archived revision.
-    pub(crate) fn merge_duplicate_metadata(&mut self, other: Self) -> bool {
+    /// Recover an empty body and optional fields from the same archived message.
+    /// Conflicting identities or two different nonempty bodies are never merged.
+    pub(crate) fn merge_archived_record(&mut self, other: Self) -> bool {
         if self.id != other.id
             || self.conversation_id != other.conversation_id
             || self.sender_id != other.sender_id
             || self.created_at != other.created_at
-            || self.text != other.text
+            || (!self.text.is_empty() && !other.text.is_empty() && self.text != other.text)
             || (self.recipient_id != "group"
                 && other.recipient_id != "group"
                 && self.recipient_id != other.recipient_id)
@@ -338,6 +339,10 @@ impl DirectMessage {
             return false;
         }
         let mut changed = false;
+        if self.text.is_empty() && !other.text.is_empty() {
+            self.text = other.text;
+            changed = true;
+        }
         if self.recipient_id == "group" && other.recipient_id != "group" {
             self.recipient_id = other.recipient_id;
             changed = true;
@@ -413,6 +418,35 @@ pub struct GrokMessage {
 }
 
 impl GrokMessage {
+    /// Recover an empty body and omitted mode from the exact archived identity.
+    /// A nonempty replacement body does not inherit metadata from another revision.
+    pub(crate) fn merge_archived_record(&mut self, other: Self) -> bool {
+        if self.chat_id != other.chat_id
+            || self.created_at != other.created_at
+            || self.sender != other.sender
+            || (!self.message.is_empty()
+                && !other.message.is_empty()
+                && self.message != other.message)
+        {
+            return false;
+        }
+        let mut changed = false;
+        if self.message.is_empty() && !other.message.is_empty() {
+            self.message = other.message;
+            changed = true;
+        }
+        if self.grok_mode.as_deref().is_none_or(str::is_empty)
+            && other
+                .grok_mode
+                .as_deref()
+                .is_some_and(|mode| !mode.is_empty())
+        {
+            self.grok_mode = other.grok_mode;
+            changed = true;
+        }
+        changed
+    }
+
     /// Identity shared by indexed hits and archived transcript messages.
     #[must_use]
     pub fn search_document_id(&self) -> String {
@@ -496,6 +530,81 @@ impl std::fmt::Display for SearchResultType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archived_dm_body_recovery_requires_the_same_message_identity() {
+        let original = DirectMessage {
+            id: "message".into(),
+            conversation_id: "room".into(),
+            sender_id: "sender".into(),
+            recipient_id: "recipient".into(),
+            text: "Complete archived body 🐦".into(),
+            created_at: DateTime::from_timestamp(1_700_000_000, 123).unwrap(),
+            urls: Vec::new(),
+            media_urls: vec!["attachment".into()],
+        };
+        let mut sparse = original.clone();
+        sparse.text.clear();
+        sparse.recipient_id = "group".into();
+        sparse.media_urls.clear();
+        assert!(sparse.merge_archived_record(original.clone()));
+        assert_eq!(sparse.text, original.text);
+        assert_eq!(sparse.recipient_id, original.recipient_id);
+        assert_eq!(sparse.media_urls, original.media_urls);
+
+        for conflict in 0..7 {
+            let mut incoming = original.clone();
+            incoming.text.clear();
+            incoming.media_urls.clear();
+            match conflict {
+                0 => incoming.id = "another-message".into(),
+                1 => incoming.conversation_id = "another-room".into(),
+                2 => incoming.sender_id = "another-sender".into(),
+                3 => incoming.recipient_id = "another-recipient".into(),
+                4 => incoming.created_at += chrono::Duration::nanoseconds(1),
+                5 => incoming.text = "A new body".into(),
+                _ => incoming.text = " ".into(),
+            }
+            let before = serde_json::to_value(&incoming).unwrap();
+            assert!(!incoming.merge_archived_record(original.clone()));
+            assert_eq!(serde_json::to_value(&incoming).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn archived_grok_body_recovery_requires_the_same_message_identity() {
+        let original = GrokMessage {
+            chat_id: "chat".into(),
+            message: "Complete response 🐦".into(),
+            sender: "grok".into(),
+            created_at: DateTime::from_timestamp(1_700_000_000, 123).unwrap(),
+            grok_mode: Some("normal".into()),
+        };
+        for mode in [None, Some("")] {
+            let mut incoming = original.clone();
+            incoming.message.clear();
+            incoming.grok_mode = mode.map(str::to_owned);
+            assert!(incoming.merge_archived_record(original.clone()));
+            assert_eq!(incoming.message, original.message);
+            assert_eq!(incoming.grok_mode, original.grok_mode);
+        }
+
+        for conflict in 0..5 {
+            let mut incoming = original.clone();
+            incoming.message.clear();
+            incoming.grok_mode = None;
+            match conflict {
+                0 => incoming.chat_id = "another-chat".into(),
+                1 => incoming.sender = "user".into(),
+                2 => incoming.created_at += chrono::Duration::nanoseconds(1),
+                3 => incoming.message = "A new body".into(),
+                _ => incoming.message = " ".into(),
+            }
+            let before = serde_json::to_value(&incoming).unwrap();
+            assert!(!incoming.merge_archived_record(original.clone()));
+            assert_eq!(serde_json::to_value(&incoming).unwrap(), before);
+        }
+    }
 
     fn archived_reply() -> Tweet {
         Tweet {
