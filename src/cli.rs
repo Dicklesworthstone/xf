@@ -107,6 +107,13 @@ pub enum Commands {
     /// Search multiple indexed archives and return one source-attributed page
     SearchAll(SearchAllArgs),
 
+    /// Serve archive search as a local HTTP JSON API (requires XF_SERVE_TOKEN)
+    Serve {
+        /// TCP port on 127.0.0.1 (use 0 for an available port)
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+    },
+
     /// Show archive statistics
     Stats(StatsArgs),
 

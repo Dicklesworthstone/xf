@@ -852,6 +852,25 @@ xf completions zsh > ~/.zfunc/_xf
 xf completions fish > ~/.config/fish/completions/xf.fish
 ```
 
+### Local HTTP search
+
+Run `xf serve` to let a local application search an indexed archive. The server listens on `127.0.0.1` and requires the bearer token from `XF_SERVE_TOKEN` on every request. Set the token in both the server and client environments. Use `--db` and `--index` to choose the archive.
+
+```bash
+export XF_SERVE_TOKEN="$(openssl rand -hex 32)"
+xf --db archive.db --index archive.idx serve --port 8787
+```
+
+From a client with the same token:
+
+```bash
+curl --get http://127.0.0.1:8787/v1/search \
+  --header "Authorization: Bearer $XF_SERVE_TOKEN" \
+  --data-urlencode "q=release notes" --data "types=dm" --data "context=true"
+```
+
+`GET /v1/search` returns the CLI's JSON results. It accepts `q` (required), `types`, `mode`, `sort`, `since`, `until`, `limit` (default 20, maximum 1,000), `offset` (maximum 100,000), `conversation`, `sender`, `participant`, and `context`. Each request reads the current archive generation. Use `--port 0` to have the OS assign a port. The server prints its address to stderr.
+
 ## Output Formats
 
 | Format | Description |
@@ -1690,7 +1709,6 @@ xf stats --format json | jq '.embeddings'
 ### What xf Doesn't Do
 
 - **Real-time sync**: xf works on static archive exports, not live data
-- **Multi-archive**: Only one archive at a time (re-index to switch)
 - **Media search**: Can't search image/video content (only text metadata)
 - **True synonyms (hash mode)**: Hash embedder finds related words, not true synonyms ("car" won't find "automobile" unless they co-occur in your tweets). Use `xf index --semantic` to enable ML embeddings.
 - **Incremental updates**: Re-indexing processes the entire archive (fast enough that it rarely matters)

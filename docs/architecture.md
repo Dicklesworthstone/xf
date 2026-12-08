@@ -284,7 +284,8 @@ rayon provides 3-4x speedup on typical multi-core systems.
 | Storage lookup | <1ms | 0.1ms |
 | Statistics query | <10ms | 5ms |
 
-## Future Considerations
+## Search interfaces
 
-1. **Remote Search**: Optional local HTTP API mode
-2. **Multiple Archives**: Unified search across multiple X accounts
+`xf serve` exposes the CLI search engine through an authenticated loopback HTTP endpoint. Each request opens the configured archive and verifies the generations it used before returning JSON.
+
+`xf search-all` combines pages from independently indexed accounts and identifies the source archive for each result.

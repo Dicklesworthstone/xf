@@ -5,6 +5,7 @@
 mod export;
 mod federated;
 mod index_input;
+mod http_search;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
@@ -406,6 +407,7 @@ fn main() -> Result<()> {
         }
         Some(Commands::Import(args)) => cmd_import(&cli, args, &output),
         Some(Commands::Index(args)) => cmd_index(&cli, args, &output),
+        Some(Commands::Serve { port }) => http_search::run(&cli, *port),
         Some(Commands::Search(args)) => cmd_search(&cli, args, &output),
         Some(Commands::SearchAll(args)) => federated::run(&cli, args, &output),
         Some(Commands::Stats(args)) => cmd_stats(&cli, args, &output),
