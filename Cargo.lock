@@ -7722,6 +7722,7 @@ dependencies = [
  "tracing-subscriber",
  "tru",
  "unicode-normalization",
+ "url",
  "vergen-gix 9.1.0",
  "walkdir",
  "which",

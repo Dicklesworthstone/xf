@@ -407,7 +407,11 @@ fn main() -> Result<()> {
         }
         Some(Commands::Import(args)) => cmd_import(&cli, args, &output),
         Some(Commands::Index(args)) => cmd_index(&cli, args, &output),
-        Some(Commands::Serve { port, sources }) => http_search::run(&cli, *port, sources),
+        Some(Commands::Serve {
+            port,
+            sources,
+            allow_origins,
+        }) => http_search::run(&cli, *port, sources, allow_origins),
         Some(Commands::Search(args)) => cmd_search(&cli, args, &output),
         Some(Commands::SearchAll(args)) => federated::run(&cli, args, &output),
         Some(Commands::Stats(args)) => cmd_stats(&cli, args, &output),

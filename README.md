@@ -865,7 +865,7 @@ xf completions fish > ~/.config/fish/completions/xf.fish
 
 ### Local HTTP search
 
-Run `xf serve` to let a local application search an indexed archive. The server listens on `127.0.0.1` and requires the bearer token from `XF_SERVE_TOKEN` on every request. Set the token in both the server and client environments. Use `--db` and `--index` to choose the archive.
+Run `xf serve` to let a local application search an indexed archive. The server listens on `127.0.0.1` and requires the bearer token from `XF_SERVE_TOKEN` on every search request. Set the token in both the server and client environments. Use `--db` and `--index` to choose the archive.
 
 ```bash
 export XF_SERVE_TOKEN="$(openssl rand -hex 32)"
@@ -884,6 +884,31 @@ curl --get http://127.0.0.1:8787/v1/search \
 ```
 
 `GET /v1/search` returns the CLI's JSON results. It accepts `q` (required), `types`, `mode`, `sort`, `since`, `until`, `limit` (default 20, maximum 1,000), `offset` (maximum 100,000), `conversation`, `sender`, `participant`, and `context`. Use `replies_only=true` or `no_replies=true` to filter tweets before ranking. `rerank=true` enables the configured reranker. `fast_only=true`, `quality_only=true`, or `blend_factor` from 0 to 1 selects how to combine the two semantic tiers. To return selected fields on a page of matches, pass a comma-separated list such as `fields=id,score`. With `--source`, each result or transcript includes its source archive. Sorting and pagination apply across all configured sources. Each request reads the current archive generation. Use `--port 0` to have the OS assign a port. The server prints its address to stderr.
+
+For a browser application, allow its exact origin when starting the server. Repeat `--allow-origin` for additional applications:
+
+```bash
+xf --db archive.db --index archive.idx serve --port 8787 \
+  --allow-origin http://localhost:5173 \
+  --allow-origin http://localhost:3000
+```
+
+From the allowed application, pass the same bearer token explicitly:
+
+```javascript
+async function searchArchive(query, token) {
+  const params = new URLSearchParams({ q: query, mode: "lexical" });
+  const response = await fetch(`http://127.0.0.1:8787/v1/search?${params}`, {
+    credentials: "omit",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error);
+  return result;
+}
+```
+
+Origins must contain only an `http://` or `https://` scheme, hostname, and optional port, with no trailing slash, credentials, path, query, fragment, or wildcard. Hostnames and default ports are normalized; other ports identify distinct origins. Browser access is disabled unless an origin is allowed. Allowed applications can read both results and JSON errors. The server answers their `OPTIONS` preflights without a token for `GET` requests using `Authorization` and, optionally, `Content-Type`; the actual search always requires the token. The same browser settings apply when `serve` combines archives with repeated `--source DATABASE INDEX` options.
 
 ## Output Formats
 

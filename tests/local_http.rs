@@ -1,10 +1,11 @@
 //! Compare authenticated HTTP searches with the ordinary CLI against a changing archive.
 
+use serde_json::Value;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
-use serde_json::Value;
 use xf::{Like, Storage};
 
 struct Service(Child);
@@ -15,15 +16,63 @@ impl Drop for Service {
     }
 }
 
-fn get(address: &str, path: &str, token: &str) -> anyhow::Result<(u16, Value)> {
+struct HttpReply {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: Value,
+}
+
+impl HttpReply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(String::as_str)
+    }
+}
+
+fn request(
+    address: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> anyhow::Result<HttpReply> {
     let mut stream = TcpStream::connect(address)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    write!(stream, "GET {path} HTTP/1.0\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\r\n")?;
+    write!(stream, "{method} {path} HTTP/1.0\r\nHost: {address}\r\n")?;
+    for (name, value) in headers {
+        write!(stream, "{name}: {value}\r\n")?;
+    }
+    write!(stream, "\r\n")?;
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
     let status = head.split_whitespace().nth(1).unwrap().parse()?;
-    Ok((status, serde_json::from_str(body)?))
+    let headers = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            line.split_once(':')
+                .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
+        })
+        .collect();
+    let body = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(body)?
+    };
+    Ok(HttpReply {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn get(address: &str, path: &str, token: &str) -> anyhow::Result<(u16, Value)> {
+    let reply = request(
+        address,
+        "GET",
+        path,
+        &[("Authorization", &format!("Bearer {token}"))],
+    )?;
+    Ok((reply.status, reply.body))
 }
 
 fn start(cmd: &mut Command) -> anyhow::Result<(Service, String)> {
@@ -77,6 +126,324 @@ fn local_search_authenticates_and_reads_new_commits() -> anyhow::Result<()> {
         "--mode", "lexical", "--format", "json"]).output()?;
     anyhow::ensure!(expected.status.success(), "{}", String::from_utf8_lossy(&expected.stderr));
     assert_eq!(rows, serde_json::from_slice::<Value>(&expected.stdout)?);
+    // Browser access is opt-in; native authenticated clients still work.
+    let denied = request(
+        &address,
+        "GET",
+        path,
+        &[
+            ("Authorization", "Bearer test-archive"),
+            ("Origin", "http://localhost:5173"),
+        ],
+    )?;
+    assert_eq!(denied.status, 403);
+    assert_eq!(denied.header("access-control-allow-origin"), None);
+    Ok(())
+}
+
+#[test]
+fn browser_search_preflights_and_exposes_authenticated_results_and_errors() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("archive.db");
+    Storage::open(&db)?.store_likes(&[Like {
+        tweet_id: "42".into(),
+        full_text: Some("meeting notes".into()),
+        expanded_url: None,
+    }])?;
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("xf"));
+    command
+        .arg("--db")
+        .arg(&db)
+        .arg("--index")
+        .arg(dir.path().join("index"))
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("XF_RERANKER", "none")
+        .args([
+            "serve",
+            "--port",
+            "0",
+            "--allow-origin",
+            "http://localhost:5173",
+            "--allow-origin",
+            "https://EXAMPLE.test:443",
+        ]);
+    let (_service, address) = start(&mut command)?;
+    let origin = "http://localhost:5173";
+    let path = "/v1/search?q=meeting+notes&types=like&mode=lexical";
+    let preflight = request(
+        &address,
+        "OPTIONS",
+        "/v1/search",
+        &[
+            ("Origin", origin),
+            ("Access-Control-Request-Method", "GET"),
+            (
+                "Access-Control-Request-Headers",
+                "authorization,content-type",
+            ),
+        ],
+    )?;
+    assert_eq!(preflight.status, 204, "{}", preflight.body);
+    assert!(preflight.body.is_null());
+    assert_eq!(
+        preflight.header("access-control-allow-origin"),
+        Some(origin)
+    );
+    assert_eq!(
+        preflight.header("access-control-allow-methods"),
+        Some("GET")
+    );
+    assert_eq!(
+        preflight.header("access-control-allow-headers"),
+        Some("Authorization, Content-Type")
+    );
+    assert_eq!(preflight.header("access-control-allow-credentials"), None);
+    assert!(
+        preflight
+            .header("vary")
+            .unwrap()
+            .split(", ")
+            .any(|name| name == "Origin")
+    );
+    for origin in [origin, "https://example.test"] {
+        let reply = request(
+            &address,
+            "GET",
+            path,
+            &[("Origin", origin), ("Authorization", "Bearer test-archive")],
+        )?;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(reply.body.as_array().unwrap().len(), 1);
+        assert_eq!(reply.body[0]["id"], "42");
+        assert_eq!(reply.header("access-control-allow-origin"), Some(origin));
+        assert_eq!(reply.header("vary"), Some("Origin"));
+    }
+    for credentials in [None, Some("Bearer incorrect")] {
+        let mut headers = vec![("Origin", origin)];
+        if let Some(credentials) = credentials {
+            headers.push(("Authorization", credentials));
+        }
+        let reply = request(&address, "GET", path, &headers)?;
+        assert_eq!(reply.status, 401);
+        assert_eq!(reply.header("access-control-allow-origin"), Some(origin));
+        assert_eq!(reply.header("www-authenticate"), Some("Bearer"));
+    }
+    for (path, expected_status) in [
+        ("/v1/search?q=meeting&limit=1001", 400),
+        ("/v1/search?q=meeting&since=invalid-date", 422),
+        ("/unknown", 404),
+    ] {
+        let reply = request(
+            &address,
+            "GET",
+            path,
+            &[("Origin", origin), ("Authorization", "Bearer test-archive")],
+        )?;
+        assert_eq!(reply.status, expected_status, "{}", reply.body);
+        assert_eq!(reply.header("access-control-allow-origin"), Some(origin));
+        assert!(reply.body["error"].is_string());
+    }
+    let native = request(
+        &address,
+        "GET",
+        path,
+        &[("Authorization", "Bearer test-archive")],
+    )?;
+    assert_eq!(native.status, 200);
+    assert_eq!(native.header("access-control-allow-origin"), None);
+    Ok(())
+}
+
+#[test]
+fn browser_search_rejects_unapproved_origins_and_invalid_preflights() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("archive.db");
+    Storage::open(&db)?;
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("xf"));
+    command
+        .arg("--db")
+        .arg(&db)
+        .arg("--index")
+        .arg(dir.path().join("index"))
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("XF_RERANKER", "none")
+        .args([
+            "serve",
+            "--port",
+            "0",
+            "--allow-origin",
+            "http://localhost:5173",
+        ]);
+    let (_service, address) = start(&mut command)?;
+    let origin = "http://localhost:5173";
+    for rejected in [
+        "null",
+        "http://localhost:5174",
+        "http://localhost:5173.attacker.test",
+        "https://other.test",
+    ] {
+        for method in ["GET", "OPTIONS"] {
+            let reply = request(
+                &address,
+                method,
+                "/v1/search?q=meeting",
+                &[
+                    ("Origin", rejected),
+                    ("Authorization", "Bearer test-archive"),
+                    ("Access-Control-Request-Method", "GET"),
+                ],
+            )?;
+            assert_eq!(reply.status, 403);
+            assert_eq!(reply.header("access-control-allow-origin"), None);
+            assert_eq!(reply.header("access-control-allow-methods"), None);
+        }
+    }
+    let duplicate_origin = request(
+        &address,
+        "GET",
+        "/v1/search?q=meeting",
+        &[
+            ("Origin", origin),
+            ("Origin", origin),
+            ("Authorization", "Bearer test-archive"),
+        ],
+    )?;
+    assert_eq!(duplicate_origin.status, 400);
+    assert_eq!(duplicate_origin.header("access-control-allow-origin"), None);
+    for (headers, expected_status) in [
+        (vec![], 400),
+        (vec![("Access-Control-Request-Method", "POST")], 403),
+        (vec![("Access-Control-Request-Method", "get")], 403),
+        (
+            vec![
+                ("Access-Control-Request-Method", "GET"),
+                ("Access-Control-Request-Method", "GET"),
+            ],
+            400,
+        ),
+        (
+            vec![
+                ("Access-Control-Request-Method", "GET"),
+                (
+                    "Access-Control-Request-Headers",
+                    "authorization,x-unapproved",
+                ),
+            ],
+            403,
+        ),
+        (
+            vec![
+                ("Access-Control-Request-Method", "GET"),
+                ("Access-Control-Request-Headers", ", ,"),
+            ],
+            400,
+        ),
+    ] {
+        let mut headers = headers;
+        headers.push(("Origin", origin));
+        let reply = request(&address, "OPTIONS", "/v1/search", &headers)?;
+        assert_eq!(reply.status, expected_status, "{}", reply.body);
+        assert_eq!(reply.header("access-control-allow-methods"), None);
+        assert_eq!(reply.header("access-control-allow-headers"), None);
+    }
+    // Request-header names are case-insensitive lists, unlike HTTP methods.
+    let reply = request(
+        &address,
+        "OPTIONS",
+        "/v1/search",
+        &[
+            ("Origin", origin),
+            ("Access-Control-Request-Method", "GET"),
+            ("Access-Control-Request-Headers", ", AUTHORIZATION, "),
+            ("Access-Control-Request-Headers", "Content-Type"),
+        ],
+    )?;
+    assert_eq!(reply.status, 204);
+    let without_origin = request(
+        &address,
+        "OPTIONS",
+        "/v1/search",
+        &[("Access-Control-Request-Method", "GET")],
+    )?;
+    assert_eq!(without_origin.status, 400);
+    assert_eq!(without_origin.header("access-control-allow-origin"), None);
+    Ok(())
+}
+
+#[test]
+fn local_http_scopes_grok_messages_and_preserves_full_chat_context() -> anyhow::Result<()> {
+    use xf::GrokMessage;
+
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("archive.db");
+    let created_at = "2025-01-01T00:00:00.000000001Z".parse()?;
+    let messages: Vec<_> = [
+        ("chat_own", "assistant"),
+        ("chat_own", "user"),
+        ("chat_other", "assistant"),
+    ]
+    .into_iter()
+    .map(|(chat_id, sender)| GrokMessage {
+        chat_id: chat_id.into(),
+        sender: sender.into(),
+        message: "meeting notes".into(),
+        created_at,
+        grok_mode: None,
+    })
+    .collect();
+    Storage::open(&db)?.store_grok_messages(&messages)?;
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("xf"));
+    command
+        .arg("--db")
+        .arg(&db)
+        .arg("--index")
+        .arg(dir.path().join("index"))
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("XF_RERANKER", "none")
+        .args(["serve", "--port", "0"]);
+    let (_service, address) = start(&mut command)?;
+    let path = "/v1/search?q=meeting+notes&types=grok&conversation=chat_own&sender=assistant&mode=lexical&limit=1";
+    let (status, rows) = get(&address, path, "test-archive")?;
+    assert_eq!(status, 200, "{rows}");
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["id"], messages[0].search_document_id());
+    assert_eq!(rows[0]["metadata"]["chat_id"], "chat_own");
+    assert_eq!(rows[0]["metadata"]["sender"], "assistant");
+    let (status, chats) = get(&address, &format!("{path}&context=true"), "test-archive")?;
+    assert_eq!(status, 200, "{chats}");
+    assert_eq!(chats.as_array().unwrap().len(), 1);
+    assert_eq!(chats[0]["chat_id"], "chat_own");
+    let transcript = chats[0]["messages"].as_array().unwrap();
+    assert_eq!(transcript.len(), 2);
+    assert!(
+        transcript
+            .iter()
+            .all(|row| row["is_match"] == (row["sender"] == "assistant"))
+    );
+    for query in [
+        "types=grok&participant=assistant",
+        "types=dm,grok&conversation=chat_own",
+    ] {
+        assert_eq!(
+            get(
+                &address,
+                &format!("/v1/search?q=meeting&{query}"),
+                "test-archive"
+            )?
+            .0,
+            422
+        );
+    }
+    for query in ["types=grok&conversation=missing", "conversation=chat_own"] {
+        assert_eq!(
+            get(
+                &address,
+                &format!("/v1/search?q=meeting&mode=lexical&{query}"),
+                "test-archive"
+            )?,
+            (200, serde_json::json!([]))
+        );
+    }
     Ok(())
 }
 
@@ -125,7 +492,9 @@ fn federated_http_uses_one_global_page_and_keeps_overlapping_transcripts_private
         }
         cmd
     };
-    let (_service, address) = start(&mut command(&["serve", "--port", "0"]))?;
+    let (_service, address) = start(
+        command(&["serve", "--port", "0"]).args(["--allow-origin", "http://localhost:5173"]),
+    )?;
     let base = "/v1/search?q=needle&types=dm&mode=lexical&sort=date&offset=1&limit=2";
     assert_eq!(get(&address, base, "wrong")?.0, 401);
     assert_eq!(
@@ -138,6 +507,17 @@ fn federated_http_uses_one_global_page_and_keeps_overlapping_transcripts_private
         assert_eq!(row.as_object().unwrap().len(), 2);
         assert!(row["id"].is_string() && row["source"]["database"].is_string());
     }
+    let preflight = request(
+        &address,
+        "OPTIONS",
+        base,
+        &[
+            ("Origin", "http://localhost:5173"),
+            ("Access-Control-Request-Method", "GET"),
+            ("Access-Control-Request-Headers", "Authorization"),
+        ],
+    )?;
+    assert_eq!(preflight.status, 204);
     for context in [false, true] {
         let mut cli = command(&["search-all", "needle"]);
         cli.args([
@@ -161,6 +541,12 @@ fn federated_http_uses_one_global_page_and_keeps_overlapping_transcripts_private
         assert_eq!(status, 200, "{rows}");
         assert_eq!(rows, serde_json::from_slice::<Value>(&expected.stdout)?);
         assert_eq!(rows.as_array().unwrap().len(), 2);
+        let browser = request(&address, "GET", &format!("{base}&context={context}"), &[
+            ("Origin", "http://localhost:5173"), ("Authorization", "Bearer test-archive"),
+        ])?;
+        assert_eq!(browser.status, 200);
+        assert_eq!(browser.header("access-control-allow-origin"), Some("http://localhost:5173"));
+        assert_eq!(browser.body, rows);
         for (row, source) in rows.as_array().unwrap().iter().zip([1, 0]) {
             assert_eq!(row["source"]["database"].as_str(), paths[source].0.to_str());
             if context {

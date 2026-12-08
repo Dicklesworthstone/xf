@@ -116,6 +116,10 @@ pub enum Commands {
         /// Serve these archives together. Repeat --source DATABASE INDEX for each account.
         #[arg(long = "source", value_names = ["DATABASE", "INDEX"], num_args = 2, action = clap::ArgAction::Append)]
         sources: Vec<PathBuf>,
+
+        /// Allow a browser application at this exact origin (repeat for multiple origins)
+        #[arg(long = "allow-origin", value_name = "ORIGIN", action = clap::ArgAction::Append)]
+        allow_origins: Vec<String>,
     },
 
     /// Show archive statistics
