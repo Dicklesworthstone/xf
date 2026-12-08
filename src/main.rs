@@ -2769,6 +2769,12 @@ fn collect_search_page(
         results.truncate(effective_limit);
     }
 
+    // A second unique in this source can still tie a hit from another
+    // archive. Resolve page timestamps before the global comparison.
+    if !single_archive && sort_uses_date && search_engine.is_some() {
+        xf::search_results::restore_page_timestamps(&storage, &mut results)?;
+    }
+
     if !config.search.highlight {
         for result in &mut results {
             result.highlights.clear();

@@ -72,15 +72,9 @@ pub fn archive_timestamp_corrections(
     if let Some(end) = until {
         seconds.insert(end.timestamp());
     }
-    let dated = |row: &SearchResult| {
-        !matches!(
-            row.result_type,
-            SearchResultType::Like | SearchResultType::Bookmark
-        )
-    };
     if sort_by_date {
         let mut seen = HashSet::new();
-        for row in results.iter().filter(|row| dated(row)) {
+        for row in results.iter().filter(|row| has_archive_timestamp(row)) {
             let second = row.created_at.timestamp();
             if !seen.insert(second) {
                 seconds.insert(second);
@@ -90,13 +84,42 @@ pub fn archive_timestamp_corrections(
     if seconds.is_empty() {
         return Ok(Vec::new());
     }
+    load_archive_timestamps(storage, results, |row| {
+        seconds.contains(&row.created_at.timestamp())
+    })
+}
+
+fn has_archive_timestamp(row: &SearchResult) -> bool {
+    !matches!(
+        row.result_type,
+        SearchResultType::Like | SearchResultType::Bookmark
+    )
+}
+
+/// Restore precise times before comparing a source page with other archives.
+/// A second unique within this page can still tie a hit in another source.
+pub fn restore_page_timestamps(
+    storage: &crate::Storage,
+    results: &mut [SearchResult],
+) -> anyhow::Result<()> {
+    for (i, timestamp) in load_archive_timestamps(storage, results, |_| true)? {
+        results[i].created_at = timestamp;
+    }
+    Ok(())
+}
+
+fn load_archive_timestamps(
+    storage: &crate::Storage,
+    results: &[SearchResult],
+    selected: impl Fn(&SearchResult) -> bool,
+) -> anyhow::Result<Vec<(usize, DateTime<Utc>)>> {
     let positions: Vec<_> = results
         .iter()
         .enumerate()
         .filter(|(_, row)| {
-            dated(row)
+            has_archive_timestamp(row)
                 && row.created_at.timestamp_subsec_nanos() == 0
-                && seconds.contains(&row.created_at.timestamp())
+                && selected(row)
         })
         .map(|(position, _)| position)
         .collect();

@@ -54,6 +54,60 @@ fn fixture(path: &Path, name: &str, first_day: u32) {
 }
 
 #[test]
+fn global_page_orders_subsecond_hits_from_independently_ranked_sources() {
+    let dir = tempdir().unwrap();
+    let source = |name: &str, timestamp: &str, indexed: bool| {
+        let db = dir.path().join(format!("{name}.db"));
+        let index = dir.path().join(format!("{name}-index"));
+        let mut storage = Storage::open(&db).unwrap();
+        let room = DmConversation {
+            conversation_id: "shared".into(),
+            messages: vec![DirectMessage {
+                id: "same-id".into(),
+                conversation_id: "shared".into(),
+                sender_id: "sender".into(),
+                recipient_id: "recipient".into(),
+                text: format!("signal {name}"),
+                created_at: timestamp.parse().unwrap(),
+                urls: vec![],
+                media_urls: vec![],
+            }],
+        };
+        storage.store_dm_conversations(std::slice::from_ref(&room)).unwrap();
+        if indexed {
+            let engine = xf::search::SearchEngine::open(&index).unwrap();
+            let mut writer = engine.writer(50_000_000).unwrap();
+            engine.index_dms(&mut writer, &[room]).unwrap();
+            engine.commit_for_storage(&mut writer, &storage).unwrap();
+        }
+        (db, index)
+    };
+    let latest = source("latest", "2025-01-01T12:00:00.900Z", true);
+    let middle = source("middle", "2025-01-01T12:00:00.500Z", false);
+    let first = source("first", "2025-01-01T12:00:00.100Z", true);
+    for (sort, offset, expected, timestamp) in [
+        ("date", "0", "signal first", "2025-01-01T12:00:00.100Z"),
+        ("date", "1", "signal middle", "2025-01-01T12:00:00.500Z"),
+        ("date-desc", "0", "signal latest", "2025-01-01T12:00:00.900Z"),
+        ("engagement", "0", "signal latest", "2025-01-01T12:00:00.900Z"),
+    ] {
+        let mut command = cargo_bin_cmd!("xf");
+        command.env("XDG_CONFIG_HOME", dir.path()).args([
+            "search-all", "signal", "--mode", "lexical", "--types", "dm",
+            "--sort", sort, "--offset", offset, "--limit", "1", "--format", "json",
+        ]);
+        for (db, index) in [&latest, &middle, &first] {
+            command.arg("--source").arg(db).arg(index);
+        }
+        let output = command.assert().success();
+        let rows: Vec<Value> = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["text"], expected);
+        assert_eq!(rows[0]["created_at"], timestamp);
+    }
+}
+
+#[test]
 fn searches_independent_archives_and_paginates_before_context_hydration() {
     let dir = tempdir().unwrap();
     let one = dir.path().join("one.db");
