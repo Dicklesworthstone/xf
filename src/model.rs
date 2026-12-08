@@ -5,6 +5,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// A tweet from the archive
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +28,13 @@ pub struct Tweet {
 }
 
 impl Tweet {
+    /// Text used by keyword search, embedding chunks, and reranking.
+    /// The archived body remains unchanged in `full_text` and exports.
+    #[must_use]
+    pub fn searchable_text(&self) -> Cow<'_, str> {
+        tweet_searchable_text(&self.full_text, &self.media)
+    }
+
     /// Enrich entities only when both exports describe the same revision. A
     /// restored Note may have a different full body but the same saved preview.
     pub(crate) fn merge_archived_entities(
@@ -99,6 +107,24 @@ impl Tweet {
         }
         changed
     }
+}
+
+/// Preserve authored descriptions in attachment order without indexing remote
+/// URLs, filenames, or machine-generated playback metadata as prose.
+pub(crate) fn tweet_searchable_text<'a>(body: &'a str, media: &[TweetMedia]) -> Cow<'a, str> {
+    let mut text = Cow::Borrowed(body);
+    for description in media
+        .iter()
+        .filter_map(|attachment| attachment.alt_text.as_deref())
+        .filter(|description| !description.trim().is_empty())
+    {
+        let text = text.to_mut();
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(description);
+    }
+    text
 }
 
 fn fill_missing(field: &mut Option<String>, value: Option<String>) -> bool {
@@ -421,5 +447,34 @@ impl std::fmt::Display for SearchResultType {
             Self::GrokMessage => write!(f, "grok"),
             Self::Bookmark => write!(f, "bookmark"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tweet_descriptions_preserve_source_bytes_and_ignore_blank_metadata() {
+        let mut media = TweetMedia {
+            id: "1".into(),
+            media_type: "photo".into(),
+            url: "https://example.test/image.jpg".into(),
+            local_path: None,
+            alt_text: Some(" \n\t".into()),
+            video_variants: Vec::new(),
+        };
+        let body = "Original\r\n原文 🦀";
+        assert!(matches!(tweet_searchable_text(body, &[]), Cow::Borrowed(_)));
+        assert!(matches!(
+            tweet_searchable_text(body, std::slice::from_ref(&media)),
+            Cow::Borrowed(_)
+        ));
+        media.alt_text = Some(" 雲 aurora 🪐 ".into());
+        assert_eq!(
+            tweet_searchable_text(body, std::slice::from_ref(&media)),
+            "Original\r\n原文 🦀\n 雲 aurora 🪐 "
+        );
+        assert_eq!(tweet_searchable_text("", &[media]), " 雲 aurora 🪐 ");
     }
 }

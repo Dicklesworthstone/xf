@@ -144,6 +144,149 @@ fn circle_only_archive_passes_doctor_and_indexes_a_numbered_part() -> anyhow::Re
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn attachment_descriptions_are_searchable_without_changing_archived_bodies() -> anyhow::Result<()> {
+    use std::path::Path;
+    use std::process::Command;
+
+    let dir = TempDir::new()?;
+    let data = dir.path().join("archive/data");
+    std::fs::create_dir_all(&data)?;
+    std::fs::write(
+        data.join("manifest.js"),
+        r#"window.YTD.manifest = {"userInfo":{"accountId":"1","userName":"test"}};"#,
+    )?;
+    let body = "Photograph from our visit.";
+    let id = "9007199254740993";
+    let write_archive = |description: &str| -> anyhow::Result<()> {
+        let tweets = serde_json::json!([
+            {"tweet": {
+                "id_str": id,
+                "created_at": "Fri Jan 09 15:12:21 +0000 2026",
+                "full_text": body,
+                "extended_entities": {"media": [{
+                    "id_str": "9007199254740995",
+                    "type": "photo",
+                    "media_url_https": "https://pbs.twimg.com/media/archived.jpg",
+                    "ext_alt_text": description
+                }]}
+            }},
+            {"tweet": {
+                "id_str": "9007199254740992",
+                "created_at": "Fri Jan 09 15:12:20 +0000 2026",
+                "full_text": "Coffee and pastries at the bakery."
+            }}
+        ]);
+        std::fs::write(
+            data.join("tweets.js"),
+            format!("window.YTD.tweets.part0 = {tweets};"),
+        )?;
+        Ok(())
+    };
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    let missing_index = dir.path().join("missing-index");
+    let command = |index_path: &Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_xf"));
+        cmd.env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XF_DAEMON", "0")
+            .env_remove("XF_MODEL")
+            .env_remove("XF_DIMS")
+            .arg("--db")
+            .arg(&db)
+            .arg("--index")
+            .arg(index_path)
+            .args(["--format", "json", "--quiet"]);
+        cmd
+    };
+    let index_archive = |embeddings: bool| -> anyhow::Result<()> {
+        let mut cmd = command(&index);
+        cmd.arg("index").arg(dir.path().join("archive"));
+        if embeddings {
+            cmd.args([
+                "--sync-embeddings",
+                "--model",
+                "hash",
+                "--dimensions",
+                "128",
+            ]);
+        } else {
+            cmd.arg("--no-embeddings");
+        }
+        let result = cmd.output()?;
+        anyhow::ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(())
+    };
+    let search =
+        |index_path: &Path, query: &str, mode: &str| -> anyhow::Result<Vec<serde_json::Value>> {
+            let result = command(index_path)
+                .args([
+                    "search",
+                    query,
+                    "--mode",
+                    mode,
+                    "--types",
+                    "tweet",
+                    "--limit",
+                    "1",
+                    "--no-daemon",
+                ])
+                .output()?;
+            anyhow::ensure!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            Ok(serde_json::from_slice(&result.stdout)?)
+        };
+
+    let original_alt = "A bioluminescent axolotl swimming under ultraviolet light.";
+    write_archive(original_alt)?;
+    index_archive(true)?;
+    for path in [&index, &missing_index] {
+        for mode in ["lexical", "semantic", "hybrid"] {
+            let hits = search(path, "axolotl", mode)?;
+            assert_eq!(hits.len(), 1, "{mode} at {}", path.display());
+            assert_eq!(hits[0]["id"], id);
+            let text = hits[0]["text"].as_str().unwrap();
+            assert!(text.contains(body) && text.contains(original_alt));
+            assert_eq!(hits[0]["metadata"]["media"][0]["alt_text"], original_alt);
+        }
+    }
+    let exported = command(&index).args(["export", "tweets"]).output()?;
+    anyhow::ensure!(exported.status.success());
+    let tweets: Vec<Tweet> = serde_json::from_slice(&exported.stdout)?;
+    let original = tweets.iter().find(|tweet| tweet.id == id).unwrap();
+    assert_eq!(original.full_text, body);
+    assert_eq!(original.media[0].alt_text.as_deref(), Some(original_alt));
+
+    let updated_alt = "A violet orchid growing on a mossy branch.";
+    write_archive(updated_alt)?;
+    index_archive(false)?;
+    let storage = Storage::open_existing(&db)?;
+    assert!(storage.get_embedding(id, "tweet")?.is_none());
+    assert_eq!(storage.get_tweet(id)?.unwrap().full_text, body);
+    drop(storage);
+    for path in [&index, &missing_index] {
+        assert!(search(path, "axolotl", "lexical")?.is_empty());
+        let hits = search(path, "orchid", "lexical")?;
+        assert_eq!(hits[0]["id"], id);
+        assert!(hits[0]["text"].as_str().unwrap().contains(updated_alt));
+    }
+    index_archive(true)?;
+    for path in [&index, &missing_index] {
+        let hits = search(path, "orchid", "semantic")?;
+        assert_eq!(hits[0]["id"], id);
+        assert!(hits[0]["text"].as_str().unwrap().contains(updated_alt));
+    }
+    Ok(())
+}
+
+#[test]
 fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Result<()> {
     use xf::canonicalize::canonicalize_for_embedding;
     use xf::embedder::{Embedder, dot_product};

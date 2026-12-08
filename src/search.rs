@@ -561,8 +561,9 @@ impl SearchEngine {
 
         let mut count = 0;
         for tweet in tweets {
+            let text = tweet.searchable_text();
             // Generate prefix terms
-            let prefixes = generate_prefixes(&tweet.full_text);
+            let prefixes = generate_prefixes(&text);
 
             let in_reply_to = tweet
                 .in_reply_to_screen_name
@@ -577,11 +578,12 @@ impl SearchEngine {
                 "in_reply_to_user_id": tweet.in_reply_to_user_id,
                 "hashtags": tweet.hashtags,
                 "source": tweet.source,
+                "media": tweet.media,
             });
 
             writer.add_document(doc!(
                 id_field => tweet.id.clone(),
-                text_field => tweet.full_text.clone(),
+                text_field => text.into_owned(),
                 prefix_field => prefixes,
                 type_field => DocType::Tweet.as_str(),
                 created_at_field => tweet.created_at.timestamp(),
@@ -928,7 +930,9 @@ impl SearchEngine {
         // Type selection restricts membership. Scoring it as a search term
         // would promote rare collections and change absolute score cutoffs.
         let query: Box<dyn Query> = if let Some(types) = doc_types {
-            let terms = types.iter().map(|kind| Term::from_field_text(type_field, kind.as_str()));
+            let terms = types
+                .iter()
+                .map(|kind| Term::from_field_text(type_field, kind.as_str()));
             let filter = ConstScoreQuery::new(Box::new(TermSetQuery::new(terms)), 0.0);
             Box::new(BooleanQuery::new(vec![
                 (Occur::Must, base_query),
@@ -1613,6 +1617,60 @@ mod tests {
     }
 
     #[test]
+    fn tweet_descriptions_match_keyword_prefix_and_sqlite_hydration() -> Result<()> {
+        let engine = SearchEngine::open_memory()?;
+        let mut writer = engine.writer(15_000_000)?;
+        let mut storage = Storage::open_memory()?;
+        let mut tweet = create_test_tweet("photo", "Original body 🦀");
+        tweet.media.push(crate::model::TweetMedia {
+            id: "image".into(),
+            media_type: "photo".into(),
+            url: "https://example.test/unsearchableurlmarker.jpg".into(),
+            local_path: None,
+            alt_text: Some("山 auroramarker reflected in a lake".into()),
+            video_variants: Vec::new(),
+        });
+        storage.store_tweets(std::slice::from_ref(&tweet))?;
+        engine.index_tweets(&mut writer, std::slice::from_ref(&tweet))?;
+        engine.commit_for_storage(&mut writer, &storage)?;
+        let expected = "Original body 🦀\n山 auroramarker reflected in a lake";
+        let hits = engine.search("auroramarker", None, 10)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, expected);
+        assert!(
+            hits[0]
+                .highlights
+                .iter()
+                .any(|s| s.contains("auroramarker"))
+        );
+        assert_eq!(engine.search("auror", None, 10)?[0].id, "photo");
+        assert!(engine.search("unsearchableurlmarker", None, 10)?.is_empty());
+        let fallback = storage.search_fts("auroramarker", None, 10)?;
+        let lookups = [DocLookup {
+            id: "photo",
+            doc_type: Some("tweet"),
+        }];
+        let indexed = engine.get_by_ids(&lookups)?;
+        let stored = storage.get_search_results_by_ids(&lookups)?;
+        for result in [
+            &fallback[0],
+            indexed[0].as_ref().unwrap(),
+            stored[0].as_ref().unwrap(),
+        ] {
+            assert_eq!(result.text, expected);
+            assert_eq!(result.metadata, hits[0].metadata);
+        }
+        tweet.media[0].alt_text = Some("nebulamarker 星".into());
+        storage.store_tweets(std::slice::from_ref(&tweet))?;
+        engine.index_tweets(&mut writer, &[tweet])?;
+        engine.commit_for_storage(&mut writer, &storage)?;
+        assert!(engine.search("auror", None, 10)?.is_empty());
+        assert_eq!(engine.search("nebulamarker", None, 10)?[0].id, "photo");
+        assert!(engine.is_current_for_storage(&storage)?);
+        Ok(())
+    }
+
+    #[test]
     fn test_generate_prefixes_punctuation() {
         let text = "hello,world";
         let prefixes = generate_prefixes(text);
@@ -2173,19 +2231,36 @@ mod tests {
             .collect();
         tweets.push(create_test_tweet("strong", "needle needle needle"));
         engine.index_tweets(&mut writer, &tweets)?;
-        engine.index_likes(&mut writer, &[create_test_like("weak", Some("needle among many other words"))])?;
+        engine.index_likes(
+            &mut writer,
+            &[create_test_like(
+                "weak",
+                Some("needle among many other words"),
+            )],
+        )?;
         engine.index_grok_messages(&mut writer, &[create_test_grok_message("chat", "needle")])?;
         writer.commit()?;
         engine.reload()?;
 
-        let expected: Vec<_> = engine.search("needle", None, 10)?.into_iter()
-            .filter(|r| matches!(r.result_type, SearchResultType::Tweet | SearchResultType::Like))
-            .map(|r| (r.id, r.score.to_bits())).collect();
+        let expected: Vec<_> = engine
+            .search("needle", None, 10)?
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    r.result_type,
+                    SearchResultType::Tweet | SearchResultType::Like
+                )
+            })
+            .map(|r| (r.id, r.score.to_bits()))
+            .collect();
         assert_eq!(expected.len(), 2);
         assert_eq!(expected[0].0, "strong");
         for limit in [1, 2] {
             let hits = engine.search("needle", Some(&[DocType::Tweet, DocType::Like]), limit)?;
-            let actual: Vec<_> = hits.into_iter().map(|r| (r.id, r.score.to_bits())).collect();
+            let actual: Vec<_> = hits
+                .into_iter()
+                .map(|r| (r.id, r.score.to_bits()))
+                .collect();
             assert_eq!(actual.as_slice(), &expected[..limit]);
         }
         Ok(())

@@ -10,7 +10,7 @@ use crate::doctor::{CheckCategory, CheckStatus, HealthCheck, TableStat};
 use crate::model::{
     Account, ArchiveInfo, ArchiveStats, Block, Bookmark, DirectMessage, DmArchive, DmConversation,
     DmConversationSummary, DmGroupDetails, Follower, Following, GrokMessage, Like, Mute, Profile,
-    Tweet, TweetArchive,
+    Tweet, TweetArchive, TweetMedia, tweet_searchable_text,
 };
 use crate::{format_bytes_i64, format_number};
 use anyhow::{Context, Result};
@@ -23,7 +23,7 @@ use std::path::Path;
 use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf};
 use tracing::info;
 
-const SCHEMA_VERSION: i32 = 12;
+const SCHEMA_VERSION: i32 = 13;
 
 /// Input preparation and vector geometry used by newly published embeddings.
 pub const EMBEDDING_PIPELINE_REVISION: &str = "retrieval-v2";
@@ -46,6 +46,22 @@ fn parse_rfc3339_opt(value: Option<String>) -> Option<DateTime<Utc>> {
     value
         .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
         .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn stored_tweet_media(media_json: Option<&str>) -> Vec<TweetMedia> {
+    // Match ArchiveRecord's treatment of legacy optional JSON arrays. Reading
+    // a SQL value of the wrong type still fails at the caller's row.get().
+    media_json
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default()
+}
+
+fn stored_tweet_searchable_text(body: String, media_json: Option<&str>) -> String {
+    let media = stored_tweet_media(media_json);
+    match tweet_searchable_text(&body, &media) {
+        std::borrow::Cow::Borrowed(_) => body,
+        std::borrow::Cow::Owned(text) => text,
+    }
 }
 
 /// A text predicate after evaluating `type:` clauses for one FTS table.
@@ -329,7 +345,7 @@ impl EmbeddingDocuments<'_> {
         const SOURCES: &[(&str, &str)] = &[
             (
                 "tweet",
-                "SELECT rowid, id, full_text FROM tweets
+                "SELECT rowid, id, full_text, media_json FROM tweets
                        WHERE rowid >= ?1 ORDER BY rowid LIMIT ?2",
             ),
             (
@@ -370,7 +386,15 @@ impl EmbeddingDocuments<'_> {
                         time.timestamp_subsec_nanos()
                     );
                 }
-                page.push((id, row.get(2)?, kind));
+                let text = if kind == "tweet" {
+                    stored_tweet_searchable_text(
+                        row.get(2)?,
+                        row.get::<_, Option<String>>(3)?.as_deref(),
+                    )
+                } else {
+                    row.get(2)?
+                };
+                page.push((id, text, kind));
             }
             if page.len() == BATCH_SIZE && last < i64::MAX {
                 self.next_rowid = last + 1;
@@ -624,6 +648,7 @@ impl Storage {
             if current_version < 11 {
                 self.migrate_v11_grok_identities()?;
             }
+            self.migrate_v13_tweet_descriptions()?;
             self.set_schema_version(SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -923,11 +948,11 @@ impl Storage {
             tx.commit()?;
         }
         let has_reusable_vectors = reuse_existing
-            && storage.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM embeddings)",
-                [],
-                |row| row.get::<_, bool>(0),
-            )?;
+            && storage
+                .conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM embeddings)", [], |row| {
+                    row.get::<_, bool>(0)
+                })?;
         if has_reusable_vectors {
             storage.conn.execute_batch(
                 "CREATE TABLE embedding_source_documents (
@@ -1250,7 +1275,11 @@ impl Storage {
                     time.timestamp(),
                     time.timestamp_subsec_nanos()
                 );
-                Self::invalidate_changed_embeddings(&mut invalidate, [&id], &mut invalidated_slots)?;
+                Self::invalidate_changed_embeddings(
+                    &mut invalidate,
+                    [&id],
+                    &mut invalidated_slots,
+                )?;
             }
         }
         let removed = self.conn.execute(
@@ -1274,6 +1303,50 @@ impl Storage {
             "DROP INDEX IF EXISTS idx_grok_identity;
              CREATE UNIQUE INDEX idx_grok_identity ON grok_messages(chat_id, created_at, sender);",
         )?;
+        Ok(())
+    }
+
+    /// Existing vectors and Tantivy documents omitted authored attachment text.
+    /// Rebuild only the affected tweet FTS rows and retire their old vectors.
+    fn migrate_v13_tweet_descriptions(&self) -> Result<()> {
+        let mut changed = 0;
+        let mut invalidated_slots = HashSet::new();
+        {
+            let mut source = self
+                .conn
+                .prepare("SELECT id, full_text, media_json FROM tweets")?;
+            let mut rows = source.query([])?;
+            let mut delete = self
+                .conn
+                .prepare("DELETE FROM fts_tweets WHERE tweet_id = ?")?;
+            let mut insert = self
+                .conn
+                .prepare("INSERT INTO fts_tweets (tweet_id, full_text) VALUES (?, ?)")?;
+            let mut invalidate = self.conn.prepare(
+                "DELETE FROM embeddings WHERE doc_id = ? AND doc_type = 'tweet' RETURNING model_id",
+            )?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let body: String = row.get(1)?;
+                let text = stored_tweet_searchable_text(
+                    body.clone(),
+                    row.get::<_, Option<String>>(2)?.as_deref(),
+                );
+                if text == body {
+                    continue;
+                }
+                delete.execute([&id])?;
+                insert.execute(params![id, text])?;
+                Self::invalidate_changed_embeddings(
+                    &mut invalidate,
+                    [&id],
+                    &mut invalidated_slots,
+                )?;
+                changed += 1;
+            }
+        }
+        Self::invalidate_embedding_slots(&self.conn, &invalidated_slots)?;
+        Self::invalidate_lexical_generation(&self.conn, changed)?;
         Ok(())
     }
 
@@ -1740,10 +1813,12 @@ impl Storage {
             // text as an older enriched row. Its old truncation is no longer
             // evidence, even when no UPDATE trigger observes a body change.
             let mut select = tx.prepare("SELECT tweet_id FROM archive_note_sources")?;
-            let previous: HashSet<String> = select.query_map([], |row| row.get(0))?
+            let previous: HashSet<String> = select
+                .query_map([], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             if !previous.is_empty() {
-                let mut remove = tx.prepare("DELETE FROM archive_note_sources WHERE tweet_id = ?")?;
+                let mut remove =
+                    tx.prepare("DELETE FROM archive_note_sources WHERE tweet_id = ?")?;
                 for tweet in &archive.tweets {
                     if previous.contains(&tweet.id) && !plan.sources.contains_key(&tweet.id) {
                         remove.execute([&tweet.id])?;
@@ -1829,10 +1904,10 @@ impl Storage {
             )?;
             let mut fts_stmt =
                 tx.prepare("INSERT INTO fts_tweets (tweet_id, full_text) VALUES (?, ?)")?;
+            let mut previous =
+                tx.prepare("SELECT full_text, media_json FROM tweets WHERE id = ?")?;
             let mut invalidate = tx.prepare(
                 "DELETE FROM embeddings WHERE doc_id = ?1 AND doc_type = 'tweet'
-                 AND NOT EXISTS (SELECT 1 FROM tweets
-                     WHERE id = ?1 AND full_text = ?2 AND full_text != '')
                  RETURNING model_id",
             )?;
 
@@ -1840,11 +1915,20 @@ impl Storage {
                 let body = restored
                     .get(&index)
                     .map_or(tweet.full_text.as_str(), |(body, _)| body.as_str());
-                Self::invalidate_changed_embeddings(
-                    &mut invalidate,
-                    params![tweet.id, body],
-                    &mut invalidated_slots,
-                )?;
+                let text = tweet_searchable_text(body, &tweet.media);
+                let old: Option<(String, Option<String>)> = previous
+                    .query_row([&tweet.id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()?;
+                let unchanged = old
+                    .map(|(body, media)| stored_tweet_searchable_text(body, media.as_deref()))
+                    .is_some_and(|old| !text.is_empty() && old == text);
+                if !unchanged {
+                    Self::invalidate_changed_embeddings(
+                        &mut invalidate,
+                        [&tweet.id],
+                        &mut invalidated_slots,
+                    )?;
+                }
                 stmt.execute(params![
                     tweet.id,
                     tweet.created_at.to_rfc3339(),
@@ -1862,7 +1946,7 @@ impl Storage {
                     serde_json::to_string(&tweet.urls)?,
                     serde_json::to_string(&tweet.media)?,
                 ])?;
-                fts_stmt.execute(params![&tweet.id, body])?;
+                fts_stmt.execute(params![&tweet.id, text.as_ref()])?;
                 count += 1;
             }
         }
@@ -2084,9 +2168,8 @@ impl Storage {
             // Read the final row once per ID, including when a caller supplies
             // overlapping conversations in a single batch.
             let changed_ids: Vec<_> = changed_ids.into_iter().collect();
-            let mut remove_fts = tx.prepare(
-                "DELETE FROM fts_dms WHERE dm_id IN (SELECT value FROM json_each(?))",
-            )?;
+            let mut remove_fts =
+                tx.prepare("DELETE FROM fts_dms WHERE dm_id IN (SELECT value FROM json_each(?))")?;
             let mut replace_fts = tx.prepare(
                 "INSERT INTO fts_dms (dm_id, text)
                  SELECT id, text FROM direct_messages WHERE id IN (SELECT value FROM json_each(?))",
@@ -2532,10 +2615,21 @@ impl Storage {
         let tx = self.conn.transaction()?;
 
         tx.execute("DELETE FROM fts_tweets", [])?;
-        let tweets = tx.execute(
-            "INSERT INTO fts_tweets (tweet_id, full_text) SELECT id, full_text FROM tweets",
-            [],
-        )?;
+        let mut tweets = 0;
+        {
+            let mut source = tx.prepare("SELECT id, full_text, media_json FROM tweets")?;
+            let mut rows = source.query([])?;
+            let mut insert =
+                tx.prepare("INSERT INTO fts_tweets (tweet_id, full_text) VALUES (?, ?)")?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let text = stored_tweet_searchable_text(
+                    row.get(1)?,
+                    row.get::<_, Option<String>>(2)?.as_deref(),
+                );
+                tweets += insert.execute(params![id, text])?;
+            }
+        }
 
         tx.execute("DELETE FROM fts_likes", [])?;
         let likes = tx.execute(
@@ -3246,6 +3340,7 @@ impl Storage {
                 FtsQuery::Text { expression, .. } => self.search_tweets(&expression, limit)?,
             };
             for (rank, tweet) in tweets.into_iter().enumerate() {
+                let text = tweet.searchable_text().into_owned();
                 let in_reply_to = tweet
                     .in_reply_to_screen_name
                     .as_deref()
@@ -3256,7 +3351,7 @@ impl Storage {
                 results.push(SearchResult {
                     result_type: SearchResultType::Tweet,
                     id: tweet.id,
-                    text: tweet.full_text,
+                    text,
                     created_at: tweet.created_at,
                     score,
                     highlights: Vec::new(),
@@ -3268,6 +3363,7 @@ impl Storage {
                         "in_reply_to_user_id": tweet.in_reply_to_user_id,
                         "hashtags": tweet.hashtags,
                         "source": tweet.source,
+                        "media": tweet.media,
                     }),
                     rerank_score: None,
                 });
@@ -3460,7 +3556,7 @@ impl Storage {
                 json_object('favorite_count', favorite_count, 'retweet_count', retweet_count,
                     'in_reply_to', coalesce(in_reply_to_screen_name, in_reply_to_status_id, in_reply_to_user_id),
                     'in_reply_to_status_id', in_reply_to_status_id, 'in_reply_to_user_id', in_reply_to_user_id,
-                    'hashtags', json(coalesce(hashtags_json, '[]')), 'source', source)
+                    'hashtags', json(coalesce(hashtags_json, '[]')), 'source', source), media_json
                 FROM tweets WHERE id IN (SELECT value FROM json_each(?))"),
             (DocType::Like, SearchResultType::Like, "SELECT tweet_id, full_text, NULL,
                 json_object('expanded_url', expanded_url) FROM likes
@@ -3499,14 +3595,23 @@ impl Storage {
             while let Some(row) = rows.next()? {
                 let mut id: String = row.get(0)?;
                 let created_at = parse_rfc3339_or_epoch(row.get(2)?);
-                let metadata: serde_json::Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
+                let mut metadata: serde_json::Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
                 if kind == DocType::GrokMessage {
                     let sender = metadata["sender"].as_str().context("Missing Grok sender")?;
                     id = format!("{id}_{}_{}_{sender}", created_at.timestamp(), created_at.timestamp_subsec_nanos());
                 }
                 if let Some(indices) = positions.remove(id.as_str()) {
+                    let text = if kind == DocType::Tweet {
+                        let body: String = row.get(1)?;
+                        let media = stored_tweet_media(row.get::<_, Option<String>>(4)?.as_deref());
+                        let text = tweet_searchable_text(&body, &media).into_owned();
+                        metadata["media"] = serde_json::to_value(media)?;
+                        text
+                    } else {
+                        row.get(1)?
+                    };
                     let result = SearchResult {
-                        result_type, id, text: row.get(1)?, created_at, score: 0.0,
+                        result_type, id, text, created_at, score: 0.0,
                         highlights: Vec::new(), metadata, rerank_score: None,
                     };
                     for i in indices {
@@ -5162,6 +5267,311 @@ mod tests {
         }
     }
 
+    fn tweet_with_description(id: &str, body: &str, description: &str) -> Tweet {
+        let mut tweet = create_test_tweet(id, body);
+        tweet.media.push(TweetMedia {
+            id: "attachment".into(),
+            media_type: "photo".into(),
+            url: "https://example.test/original.jpg".into(),
+            local_path: None,
+            alt_text: Some(description.into()),
+            video_variants: Vec::new(),
+        });
+        tweet
+    }
+
+    #[test]
+    fn tweet_descriptions_reach_fts_hydration_and_embedding_sources() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        storage.store_tweets(&[
+            tweet_with_description("photo", "原文 🦀", "雲 auroramarker\n夜空"),
+            tweet_with_description("only-photo", "", "nebulamarker 🪐"),
+        ])?;
+        for (id, body, query, expected) in [
+            (
+                "photo",
+                "原文 🦀",
+                "auroramarker",
+                "原文 🦀\n雲 auroramarker\n夜空",
+            ),
+            ("only-photo", "", "nebulamarker", "nebulamarker 🪐"),
+        ] {
+            let hits = storage.search_fts(query, None, 10)?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, id);
+            assert_eq!(hits[0].text, expected);
+            let lookups = [crate::search::DocLookup {
+                id,
+                doc_type: Some("tweet"),
+            }];
+            let hydrated = storage.get_search_results_by_ids(&lookups)?;
+            let hydrated = hydrated[0].as_ref().unwrap();
+            assert_eq!(hydrated.text, expected);
+            assert_eq!(hydrated.metadata, hits[0].metadata);
+            assert!(
+                hits[0].metadata["media"][0]["alt_text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(query)
+            );
+            let archived = storage.get_tweet(id)?.unwrap();
+            assert_eq!(archived.full_text, body);
+            assert_eq!(serde_json::to_value(archived)?["full_text"], body);
+        }
+        assert_eq!(
+            storage.embedding_documents().next_batch()?.unwrap(),
+            vec![
+                (
+                    "photo".into(),
+                    "原文 🦀\n雲 auroramarker\n夜空".into(),
+                    "tweet"
+                ),
+                ("only-photo".into(), "nebulamarker 🪐".into(), "tweet"),
+            ]
+        );
+        storage.conn.execute("DELETE FROM fts_tweets", [])?;
+        assert_eq!(storage.rebuild_fts_tables()?.tweets, 2);
+        assert_eq!(
+            storage.search_tweets("auroramarker", 10)?[0].full_text,
+            "原文 🦀"
+        );
+        assert_eq!(
+            storage.search_fts("nebulamarker", None, 10)?[0].id,
+            "only-photo"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tweet_descriptions_invalidate_all_chunks_but_preserve_unrelated_vectors() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut tweet = tweet_with_description("shared", "unchanged body", "originalmarker");
+        storage.store_tweets(&[tweet.clone(), create_test_tweet("other", "other body")])?;
+        storage.store_likes(&[create_test_like("shared", Some("liked body"))])?;
+        let slots = ["default", "fast", "quality"];
+        let seed = |storage: &Storage| -> Result<()> {
+            for slot in slots {
+                storage.store_document_chunks(
+                    "shared",
+                    "tweet",
+                    slot,
+                    &[(0..9, [1; 32]), (8..24, [2; 32])],
+                    &[vec![1.0, 0.0], vec![0.0, 1.0]],
+                )?;
+                storage.store_embedding_with_model("other", "tweet", &[1.0, 0.0], None, slot)?;
+                storage.store_embedding_with_model("shared", "like", &[1.0, 0.0], None, slot)?;
+            }
+            Ok(())
+        };
+        seed(&storage)?;
+        let generations: Vec<_> = slots
+            .iter()
+            .map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<_>>()?;
+        tweet.media[0].url = "https://example.test/replaced.jpg".into();
+        tweet.media[0].local_path = Some("data/tweets_media/replaced.jpg".into());
+        storage.store_tweets(std::slice::from_ref(&tweet))?;
+        for (slot, generation) in slots.iter().zip(&generations) {
+            assert_eq!(storage.embedding_count_for_model(slot)?, 4);
+            assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+        }
+        let lexical_generation = storage.lexical_generation()?;
+        let result: Result<()> = storage.with_archive_transaction(|storage| {
+            let mut uncommitted = tweet.clone();
+            uncommitted.media[0].alt_text = Some("uncommittedmarker".into());
+            storage.store_tweets(&[uncommitted])?;
+            anyhow::bail!("rollback description edit")
+        });
+        assert!(result.is_err());
+        assert_eq!(storage.lexical_generation()?, lexical_generation);
+        assert_eq!(storage.search_fts("originalmarker", None, 10)?.len(), 1);
+        assert!(
+            storage
+                .search_fts("uncommittedmarker", None, 10)?
+                .is_empty()
+        );
+        for (slot, generation) in slots.iter().zip(&generations) {
+            assert_eq!(storage.embedding_count_for_model(slot)?, 4);
+            assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+        }
+        for description in [Some("replacementmarker"), None] {
+            seed(&storage)?;
+            let generations: Vec<_> = slots
+                .iter()
+                .map(|slot| storage.get_embedding_generation(slot))
+                .collect::<Result<_>>()?;
+            tweet.media[0].alt_text = description.map(str::to_owned);
+            storage.store_tweets(std::slice::from_ref(&tweet))?;
+            for (slot, generation) in slots.iter().zip(&generations) {
+                assert_ne!(&storage.get_embedding_generation(slot)?, generation);
+                let remaining = storage.load_all_embeddings_filtered(Some(slot))?;
+                assert_eq!(remaining.len(), 2);
+                assert!(
+                    remaining
+                        .iter()
+                        .any(|(id, kind, _)| id == "other" && kind == "tweet")
+                );
+                assert!(
+                    remaining
+                        .iter()
+                        .any(|(id, kind, _)| id == "shared" && kind == "like")
+                );
+            }
+        }
+        assert!(
+            storage
+                .search_fts("replacementmarker", None, 10)?
+                .is_empty()
+        );
+        assert_eq!(
+            storage.get_tweet("shared")?.unwrap().full_text,
+            "unchanged body"
+        );
+        Ok(())
+    }
+
+    fn check_tweet_description_upgrade(previous_version: i32) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("archive.db");
+        let mut storage = Storage::open(&path)?;
+        storage.store_tweets(&[
+            tweet_with_description("shared", "original body", "migratedmarker 🦀"),
+            create_test_tweet("plain", "ordinary body"),
+        ])?;
+        storage.store_likes(&[create_test_like("shared", Some("liked body"))])?;
+        storage.conn.execute_batch(
+            "DELETE FROM fts_tweets;
+             INSERT INTO fts_tweets(tweet_id, full_text) SELECT id, full_text FROM tweets;",
+        )?;
+        let slots = ["default", "fast", "quality"];
+        for slot in slots {
+            storage.store_document_chunks(
+                "shared",
+                "tweet",
+                slot,
+                &[(0..8, [1; 32]), (7..13, [2; 32])],
+                &[vec![1.0, 0.0], vec![0.0, 1.0]],
+            )?;
+            storage.store_embedding_with_model("plain", "tweet", &[1.0, 0.0], None, slot)?;
+            storage.store_embedding_with_model("shared", "like", &[1.0, 0.0], None, slot)?;
+        }
+        let lexical_generation = storage.lexical_generation()?;
+        let generations: Vec<_> = slots
+            .iter()
+            .map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<_>>()?;
+        storage.set_schema_version(previous_version)?;
+        assert!(storage.search_fts("migratedmarker", None, 10)?.is_empty());
+        drop(storage);
+
+        let storage = Storage::open(&path)?;
+        assert_eq!(storage.get_schema_version()?, SCHEMA_VERSION);
+        assert_ne!(storage.lexical_generation()?, lexical_generation);
+        assert_eq!(
+            storage.search_fts("migratedmarker", None, 10)?[0].text,
+            "original body\nmigratedmarker 🦀"
+        );
+        assert_eq!(
+            storage.get_tweet("shared")?.unwrap().full_text,
+            "original body"
+        );
+        for (slot, generation) in slots.iter().zip(&generations) {
+            assert_ne!(&storage.get_embedding_generation(slot)?, generation);
+            let remaining = storage.load_all_embeddings_filtered(Some(slot))?;
+            assert_eq!(remaining.len(), 2);
+            assert!(
+                remaining
+                    .iter()
+                    .any(|(id, kind, _)| id == "plain" && kind == "tweet")
+            );
+            assert!(
+                remaining
+                    .iter()
+                    .any(|(id, kind, _)| id == "shared" && kind == "like")
+            );
+        }
+        let lexical_generation = storage.lexical_generation()?;
+        let generations: Vec<_> = slots
+            .iter()
+            .map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<_>>()?;
+        drop(storage);
+        let storage = Storage::open(&path)?;
+        assert_eq!(storage.lexical_generation()?, lexical_generation);
+        for (slot, generation) in slots.iter().zip(&generations) {
+            assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+        }
+        assert_eq!(storage.search_fts("migratedmarker", None, 10)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn tweet_descriptions_upgrade_v11_fts_and_retire_only_affected_vectors() -> Result<()> {
+        check_tweet_description_upgrade(11)
+    }
+
+    #[test]
+    fn tweet_descriptions_upgrade_v12_fts_and_retire_only_affected_vectors() -> Result<()> {
+        check_tweet_description_upgrade(12)
+    }
+
+    #[test]
+    fn tweet_descriptions_keep_legacy_media_arrays_usable() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        storage.store_tweets(&[
+            create_test_tweet("missing", "missingmarker"),
+            create_test_tweet("malformed", "malformedmarker"),
+        ])?;
+        storage.conn.execute_batch(
+            "UPDATE tweets SET media_json=NULL WHERE id='missing';
+             UPDATE tweets SET media_json='malformed' WHERE id='malformed';",
+        )?;
+        storage.set_schema_version(12)?;
+        storage.migrate()?;
+        assert_eq!(storage.get_schema_version()?, SCHEMA_VERSION);
+        assert_eq!(storage.rebuild_fts_tables()?.tweets, 2);
+        let docs = storage.embedding_documents().next_batch()?.unwrap();
+        for (id, text) in [
+            ("missing", "missingmarker"),
+            ("malformed", "malformedmarker"),
+        ] {
+            let hits = storage.search_fts(text, Some(&[crate::search::DocType::Tweet]), 10)?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].text, text);
+            assert_eq!(hits[0].metadata["media"], serde_json::json!([]));
+            let lookups = [crate::search::DocLookup {
+                id,
+                doc_type: Some("tweet"),
+            }];
+            let hydrated = storage.get_search_results_by_ids(&lookups)?;
+            let hydrated = hydrated[0].as_ref().unwrap();
+            assert_eq!(hydrated.text, text);
+            assert_eq!(hydrated.metadata["media"], serde_json::json!([]));
+            assert!(
+                docs.iter()
+                    .any(|(key, body, kind)| key == id && body == text && *kind == "tweet")
+            );
+        }
+        storage.conn.execute(
+            "UPDATE tweets SET media_json=X'00' WHERE id='malformed'",
+            [],
+        )?;
+        assert!(storage.embedding_documents().next_batch().is_err());
+        assert!(storage.search_fts("malformedmarker", None, 10).is_err());
+        assert!(
+            storage
+                .get_search_results_by_ids(&[crate::search::DocLookup {
+                    id: "malformed",
+                    doc_type: Some("tweet"),
+                }])
+                .is_err()
+        );
+        storage.set_schema_version(12)?;
+        assert!(storage.migrate().is_err());
+        assert_eq!(storage.get_schema_version()?, 12);
+        Ok(())
+    }
+
     fn create_test_like(tweet_id: &str, text: Option<&str>) -> Like {
         Like {
             tweet_id: tweet_id.to_string(),
@@ -5710,7 +6120,9 @@ mod tests {
         assert!(messages[0].urls.is_empty() && messages[0].media_urls.is_empty());
 
         // A SQL BLOB is still a type error, distinct from missing or malformed JSON text.
-        storage.conn.execute("UPDATE tweets SET urls_json = X'00' WHERE id = 'old'", [])?;
+        storage
+            .conn
+            .execute("UPDATE tweets SET urls_json = X'00' WHERE id = 'old'", [])?;
         assert!(storage.get_tweet("old").is_err());
         Ok(())
     }
@@ -5756,7 +6168,7 @@ mod tests {
             messages: vec![message],
         };
         storage.store_dm_conversations(&[conversation(rich.clone())])?;
-        storage.store_embedding("overlap", "dm", &[0.5])?;
+        storage.store_embedding("overlap", "dm", &[0.5], None)?;
         let mut sparse = rich.clone();
         sparse.recipient_id = "group".into();
         sparse.urls[0].expanded_url = None;
@@ -6943,26 +7355,46 @@ mod tests {
         std::fs::create_dir(&data)?;
         let parser = crate::parser::ArchiveParser::new(dir.path());
         let file = data.join("tweets.js");
-        std::fs::write(&file, r#"window.YTD.tweets.part0 = [{"tweet":{"id_str":"status","created_at":"Fri Jan 09 15:12:21 +0000 2026","full_text":"A preview…"}}];"#)?;
+        std::fs::write(
+            &file,
+            r#"window.YTD.tweets.part0 = [{"tweet":{"id_str":"status","created_at":"Fri Jan 09 15:12:21 +0000 2026","full_text":"A preview…"}}];"#,
+        )?;
         let mut storage = Storage::open_memory()?;
         storage.store_tweet_archive(&mut parser.parse_tweet_archive()?)?;
         std::fs::remove_file(file)?;
-        std::fs::write(data.join("note-tweet.js"), r#"window.YTD.note_tweet.part0 = [{"noteTweet":{"noteTweetId":"note","createdAt":"2026-01-09T15:12:21.123Z","core":{"text":"A preview with a tail"}}}];"#)?;
+        std::fs::write(
+            data.join("note-tweet.js"),
+            r#"window.YTD.note_tweet.part0 = [{"noteTweet":{"noteTweetId":"note","createdAt":"2026-01-09T15:12:21.123Z","core":{"text":"A preview with a tail"}}}];"#,
+        )?;
         let mut later = parser.parse_tweet_archive()?;
         assert!(later.tweets.is_empty());
         storage.conn.execute_batch(
             "CREATE TEMP TRIGGER reject_note BEFORE UPDATE ON tweets
-             BEGIN SELECT RAISE(ABORT, 'reject replacement'); END;"
+             BEGIN SELECT RAISE(ABORT, 'reject replacement'); END;",
         )?;
         assert!(storage.store_tweet_archive(&mut later).is_err());
         assert!(later.tweets.is_empty());
-        assert_eq!(storage.conn.query_row("SELECT COUNT(*) FROM archive_note_variants", [], |row| row.get::<_, i64>(0))?, 0);
-        assert_eq!(storage.get_tweet("status")?.unwrap().full_text, "A preview…");
+        assert_eq!(
+            storage
+                .conn
+                .query_row("SELECT COUNT(*) FROM archive_note_variants", [], |row| row
+                    .get::<_, i64>(
+                    0
+                ))?,
+            0
+        );
+        assert_eq!(
+            storage.get_tweet("status")?.unwrap().full_text,
+            "A preview…"
+        );
         storage.conn.execute("DROP TRIGGER reject_note", [])?;
         assert_eq!(storage.store_tweet_archive(&mut later)?, 1);
         assert_eq!(later.tweets[0].id, "status");
         assert_eq!(later.tweets[0].full_text, "A preview with a tail");
-        assert_eq!(storage.store_tweet_archive(&mut parser.parse_tweet_archive()?)?, 0);
+        assert_eq!(
+            storage.store_tweet_archive(&mut parser.parse_tweet_archive()?)?,
+            0
+        );
         Ok(())
     }
 
@@ -8094,7 +8526,9 @@ mod tests {
         assert_eq!(current_id(&storage)?, winner);
         assert!(storage.search_grok("obsolete", 10)?.is_empty());
         assert_eq!(
-            storage.search_grok("corrected", 10)?[0].grok_mode.as_deref(),
+            storage.search_grok("corrected", 10)?[0]
+                .grok_mode
+                .as_deref(),
             Some("winner")
         );
         assert_eq!(storage.search_grok("unchanged", 10)?.len(), 1);
@@ -9031,7 +9465,10 @@ mod tests {
             },
         ])?;
         let complement = storage.search_filtered_dms_fts(
-            "type:dm NOT unrelated", Some(room), Some("user1"), 1,
+            "type:dm NOT unrelated",
+            Some(room),
+            Some("user1"),
+            1,
         )?;
         assert_eq!(complement.len(), 1);
         assert_eq!(complement[0].id, "match");

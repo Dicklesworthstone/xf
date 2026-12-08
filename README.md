@@ -904,9 +904,20 @@ Long-form bodies in `note-tweet.js` and `deleted-note-tweet.js`, including numbe
 
 All content is stored and keyword-indexed in full. Post embeddings cover the original text with overlapping chunks, including long-post tails and code blocks. Other content types use the canonicalization pipeline below.
 
+Tweet search also includes the authored descriptions of attached images and videos
+when those descriptions are present in the archive. Keyword, semantic, and hybrid
+search use the same body and attachment text; search results include the matching
+description and attachment metadata. `xf tweet`, record listings, and exports keep
+the original archived body.
+
+Opening an older database upgrades its tweet FTS rows automatically and
+invalidates old vectors only for tweets whose attachment descriptions were
+previously omitted. Run `xf doctor --fix` to rebuild a stale keyword index and
+reindex the archive to regenerate those vectors.
+
 | Type | Text Source | Notes |
 |------|-------------|-------|
-| Tweet | `full_text` | Full content including long-form tweets |
+| Tweet | `full_text` and authored attachment descriptions | Full content including long-form tweets and media alt text |
 | Like | `full_text` | If available from archive |
 | DM | `text` | Full message text |
 | Grok | `message` | Full response text |
