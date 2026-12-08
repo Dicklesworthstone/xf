@@ -3333,13 +3333,20 @@ fn partial_like_import_updates_retained_bookmark_search_and_vectors() {
         assert_eq!(parse_search_results(&found).len(), expected);
     }
 
-    // Reimporting a now textless source leaves the saved ID browsable, while
-    // removing the old copy from both search engines and every vector slot.
+    // An ID-only later export is incomplete evidence, not a request to discard
+    // known text. Both the like and its retained bookmark must keep their vectors.
     for slot in ["default", "fast", "quality"] {
         storage
             .store_embedding_with_model(&bookmark_id, "bookmark", &[1.0, 0.0], None, slot)
             .unwrap();
+        storage
+            .store_embedding_with_model(id, "like", &[1.0, 0.0], None, slot)
+            .unwrap();
     }
+    let generations: Vec<_> = ["default", "fast", "quality"]
+        .map(|slot| storage.get_embedding_generation(slot).unwrap())
+        .into_iter()
+        .collect();
     drop(storage);
     let textless = format!(r#"window.YTD.like.part0 = [{{"like":{{"tweetId":"{id}"}}}}]"#);
     let (_delta, delta_path) = create_test_archive(None, Some(&textless), None, None, None);
@@ -3352,30 +3359,162 @@ fn partial_like_import_updates_retained_bookmark_search_and_vectors() {
     let bookmarks = storage.get_all_bookmarks(None).unwrap();
     assert_eq!(bookmarks.len(), 1);
     assert_eq!(bookmarks[0].tweet_id, id);
-    assert!(bookmarks[0].full_text.is_none());
     assert!(
+        bookmarks[0]
+            .full_text
+            .as_deref()
+            .unwrap()
+            .contains("bookmarkrevision")
+    );
+    assert_eq!(
         storage
             .search_bookmarks("bookmarkrevision", 10)
             .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        storage.search_likes("bookmarkrevision", 10).unwrap().len(),
+        1
+    );
+    for (slot, generation) in ["default", "fast", "quality"].into_iter().zip(generations) {
+        assert_eq!(storage.embedding_count_for_model(slot).unwrap(), 2);
+        assert_eq!(storage.get_embedding_generation(slot).unwrap(), generation);
+    }
+    for (kind, expected_id) in [("bookmark", bookmark_id.as_str()), ("like", id)] {
+        let found = command()
+            .args([
+                "search",
+                "bookmarkrevision",
+                "--mode",
+                "lexical",
+                "--types",
+                kind,
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        let hits = parse_search_results(&found);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, expected_id);
+    }
+}
+
+#[test]
+fn sparse_like_archives_preserve_search_indexes_and_vectors() {
+    let likes = r#"window.YTD.like.part0 = [{"like":{
+        "tweetId":"991", "fullText":"retainedneedle original archive text",
+        "expandedUrl":"https://x.com/example/status/991"
+    }}]"#;
+    let (_archive, path) = create_test_archive(None, Some(likes), None, None, None);
+    fs::write(
+        path.join("data/bookmark.js"),
+        r#"window.YTD.bookmark.part0 = [{"bookmark":{"tweetId":"991"}}]"#,
+    )
+    .unwrap();
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let fallback = output.path().join("absent-index");
+    let command = || xf_cmd_with_isolated_models(&db, &index);
+    command()
+        .args([
+            "index",
+            "--only",
+            "like,bookmark",
+            "--sync-embeddings",
+            "--model",
+            "hash-fnv1a-384",
+        ])
+        .arg(&path)
+        .assert()
+        .success();
+    let storage = Storage::open(&db).unwrap();
+    let generation = storage.get_embedding_generation("default").unwrap();
+    let vectors = storage.load_all_embeddings().unwrap();
+    assert_eq!(vectors.len(), 2);
+    drop(storage);
+
+    for sparse in [
+        r#"window.YTD.like.part0 = [{"like":{"tweetId":"991"}}]"#,
+        r#"window.YTD.like.part0 = [{"like":{"tweetId":"991","fullText":"","expandedUrl":""}}]"#,
+    ] {
+        let (_delta, delta_path) = create_test_archive(None, Some(sparse), None, None, None);
+        command()
+            .args(["index", "--only", "like", "--no-embeddings"])
+            .arg(delta_path)
+            .assert()
+            .success();
+        let storage = Storage::open(&db).unwrap();
+        assert_eq!(
+            storage.get_embedding_generation("default").unwrap(),
+            generation
+        );
+        assert_eq!(storage.load_all_embeddings().unwrap(), vectors);
+        assert!(
+            VectorIndex::load_current_named(
+                &index,
+                &storage,
+                xf::vector::VECTOR_INDEX_FILENAME,
+                "default",
+            )
+            .unwrap()
+            .is_some()
+        );
+        let stored = storage.get_all_likes(None).unwrap();
+        assert_eq!(
+            stored[0].expanded_url.as_deref(),
+            Some("https://x.com/example/status/991")
+        );
+        for search_index in [&index, &fallback] {
+            for mode in ["lexical", "semantic", "hybrid"] {
+                let found = xf_cmd_with_isolated_models(&db, search_index)
+                    .args([
+                        "search",
+                        "retainedneedle",
+                        "--mode",
+                        mode,
+                        "--types",
+                        "like,bookmark",
+                        "--no-daemon",
+                        "--format",
+                        "json",
+                    ])
+                    .output()
+                    .unwrap();
+                let mut hits = parse_search_results(&found);
+                hits.sort_by(|a, b| a.id.cmp(&b.id));
+                assert_eq!(
+                    hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+                    ["991", "bm_991"]
+                );
+                assert!(
+                    hits.iter()
+                        .all(|hit| hit.text == "retainedneedle original archive text")
+                );
+            }
+        }
+    }
+
+    // An explicit full rebuild still uses only the newly supplied archive.
+    let sparse = r#"window.YTD.like.part0 = [{"like":{"tweetId":"991"}}]"#;
+    let (_delta, delta_path) = create_test_archive(None, Some(sparse), None, None, None);
+    command()
+        .args(["index", "--force", "--only", "like", "--no-embeddings"])
+        .arg(delta_path)
+        .assert()
+        .success();
+    let storage = Storage::open(&db).unwrap();
+    assert!(storage.get_all_likes(None).unwrap()[0].full_text.is_none());
+    assert!(storage.get_all_bookmarks(None).unwrap().is_empty());
+    assert_eq!(storage.embedding_count().unwrap(), 0);
+    assert!(
+        storage
+            .search_likes("retainedneedle", 10)
+            .unwrap()
             .is_empty()
     );
-    for slot in ["default", "fast", "quality"] {
-        assert_eq!(storage.embedding_count_for_model(slot).unwrap(), 0);
-    }
-    let found = command()
-        .args([
-            "search",
-            "bookmarkrevision",
-            "--mode",
-            "lexical",
-            "--types",
-            "bookmark",
-            "--format",
-            "json",
-        ])
-        .output()
-        .unwrap();
-    assert!(parse_search_results(&found).is_empty());
 }
 
 // XDG_CONFIG_HOME isolates the persisted score threshold for this CLI run.
@@ -3863,12 +4002,13 @@ fn test_index_content_updates_invalidate_semantic_results_until_rebuilt() {
         "created_at": "Wed Jan 08 12:00:00 +0000 2025",
         "full_text": "correctedmarker is the replacement content"
     }}]"#;
-    let textless_likes = r#"window.YTD.like.part0 = [{"like": {
+    let changed_likes = r#"window.YTD.like.part0 = [{"like": {
         "tweetId": "9876543210987654321",
+        "fullText": "revisedlikemarker is the replacement like content",
         "expandedUrl": "https://example.com/article"
     }}]"#;
     let (_delta, delta_path) =
-        create_test_archive(Some(changed_tweets), Some(textless_likes), None, None, None);
+        create_test_archive(Some(changed_tweets), Some(changed_likes), None, None, None);
     xf_cmd_with_isolated_models(&db_path, &index_path)
         .arg("index")
         .arg(&delta_path)
@@ -3930,13 +4070,14 @@ fn test_index_content_updates_invalidate_semantic_results_until_rebuilt() {
         .success();
 
     let rebuilt = search("semantic", "correctedmarker");
-    assert_eq!(rebuilt.len(), 4);
+    assert_eq!(rebuilt.len(), 5);
     assert_eq!(rebuilt[0].id, "1234567890123456789");
     assert!(
         rebuilt
             .iter()
-            .all(|result| result.id != "9876543210987654321"),
-        "Incremental embedding regeneration must not resurrect textless likes"
+            .any(|result| result.id == "9876543210987654321"
+                && result.text == "revisedlikemarker is the replacement like content"),
+        "Incremental embedding regeneration must use the new nonempty like text"
     );
     test_log!(
         "Content update invalidated old vectors, retained unchanged documents, and rebuilt current content"

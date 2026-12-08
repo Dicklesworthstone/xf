@@ -507,6 +507,13 @@ When an existing database is paired with a missing or empty search index, `xf`
 restores every retained searchable record. `--only` and `--skip` still apply to
 the incoming archive records; previously indexed types remain searchable.
 
+Incremental imports also preserve a like's previously archived text and URL
+when a later export contains only its ID or empty fields. A new nonempty body
+or URL replaces that field. This keeps recovered likes and dependent bookmarks
+searchable across partial exports; real text revisions still invalidate their
+old embeddings. `--force` starts a new archive and does not recover values from
+the cleared database.
+
 ```bash
 xf index ~/Downloads/x-archive
 

@@ -2021,12 +2021,36 @@ impl Storage {
         Ok(count)
     }
 
-    /// Store likes in a transaction.
+    /// Replace likes in a transaction, including explicitly missing or empty fields.
     ///
     /// # Errors
     ///
     /// Returns an error if any like insert fails.
     pub fn store_likes(&mut self, likes: &[Like]) -> Result<usize> {
+        self.store_like_records(likes, false, |_, _| {})
+    }
+
+    /// Merge archived likes, retaining known text and URLs omitted by a later export.
+    /// Nonempty incoming fields remain authoritative. Recovered records are returned
+    /// to the caller only after the write succeeds, so lexical indexing uses the
+    /// same content as SQLite and embedding invalidation.
+    pub fn store_like_archive(&mut self, likes: &mut [Like]) -> Result<usize> {
+        let mut recovered = Vec::new();
+        let count = self.store_like_records(likes, true, |index, like| {
+            recovered.push((index, like));
+        })?;
+        for (index, like) in recovered {
+            likes[index] = like;
+        }
+        Ok(count)
+    }
+
+    fn store_like_records(
+        &mut self,
+        likes: &[Like],
+        preserve_archive_fields: bool,
+        mut on_recovered: impl FnMut(usize, Like),
+    ) -> Result<usize> {
         let tx = self.conn.savepoint()?;
         let mut count = 0;
         let mut inputs_changed = false;
@@ -2057,11 +2081,45 @@ impl Storage {
                 "SELECT coalesce((SELECT full_text FROM likes WHERE tweet_id = ?1), '')
                         != coalesce(?2, '')",
             )?;
+            let mut previous_stmt = preserve_archive_fields
+                .then(|| {
+                    tx.prepare(
+                        "SELECT tweet_id, full_text, expanded_url FROM likes WHERE tweet_id = ?",
+                    )
+                })
+                .transpose()?;
             let mut invalidate = tx.prepare(
                 "DELETE FROM embeddings WHERE doc_id = ?1 AND doc_type = 'like' RETURNING model_id",
             )?;
 
-            for like in likes {
+            for (index, incoming) in likes.iter().enumerate() {
+                let recovered = if let Some(previous_stmt) = &mut previous_stmt
+                    && (incoming.full_text.as_deref().is_none_or(str::is_empty)
+                        || incoming.expanded_url.as_deref().is_none_or(str::is_empty))
+                {
+                    previous_stmt
+                        .query_row([&incoming.tweet_id], Like::read)
+                        .optional()?
+                        .and_then(|previous| {
+                            let mut like = incoming.clone();
+                            let mut changed = false;
+                            for (field, stored) in [
+                                (&mut like.full_text, previous.full_text),
+                                (&mut like.expanded_url, previous.expanded_url),
+                            ] {
+                                if field.as_deref().is_none_or(str::is_empty)
+                                    && stored.as_deref().is_some_and(|value| !value.is_empty())
+                                {
+                                    *field = stored;
+                                    changed = true;
+                                }
+                            }
+                            changed.then_some(like)
+                        })
+                } else {
+                    None
+                };
+                let like = recovered.as_ref().unwrap_or(incoming);
                 let text = like.full_text.as_deref().unwrap_or_default();
                 let changed: bool = changed_text.query_row(params![like.tweet_id, text], |r| r.get(0))?;
                 inputs_changed |= changed;
@@ -2077,6 +2135,9 @@ impl Storage {
                     if !text.is_empty() {
                         fts_stmt.execute(params![&like.tweet_id, text])?;
                     }
+                }
+                if let Some(like) = recovered {
+                    on_recovered(index, like);
                 }
                 count += 1;
             }
@@ -6222,6 +6283,133 @@ mod tests {
 
         let results = storage.search_likes("rust", 10).unwrap();
         assert_eq!(results.len(), 0);
+    }
+
+    #[test]
+    fn like_archive_retains_sparse_fields_and_vector_generations() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let original = create_test_like("saved", Some("retainedneedle"));
+        storage.store_likes(std::slice::from_ref(&original))?;
+        let slots = ["default", "fast", "quality"];
+        for slot in slots {
+            storage.store_embedding_with_model("saved", "like", &[1.0, 0.0], None, slot)?;
+        }
+        let generations = slots
+            .iter()
+            .map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<Vec<_>>>()?;
+
+        // Missing and empty archive fields both mean that this export lacks
+        // the value; neither is affirmative evidence to discard older text.
+        for sparse in [None, Some("")] {
+            let mut incoming = [Like {
+                tweet_id: original.tweet_id.clone(),
+                full_text: sparse.map(str::to_owned),
+                expanded_url: sparse.map(str::to_owned),
+            }];
+            assert_eq!(storage.store_like_archive(&mut incoming)?, 1);
+            assert_eq!(incoming[0].full_text, original.full_text);
+            assert_eq!(incoming[0].expanded_url, original.expanded_url);
+            let found = storage.search_likes("retainedneedle", 10)?;
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].expanded_url, original.expanded_url);
+            for (slot, generation) in slots.iter().zip(&generations) {
+                assert_eq!(storage.embedding_count_for_model(slot)?, 1);
+                assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+            }
+        }
+
+        let mut unavailable = [Like {
+            tweet_id: "never-observed".into(),
+            full_text: None,
+            expanded_url: None,
+        }];
+        storage.store_like_archive(&mut unavailable)?;
+        assert!(unavailable[0].full_text.is_none());
+        assert!(unavailable[0].expanded_url.is_none());
+        assert_eq!(storage.store_like_archive(&mut [])?, 0);
+        assert_eq!(storage.get_all_likes(None)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn like_archive_replaces_nonempty_fields_and_only_invalidates_changed_text() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        storage.store_likes(&[create_test_like("shared", Some("originalneedle"))])?;
+        storage.store_tweets(&[create_test_tweet("shared", "independent tweet")])?;
+        let slots = ["default", "fast", "quality"];
+        for slot in slots {
+            for kind in ["like", "tweet"] {
+                storage.store_embedding_with_model("shared", kind, &[1.0, 0.0], None, slot)?;
+            }
+        }
+        let generations = slots
+            .iter()
+            .map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<Vec<_>>>()?;
+        let mut incoming = [Like {
+            tweet_id: "shared".into(),
+            full_text: None,
+            expanded_url: Some("https://x.com/example/status/shared".into()),
+        }];
+        storage.store_like_archive(&mut incoming)?;
+        assert_eq!(incoming[0].full_text.as_deref(), Some("originalneedle"));
+        for (slot, generation) in slots.iter().zip(&generations) {
+            assert_eq!(storage.embedding_count_for_model(slot)?, 2);
+            assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+        }
+
+        incoming[0].full_text = Some("replacementneedle".into());
+        incoming[0].expanded_url = None;
+        storage.store_like_archive(&mut incoming)?;
+        assert_eq!(
+            incoming[0].expanded_url.as_deref(),
+            Some("https://x.com/example/status/shared")
+        );
+        assert!(storage.search_likes("originalneedle", 10)?.is_empty());
+        assert_eq!(storage.search_likes("replacementneedle", 10)?.len(), 1);
+        for (slot, generation) in slots.iter().zip(&generations) {
+            let vectors = storage.load_all_embeddings_filtered(Some(slot))?;
+            assert_eq!(vectors.len(), 1);
+            assert_eq!(vectors[0].0, "shared");
+            assert_eq!(vectors[0].1, "tweet");
+            assert_ne!(&storage.get_embedding_generation(slot)?, generation);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_like_archive_write_preserves_inputs_records_and_vectors() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        storage.store_likes(&[create_test_like("saved", Some("retainedneedle"))])?;
+        storage.store_embedding("saved", "like", &[1.0, 0.0], None)?;
+        let vector_generation = storage.get_embedding_generation("default")?;
+        let lexical_generation = storage.lexical_generation()?;
+        storage.connection().execute_batch(
+            "CREATE TRIGGER reject_like BEFORE INSERT ON likes
+             WHEN NEW.tweet_id = 'rejected'
+             BEGIN SELECT RAISE(ABORT, 'test like write failure'); END;",
+        )?;
+        let mut incoming = [
+            Like {
+                tweet_id: "saved".into(),
+                full_text: Some("replacementneedle".into()),
+                expanded_url: None,
+            },
+            create_test_like("rejected", Some("blockedneedle")),
+        ];
+        assert!(storage.store_like_archive(&mut incoming).is_err());
+        assert!(incoming[0].expanded_url.is_none());
+        assert_eq!(storage.get_all_likes(None)?.len(), 1);
+        assert_eq!(storage.search_likes("retainedneedle", 10)?.len(), 1);
+        assert!(storage.search_likes("replacementneedle", 10)?.is_empty());
+        assert_eq!(storage.embedding_count_for_model("default")?, 1);
+        assert_eq!(
+            storage.get_embedding_generation("default")?,
+            vector_generation
+        );
+        assert_eq!(storage.lexical_generation()?, lexical_generation);
+        Ok(())
     }
 
     #[test]

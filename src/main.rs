@@ -1590,9 +1590,9 @@ fn index_archive(
                     output,
                 );
             }
-            Collection::Likes(likes) => {
+            Collection::Likes(mut likes) => {
                 pb.set_message("likes");
-                storage.store_likes(&likes)?;
+                storage.store_like_archive(&mut likes)?;
                 if !rebuild_lexical_index {
                     search_engine.index_likes(&mut writer, &likes)?;
                 }
