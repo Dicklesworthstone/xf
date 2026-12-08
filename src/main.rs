@@ -661,7 +661,7 @@ fn cmd_import(cli: &Cli, args: &cli::ImportArgs, output: &Output) -> Result<()> 
     let mut archive = zip::ZipArchive::new(reader)
         .with_context(|| format!("Failed to read zip file '{}'", args.zip_file.display()))?;
 
-    let archive_data = zip_data_directory(&archive, &args.zip_file)?;
+    let (archive_data, _) = zip_data_directory(&archive, &args.zip_file)?;
     let root = archive_data.parent().context("Missing archive root")?;
     let parent = output_dir
         .parent()
@@ -1077,28 +1077,42 @@ fn generate_embeddings_sync(
     Ok(())
 }
 
-/// The unique manifest locates the archive root, including in wrapped exports.
-fn zip_data_directory(zip: &zip::ZipArchive<BufReader<File>>, zip_path: &Path) -> Result<PathBuf> {
-    let mut data_dir = None;
+/// Locate the account's data directory, including exports wrapped in a folder.
+/// Modern archives identify it with a manifest, older ones with user_details.js.
+fn zip_data_directory(
+    zip: &zip::ZipArchive<BufReader<File>>,
+    zip_path: &Path,
+) -> Result<(PathBuf, bool)> {
+    let mut modern = None;
+    let mut grailbird = None;
     for i in 0..zip.len() {
         let entry = zip.by_index_data(i)?;
         if entry.name()?.split(['/', '\\']).any(|part| part == "..") {
             anyhow::bail!("Parent directory components are not allowed in archive paths");
         }
-        let Some(path) = entry.enclosed_name() else {
-            continue;
+        let Some(path) = entry.enclosed_name() else { continue };
+        if !entry.is_file() { continue }
+        let marker = if path.ends_with("data/manifest.js") {
+            path.parent().map(|dir| (&mut modern, dir))
+        } else if path.ends_with("data/js/user_details.js") {
+            path.parent().and_then(Path::parent).map(|dir| (&mut grailbird, dir))
+        } else {
+            None
         };
-        let Some(parent) = path.parent() else {
-            continue;
-        };
-        if entry.is_file()
-            && path.ends_with("data/manifest.js")
-            && data_dir.replace(parent.to_owned()).is_some()
-        {
-            anyhow::bail!("Multiple archive manifests in '{}'", zip_path.display());
+        if let Some((slot, dir)) = marker && slot.replace(dir.to_owned()).is_some() {
+            anyhow::bail!("Multiple archive manifests or account roots in '{}'", zip_path.display());
         }
     }
-    data_dir.with_context(|| format!("Missing data/manifest.js in '{}'", zip_path.display()))
+    match (modern, grailbird) {
+        (Some(dir), Some(legacy)) if dir != legacy => {
+            anyhow::bail!("Multiple archive manifests or account roots in '{}'", zip_path.display())
+        }
+        (Some(dir), _) => Ok((dir, false)),
+        (None, Some(dir)) => Ok((dir, true)),
+        (None, None) => anyhow::bail!(
+            "Missing data/manifest.js or data/js/user_details.js in '{}'", zip_path.display()
+        ),
+    }
 }
 
 /// Stage the parser's JS inputs in a private directory for this invocation.
@@ -1110,7 +1124,7 @@ fn unpack_index_data(
         .with_context(|| format!("Failed to open ZIP '{}'", zip_path.display()))?;
     let mut zip = zip::ZipArchive::new(BufReader::new(file))
         .with_context(|| format!("Failed to read ZIP '{}'", zip_path.display()))?;
-    let data_dir = zip_data_directory(&zip, zip_path)?;
+    let (data_dir, grailbird) = zip_data_directory(&zip, zip_path)?;
     let staging = tempfile::Builder::new().prefix("xf-index-").tempdir()?;
     let dest = staging.path().join("data");
     fs::create_dir(&dest)?;
@@ -1123,15 +1137,21 @@ fn unpack_index_data(
         if !entry.is_file() {
             continue;
         }
-        if index_tweet_media && let Ok(relative) = path.strip_prefix(&data_dir) {
+        let Ok(relative) = path.strip_prefix(&data_dir) else { continue };
+        if index_tweet_media {
             media_files.register(relative);
         }
-        if path.parent() == Some(data_dir.as_path())
-            && path.extension().is_some_and(|ext| ext == "js")
-        {
-            let filename = path.file_name().context("Missing archive filename")?;
+        let selected = if grailbird {
+            xf::parser::is_grailbird_data_file(relative)
+        } else {
+            path.parent() == Some(data_dir.as_path())
+                && path.extension().is_some_and(|ext| ext == "js")
+        };
+        if selected {
+            let staged = dest.join(relative);
+            fs::create_dir_all(staged.parent().context("Missing archive directory")?)?;
             let mut entry = zip.by_index(i)?;
-            let mut output = File::create_new(dest.join(filename))?;
+            let mut output = File::create_new(staged)?;
             io::copy(&mut entry, &mut output)
                 .with_context(|| format!("Failed to extract '{}'", path.display()))?;
         }

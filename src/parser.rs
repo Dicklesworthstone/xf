@@ -3,6 +3,9 @@
 //! Handles parsing the JavaScript-wrapped JSON format used in X data exports.
 //! Files are formatted as: `window.YTD.<datatype>.part0 = [...]`
 
+mod grailbird;
+pub use grailbird::is_grailbird_data_file;
+
 use crate::model::{
     Account, ArchiveInfo, Block, Bookmark, DirectMessage, DmArchive, DmConversation,
     DmGroupDetails, Follower, Following, GrokMessage, Like, Mute, NoteTweet, Profile, Tweet, TweetArchive,
@@ -43,6 +46,7 @@ pub struct ArchiveParser {
     archive_path: std::path::PathBuf,
     zip_media: Option<TweetMediaFiles>,
     manifest: std::sync::OnceLock<Value>,
+    grailbird: std::sync::OnceLock<Option<grailbird::Grailbird>>,
 }
 
 const TWEET_MEDIA_DIRS: &[&str] = &[
@@ -162,6 +166,7 @@ impl ArchiveParser {
             archive_path: archive_path.as_ref().to_path_buf(),
             zip_media: None,
             manifest: std::sync::OnceLock::new(),
+            grailbird: std::sync::OnceLock::new(),
         }
     }
 
@@ -230,6 +235,14 @@ impl ArchiveParser {
             .map(|dt| dt.with_timezone(&Utc))
     }
 
+    fn grailbird(&self) -> Result<Option<&grailbird::Grailbird>> {
+        if let Some(archive) = self.grailbird.get() {
+            return Ok(archive.as_ref());
+        }
+        let archive = grailbird::Grailbird::read(self)?;
+        Ok(self.grailbird.get_or_init(|| archive).as_ref())
+    }
+
     /// Use one manifest snapshot for account identity and declared input files.
     fn manifest_data(&self) -> Result<&Value> {
         if let Some(data) = self.manifest.get() {
@@ -246,6 +259,9 @@ impl ArchiveParser {
     ///
     /// Returns an error if the manifest file cannot be read or parsed.
     pub fn parse_manifest(&self) -> Result<ArchiveInfo> {
+        if let Some(archive) = self.grailbird()? {
+            return Ok(archive.info.clone());
+        }
         let data = self.manifest_data()?;
         let user_info = &data["userInfo"];
         let archive_info = &data["archiveInfo"];
@@ -547,19 +563,30 @@ impl ArchiveParser {
 
     /// Retain overlapping records so archive diagnostics can detect duplicate IDs.
     pub(crate) fn parse_tweet_records(&self) -> Result<Vec<Tweet>> {
+        let legacy = self.grailbird()?.is_some();
         self.parse_records(TWEET_STEMS, |item| {
-            let tweet = item
-                .get("tweet")
-                .or_else(|| item.get("communityTweet"))
-                .filter(|value| value.is_object())
-                .context("Expected a tweet or communityTweet object")?;
+            let tweet = if legacy {
+                item
+            } else {
+                item.get("tweet")
+                    .or_else(|| item.get("communityTweet"))
+                    .filter(|value| value.is_object())
+                    .context("Expected a tweet or communityTweet object")?
+            };
+            let id = Self::status_id(tweet, "id_str", "id")
+                .filter(|id| !id.trim().is_empty())
+                .context("Missing or invalid tweet identifier in 'id_str' or 'id'")?;
+            let timestamp = Self::required_string(tweet, "created_at")?;
+            let created_at = if legacy {
+                grailbird::parse_date(timestamp)
+            } else {
+                Self::parse_x_date(timestamp)
+            }.context("Invalid X timestamp in 'created_at'")?;
+            let text_field = if legacy && tweet.get("full_text").is_none() { "text" } else { "full_text" };
             Ok(Tweet {
-                id: Self::status_id(tweet, "id_str", "id")
-                    .filter(|id| !id.trim().is_empty())
-                    .context("Missing or invalid tweet identifier in 'id_str' or 'id'")?,
-                created_at: Self::parse_x_date(Self::required_string(tweet, "created_at")?)
-                    .context("Invalid X timestamp in 'created_at'")?,
-                full_text: Self::required_string(tweet, "full_text")?.to_string(),
+                id,
+                created_at,
+                full_text: Self::required_string(tweet, text_field)?.to_string(),
                 source: tweet["source"].as_str().map(|s| {
                     // Extract text from HTML anchor tag
                     s.split('>')
@@ -584,7 +611,8 @@ impl ArchiveParser {
                 in_reply_to_screen_name: tweet["in_reply_to_screen_name"]
                     .as_str()
                     .map(String::from),
-                is_retweet: tweet["retweeted"].as_bool().unwrap_or(false),
+                is_retweet: tweet["retweeted"].as_bool().unwrap_or(false)
+                    || (legacy && tweet["retweeted_status"].is_object()),
                 hashtags: Self::parse_hashtags(&tweet["entities"]["hashtags"]),
                 user_mentions: Self::parse_user_mentions(&tweet["entities"]["user_mentions"]),
                 urls: Self::parse_urls(&tweet["entities"]["urls"]),
@@ -1060,6 +1088,9 @@ impl ArchiveParser {
     ///
     /// Returns an error if the account file cannot be read or parsed.
     pub fn parse_account(&self) -> Result<Option<Account>> {
+        if let Some(archive) = self.grailbird()? {
+            return Ok(Some(archive.account.clone()));
+        }
         info!("Parsing account.js...");
         let data = self.read_data_file("account.js")?;
 
@@ -1084,6 +1115,9 @@ impl ArchiveParser {
     ///
     /// Returns an error if the profile file cannot be read or parsed.
     pub fn parse_profile(&self) -> Result<Option<Profile>> {
+        if let Some(archive) = self.grailbird()? {
+            return Ok(Some(archive.profile.clone()));
+        }
         info!("Parsing profile.js...");
         let data = self.read_data_file("profile.js")?;
 
@@ -1208,6 +1242,13 @@ impl ArchiveParser {
 
     /// Match only data parts so similarly named media and header files stay out.
     fn data_parts(&self, stems: &[&str]) -> Result<Vec<PathBuf>> {
+        if let Some(archive) = self.grailbird()? {
+            return Ok(if stems == TWEET_STEMS {
+                archive.months.keys().cloned().collect()
+            } else {
+                Vec::new()
+            });
+        }
         let dir = self.archive_path.join("data");
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => Some(entries),
@@ -1330,8 +1371,15 @@ impl ArchiveParser {
             let file = std::fs::File::open(&path)
                 .with_context(|| format!("Failed to open {}", path.display()))?;
             let mut reader = BufReader::new(file);
-            read_part_batches(&mut reader, |offset, items| visit(&path, offset, items))
-                .with_context(|| format!("Failed to parse {}", path.display()))?;
+            let mut records = 0;
+            read_part_batches(&mut reader, |offset, items| {
+                records += items.len() as u64;
+                visit(&path, offset, items)
+            }).with_context(|| format!("Failed to parse {}", path.display()))?;
+            if let Some(expected) = self.grailbird()?.and_then(|archive| archive.months.get(&path)).copied().flatten() {
+                anyhow::ensure!(expected == records,
+                    "{} contains {records} records, tweet_index.js declares {expected}", path.display());
+            }
         }
         Ok(())
     }

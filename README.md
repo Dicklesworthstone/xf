@@ -293,6 +293,10 @@ X needs time to compile your archive:
    unzip twitter-2026-01-09-abc123.zip -d ~/x-archive
    ```
 
+### Earlier Twitter archives
+
+If your export contains `data/js/user_details.js` and monthly files such as `data/js/tweets/2012_03.js`, it uses Twitter’s original Grailbird format. `xf index old-archive.zip` and `xf index /path/to/extracted-archive` both import its account and tweets. The importer compares the monthly files with `data/js/tweet_index.js` before rebuilding the index.
+
 ### What's Inside the Archive
 
 Your extracted archive contains:
