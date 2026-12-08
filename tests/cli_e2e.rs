@@ -1367,6 +1367,116 @@ fn conversation_search_restricts_each_ranking_before_pagination() {
 }
 
 #[test]
+fn grok_chat_and_sender_search_restricts_all_modes_before_pagination() {
+    use xf::model::{DirectMessage, DmConversation, GrokMessage};
+
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    let chat = "chat_%'雪_under_score";
+    let role = "assistant_role";
+    let message = |chat: &str, sender: &str, nanos| GrokMessage {
+        chat_id: chat.into(), message: "needle".into(), sender: sender.into(),
+        created_at: chrono::DateTime::from_timestamp(1_700_000_000, nanos).unwrap(),
+        grok_mode: Some("fun".into()),
+    };
+    let selected = [message(chat, role, 1), message(chat, role, 2)];
+    let mut messages: Vec<_> = (0..130).map(|i| message("outside", "user", i)).collect();
+    messages.extend(selected.iter().cloned());
+    messages.extend([message(chat, "user", 1), message("chat_A'雪_under_score", role, 1)]);
+    let dm = DmConversation {
+        conversation_id: chat.into(),
+        messages: vec![DirectMessage {
+            id: selected[0].search_document_id(), conversation_id: chat.into(),
+            sender_id: role.into(), recipient_id: "recipient".into(), text: "needle".into(),
+            created_at: selected[0].created_at, urls: vec![], media_urls: vec![],
+        }],
+    };
+    let mut store = Storage::open(&db).unwrap();
+    store.store_grok_messages(&messages).unwrap();
+    store.store_dm_conversations(std::slice::from_ref(&dm)).unwrap();
+    {
+        let engine = SearchEngine::open(&index).unwrap();
+        let mut writer = engine.writer(15_000_000).unwrap();
+        engine.index_grok_messages(&mut writer, &messages).unwrap();
+        engine.index_dms(&mut writer, std::slice::from_ref(&dm)).unwrap();
+        engine.commit_for_storage(&mut writer, &store).unwrap();
+    }
+    let command = || xf_cmd_with_isolated_models(&db, &index);
+    for mode in ["lexical", "semantic", "hybrid", "two-tier"] {
+        let output = command().args([
+            "search", "needle", "--types", "grok", "--conversation", "missing",
+            "--mode", mode, "--daemon", "--format", "json",
+        ]).output().unwrap();
+        assert!(parse_search_results(&output).is_empty(), "{mode}");
+    }
+    let vector = HashEmbedder::default().embed("needle").unwrap();
+    let distant: Vec<_> = vector.iter().map(|value| -value).collect();
+    let mut vectors: Vec<_> = messages.iter().map(|message| {
+        let embedding = if message.chat_id == chat { &distant } else { &vector };
+        (message.search_document_id(), "grok".into(), embedding.clone(), None)
+    }).collect();
+    vectors.push((dm.messages[0].id.clone(), "dm".into(), vector, None));
+    for slot in ["default", "fast", "quality"] {
+        store.store_embeddings_batch_with_model(&vectors, slot).unwrap();
+        store.set_embedding_model(slot, "hash-fnv1a-384").unwrap();
+    }
+    store.set_primary_embedding_model_id("default").unwrap();
+    drop(store);
+    for sqlite_only in [false, true] {
+        if sqlite_only {
+            fs::rename(&index, dir.path().join("saved-index")).unwrap();
+        }
+        for mode in ["lexical", "semantic", "hybrid", "two-tier"] {
+            let mut ids = Vec::new();
+            for offset in ["0", "1"] {
+                let output = command().args([
+                    "search", "needle", "--types", "grok", "--conversation", chat,
+                    "--sender", role, "--mode", mode, "--limit", "1", "--offset", offset,
+                    "--no-daemon", "--format", "json", "--reranker", "hash-reranker",
+                ]).output().unwrap();
+                let rows = parse_search_results(&output);
+                assert_eq!(rows.len(), 1, "{mode} sqlite_only={sqlite_only} offset={offset}");
+                assert_eq!(rows[0].result_type, xf::SearchResultType::GrokMessage);
+                assert_eq!(rows[0].metadata["chat_id"], chat);
+                assert_eq!(rows[0].metadata["sender"], role);
+                ids.push(rows[0].id.clone());
+            }
+            ids.sort();
+            let mut expected: Vec<_> = selected.iter().map(GrokMessage::search_document_id).collect();
+            expected.sort();
+            assert_eq!(ids, expected, "{mode} sqlite_only={sqlite_only}");
+        }
+        let default_dm = command().args([
+            "search", "needle", "--conversation", chat, "--sender", role,
+            "--mode", "lexical", "--format", "json",
+        ]).output().unwrap();
+        let rows = parse_search_results(&default_dm);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].result_type, xf::SearchResultType::DirectMessage);
+        let context = command().args([
+            "search", "needle", "--types", "grok", "--conversation", chat,
+            "--sender", role, "--context", "--mode", "lexical", "--sort", "date",
+            "--limit", "1", "--format", "json",
+        ]).output().unwrap();
+        assert!(context.status.success(), "{}", String::from_utf8_lossy(&context.stderr));
+        let rooms: Vec<Value> = serde_json::from_slice(&context.stdout).unwrap();
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0]["chat_id"], chat);
+        let transcript = rooms[0]["messages"].as_array().unwrap();
+        assert_eq!(transcript.len(), 3);
+        assert_eq!(transcript.iter().filter(|row| row["is_match"] == true).count(), 1);
+        assert!(transcript.iter().any(|row| row["sender"] == "user" && row["is_match"] == false));
+    }
+    for types in ["dm,grok", "all", "tweet"] {
+        command().args(["search", "needle", "--types", types, "--conversation", chat])
+            .assert().failure().stderr(predicate::str::contains("only supports --types dm or --types grok"));
+    }
+    command().args(["search", "needle", "--types", "grok", "--participant", role])
+        .assert().failure().stderr(predicate::str::contains("--participant only supports --types dm"));
+}
+
+#[test]
 fn test_search_basic_query() {
     test_log!("Starting test_search_basic_query");
     let start = Instant::now();

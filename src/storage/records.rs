@@ -1,6 +1,6 @@
 //! Typed cursors for scanning archived records without collecting an entire table.
 
-use super::{DmSearchScope, FtsQuery, Storage, parse_rfc3339_opt, parse_rfc3339_or_epoch};
+use super::{FtsQuery, MessageSearchScope, Storage, parse_rfc3339_opt, parse_rfc3339_or_epoch};
 use crate::model::{
     Block, Bookmark, DirectMessage, DmConversationSummary, DmGroupDetails, Follower, Following,
     GrokMessage, Like, Mute, Tweet,
@@ -22,7 +22,7 @@ impl Storage {
     /// Read the complete SQLite lexical ranking using only IDs and timestamps.
     /// The query grammar and per-collection rank scores match `search_fts`;
     /// document bodies are fetched only after fusion chooses eligible winners.
-    /// Exact DM membership is applied before assigning collection ranks.
+    /// Exact DM or Grok membership is applied before assigning collection ranks.
     ///
     /// # Errors
     ///
@@ -32,7 +32,7 @@ impl Storage {
         &self,
         query: &str,
         doc_types: Option<&[DocType]>,
-        scope: Option<&DmSearchScope<'_>>,
+        scope: Option<&MessageSearchScope<'_>>,
     ) -> Result<Vec<RankedDocument>> {
         use tantivy::query_grammar::{UserInputAst, UserInputLeaf};
 
@@ -64,7 +64,7 @@ impl Storage {
         let mut ranked = Vec::new();
         for (kind, query) in queries {
             if doc_types.is_some_and(|types| !types.contains(&kind))
-                || (scope.is_some() && kind != DocType::DirectMessage)
+                || scope.is_some_and(|scope| kind != scope.doc_type)
                 || matches!(query, FtsQuery::Empty)
             {
                 continue;
@@ -162,16 +162,17 @@ impl Storage {
                     Some(expression),
                 ),
             };
-            let dm_predicate = if kind == DocType::DirectMessage {
-                "AND (?2 IS NULL OR d.conversation_id = ?2)
+            let message_predicate = match kind {
+                DocType::DirectMessage => "AND (?2 IS NULL OR d.conversation_id = ?2)
                  AND (?3 IS NULL OR d.sender_id = ?3)
-                 AND (?4 IS NULL OR d.conversation_id IN (SELECT value FROM json_each(?4)))"
-            } else {
-                ""
+                 AND (?4 IS NULL OR d.conversation_id IN (SELECT value FROM json_each(?4)))",
+                DocType::GrokMessage => "AND (?2 IS NULL OR d.chat_id = ?2)
+                 AND (?3 IS NULL OR d.sender = ?3)",
+                _ => "",
             };
             let sql = format!(
                 "SELECT {identity}, {date}, {sender} FROM {table} d {join}
-                 WHERE {eligible} AND {predicate} {dm_predicate} ORDER BY {order}"
+                 WHERE {eligible} AND {predicate} {message_predicate} ORDER BY {order}"
             );
             let mut statement = self.conn.prepare_cached(&sql)?;
             let mut rows = if kind == DocType::DirectMessage {
@@ -180,6 +181,12 @@ impl Storage {
                     scope.and_then(|scope| scope.conversation_id),
                     scope.and_then(|scope| scope.sender_id),
                     scope.and_then(|scope| scope.participant_rooms.as_deref()),
+                ])?
+            } else if kind == DocType::GrokMessage {
+                statement.query(rusqlite::params![
+                    expression,
+                    scope.and_then(|scope| scope.conversation_id),
+                    scope.and_then(|scope| scope.sender_id),
                 ])?
             } else {
                 statement.query([expression])?
@@ -490,6 +497,59 @@ mod tests {
             created_at: chrono::DateTime::from_timestamp(1_700_000_000, nanos).unwrap(),
             grok_mode: None,
         }
+    }
+
+    #[test]
+    fn grok_search_scopes_preserve_exact_identity_before_fts_ranking_and_limits() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let chat = "chat_%'雪_under_score";
+        let sender = "assistant_role";
+        let selected = [
+            grok_message(chat, "needle first", sender, 1),
+            grok_message(chat, "needle second", sender, 2),
+            grok_message(chat, "needle omit", sender, 3),
+        ];
+        let mut messages: Vec<_> = (0..130)
+            .map(|i| grok_message("outside", "needle", "user", i))
+            .collect();
+        messages.extend(selected.iter().cloned());
+        messages.extend([
+            grok_message(chat, "needle other role", "user", 1),
+            grok_message(chat, "needle case differs", "Assistant_role", 1),
+            grok_message("chat_A'雪_under_score", "needle other chat", sender, 1),
+        ]);
+        storage.store_grok_messages(&messages)?;
+        let scope = storage.grok_search_scope(Some(chat), Some(sender))?.unwrap();
+        assert_eq!(scope.doc_type(), DocType::GrokMessage);
+        assert_eq!(
+            *scope.message_ids,
+            selected.iter().map(GrokMessage::search_document_id).collect()
+        );
+        for (query, count) in [("needle", 3), ("type:grok", 3), ("* NOT omit", 2), ("type:dm", 0)] {
+            let all = scope.search_fts(&storage, query, usize::MAX)?;
+            let ranked = storage.search_fts_ranked(query, None, Some(&scope))?;
+            assert_eq!(all.len(), count, "{query}");
+            assert_eq!(ranked.len(), count, "{query}");
+            assert!(all.iter().all(|row| scope.message_ids.contains(&row.id)
+                && row.metadata["chat_id"] == chat && row.metadata["sender"] == sender));
+            assert_eq!(
+                ranked.iter().map(|row| (&row.id, row.score)).collect::<Vec<_>>(),
+                all.iter().map(|row| (&row.id, row.score)).collect::<Vec<_>>(),
+                "{query}"
+            );
+            let page = scope.search_fts(&storage, query, 1)?;
+            assert_eq!(page.len(), count.min(1), "{query}");
+            assert!(page.iter().all(|row| scope.message_ids.contains(&row.id)));
+        }
+        assert_eq!(storage.grok_search_scope(Some(chat), None)?.unwrap().message_ids.len(), 5);
+        assert_eq!(storage.grok_search_scope(None, Some(sender))?.unwrap().message_ids.len(), 4);
+        assert!(storage.grok_search_scope(None, None)?.is_none());
+        let empty = storage.grok_search_scope(Some("missing"), Some(sender))?.unwrap();
+        assert!(empty.message_ids.is_empty());
+        assert!(empty.search_fts(&storage, "needle", 1)?.is_empty());
+        assert!(storage.search_fts_ranked("needle", None, Some(&empty))?.is_empty());
+        assert!(scope.search_fts(&storage, "needle", 0)?.is_empty());
+        Ok(())
     }
 
     #[test]

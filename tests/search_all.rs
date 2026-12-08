@@ -250,6 +250,7 @@ fn searches_independent_archives_and_paginates_before_context_hydration() {
 
 #[test]
 fn grok_context_expands_only_the_selected_hits_in_their_own_archives() {
+    use xf::embedder::Embedder;
     use xf::model::GrokMessage;
 
     let dir = tempdir().unwrap();
@@ -270,6 +271,15 @@ fn grok_context_expands_only_the_selected_hits_in_their_own_archives() {
             grok_mode: Some("fun".into()),
         }).collect();
         store.store_grok_messages(&messages).unwrap();
+        let vector = xf::hash_embedder::HashEmbedder::default().embed("needle").unwrap();
+        let vectors: Vec<_> = messages.iter().map(|message| {
+            (message.search_document_id(), "grok".into(), vector.clone(), None)
+        }).collect();
+        for slot in ["default", "fast", "quality"] {
+            store.store_embeddings_batch_with_model(&vectors, slot).unwrap();
+            store.set_embedding_model(slot, "hash-fnv1a-384").unwrap();
+        }
+        store.set_primary_embedding_model_id("default").unwrap();
         if account == "one" {
             let engine = xf::SearchEngine::open(&index).unwrap();
             let mut writer = engine.writer(50_000_000).unwrap();
@@ -310,6 +320,32 @@ fn grok_context_expands_only_the_selected_hits_in_their_own_archives() {
         }
         assert_eq!(messages[0]["created_at"], "2026-01-01T00:00:00.100Z");
     }
+
+    // A source with other Grok chats needs no vectors for this exact empty scope.
+    let unrelated_db = dir.path().join("unrelated.db");
+    let unrelated_index = dir.path().join("unrelated-index");
+    Storage::open(&unrelated_db).unwrap().store_grok_messages(&[GrokMessage {
+        chat_id: "other-chat".into(), message: "needle".into(), sender: "user".into(),
+        created_at: "2026-01-01T00:00:00.100Z".parse().unwrap(), grok_mode: None,
+    }]).unwrap();
+    for mode in ["lexical", "semantic", "hybrid", "two-tier"] {
+        let result = cargo_bin_cmd!("xf")
+            .env("XDG_CONFIG_HOME", dir.path())
+            .args(["search-all", "needle", "--source"]).arg(&one.0).arg(&one.1)
+            .arg("--source").arg(&two.0).arg(&two.1)
+            .arg("--source").arg(&unrelated_db).arg(&unrelated_index)
+            .args(["--types", "grok", "--conversation", "chat_shared", "--sender", "user",
+                "--mode", mode, "--no-daemon", "--sort", "date", "--offset", "1",
+                "--limit", "1", "--format", "json"])
+            .assert().success();
+        let rows: Vec<Value> = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(rows.len(), 1, "{mode}");
+        assert_eq!(rows[0]["metadata"]["chat_id"], "chat_shared", "{mode}");
+        assert_eq!(rows[0]["metadata"]["sender"], "user", "{mode}");
+        assert_eq!(rows[0]["text"], "two needle", "{mode}");
+        assert_eq!(rows[0]["source"]["database"].as_str(), two.0.canonicalize().unwrap().to_str());
+    }
+    assert!(!unrelated_index.exists());
 }
 
 #[test]

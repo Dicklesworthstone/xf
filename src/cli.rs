@@ -309,11 +309,11 @@ pub struct SearchArgs {
     #[arg(long)]
     pub no_replies: bool,
 
-    /// Search only DMs belonging to this exact archived conversation ID.
+    /// Search one exact archived DM conversation, or Grok chat with --types grok.
     #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub conversation: Option<String>,
 
-    /// Search only DMs authored by this exact archived sender ID.
+    /// Search one exact DM sender ID, or archived Grok sender role with --types grok.
     #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub sender: Option<String>,
 

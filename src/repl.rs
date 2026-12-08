@@ -371,8 +371,8 @@ pub fn render_repl_help(output: &Output) {
         println!("  :clear      - Clear screen");
         println!("  :limit N    - Set results per page");
         println!("  :type TYPE  - Filter by type (tweet|like|dm|grok|bookmark)");
-        println!("  :conversation ID|all - Search DMs in one conversation or clear the filter");
-        println!("  :sender ID|all - Search DMs from an exact sender or clear the filter");
+        println!("  :conversation ID|all - Search one DM conversation or Grok chat");
+        println!("  :sender ID|all - Search an exact DM sender or Grok role");
         println!("  :participant ID|all - Search rooms that include this account");
         println!("  :quit       - Exit REPL");
         println!();
@@ -413,8 +413,8 @@ pub fn render_repl_help(output: &Output) {
             (":status", "Show archive and index status"),
             (":clear", "Clear screen"),
             (":limit <n>", "Set results per page"),
-            (":conversation <id|all>", "Filter DMs by conversation"),
-            (":sender <id|all>", "Filter DMs by exact sender ID"),
+            (":conversation <id|all>", "Filter DMs or Grok by conversation"),
+            (":sender <id|all>", "Filter DMs or Grok by exact sender"),
             (":participant <id|all>", "Filter rooms by exact participant ID"),
             (
                 ":type <type>",
@@ -449,8 +449,8 @@ pub fn render_repl_help(output: &Output) {
             (":status", "Show archive and index status"),
             (":clear", "Clear screen"),
             (":limit <n>", "Set results per page"),
-            (":conversation <id|all>", "Filter DMs by conversation"),
-            (":sender <id|all>", "Filter DMs by exact sender ID"),
+            (":conversation <id|all>", "Filter DMs or Grok by conversation"),
+            (":sender <id|all>", "Filter DMs or Grok by exact sender"),
             (":participant <id|all>", "Filter rooms by exact participant ID"),
             (
                 ":type <type>",
@@ -684,7 +684,7 @@ struct RefineArgs {
 }
 
 impl RefineArgs {
-    fn has_dm_filter(&self) -> bool {
+    fn has_message_filter(&self) -> bool {
         self.conversation.is_some() || self.sender.is_some() || self.participant.is_some()
     }
 
@@ -714,10 +714,16 @@ impl RefineArgs {
         until: Option<DateTime<Utc>>,
         participant_rooms: Option<&HashSet<String>>,
     ) {
-        if self.has_dm_filter() {
+        if self.has_message_filter() {
+            let (kind, room_key, sender_key) =
+                if self.types.as_deref() == Some(&[crate::SearchType::Grok][..]) {
+                    (crate::SearchResultType::GrokMessage, "chat_id", "sender")
+                } else {
+                    (crate::SearchResultType::DirectMessage, "conversation_id", "sender_id")
+                };
             results.retain(|row| {
-                let room = row.metadata["conversation_id"].as_str();
-                row.result_type == crate::SearchResultType::DirectMessage
+                let room = row.metadata[room_key].as_str();
+                row.result_type == kind
                     && self
                         .conversation
                         .as_deref()
@@ -725,7 +731,7 @@ impl RefineArgs {
                     && self
                         .sender
                         .as_deref()
-                        .is_none_or(|id| row.metadata["sender_id"].as_str() == Some(id))
+                        .is_none_or(|id| row.metadata[sender_key].as_str() == Some(id))
                     && participant_rooms.is_none_or(|rooms| room.is_some_and(|id| rooms.contains(id)))
             });
         }
@@ -1459,12 +1465,17 @@ impl ReplSession {
             }
             Command::DmFilter { filter, id } => {
                 let name = filter.name();
+                let grok = self.type_filter == Some(crate::search::DocType::GrokMessage);
                 anyhow::ensure!(
                     id.is_none()
                         || self
                             .type_filter
-                            .is_none_or(|t| t == crate::search::DocType::DirectMessage),
-                    "Use ':type all' or ':type dm' before setting a DM {name} filter."
+                            .is_none_or(|t| matches!(t, crate::search::DocType::DirectMessage | crate::search::DocType::GrokMessage)),
+                    "Use ':type dm' or ':type grok' before setting a {name} filter."
+                );
+                anyhow::ensure!(
+                    id.is_none() || !grok || !matches!(filter, DmFilter::Participant),
+                    "Participant filters only support DMs; clear the Grok filters and use ':type dm'."
                 );
                 let selected = match filter {
                     DmFilter::Conversation => &mut self.conversation_filter,
@@ -1481,17 +1492,23 @@ impl ReplSession {
                     self.next_offset = 0;
                     self.prompt_context = PromptContext::Normal;
                 }
+                let kind = if grok { "Grok" } else { "DM" };
                 match selected {
-                    Some(id) => println!("DM {name} filter set to {id:?}"),
-                    None => println!("DM {name} filter cleared"),
+                    Some(id) => println!("{kind} {name} filter set to {id:?}"),
+                    None => println!("{kind} {name} filter cleared"),
                 }
             }
             Command::TypeFilter { doc_type } => {
                 let scoped = self.conversation_filter.is_some() || self.sender_filter.is_some()
                     || self.participant_filter.is_some();
+                let grok = self.type_filter == Some(crate::search::DocType::GrokMessage);
                 anyhow::ensure!(
-                    !scoped || doc_type.is_none_or(|t| t == crate::search::DocType::DirectMessage),
-                    "Clear the active DM filters with ':conversation all', ':sender all', or ':participant all' before searching another document type."
+                    !scoped || if grok {
+                        doc_type == Some(crate::search::DocType::GrokMessage)
+                    } else {
+                        doc_type.is_none_or(|t| t == crate::search::DocType::DirectMessage)
+                    },
+                    "Clear the active message filters with ':conversation all', ':sender all', or ':participant all' before searching another document type."
                 );
                 self.type_filter = doc_type;
                 match doc_type {
@@ -1625,18 +1642,22 @@ impl ReplSession {
         let source_generation = self.storage.lexical_generation()?;
         let index_current = self.refresh_lexical_index()?;
         let start = std::time::Instant::now();
-        let dm_scope = self.storage.dm_search_scope(
-            self.conversation_filter.as_deref(),
-            self.sender_filter.as_deref(),
-            self.participant_filter.as_deref(),
-        )?;
-        let message_ids = dm_scope.as_ref().map(|scope| Arc::clone(&scope.message_ids));
+        let message_scope = if self.type_filter == Some(crate::search::DocType::GrokMessage) {
+            self.storage.grok_search_scope(
+                self.conversation_filter.as_deref(),
+                self.sender_filter.as_deref(),
+            )?
+        } else {
+            self.storage.dm_search_scope(
+                self.conversation_filter.as_deref(),
+                self.sender_filter.as_deref(),
+                self.participant_filter.as_deref(),
+            )?
+        };
+        let message_ids = message_scope.as_ref().map(|scope| Arc::clone(&scope.message_ids));
         let scope = SearchScope {
-            doc_type: if message_ids.is_some() {
-                Some(crate::search::DocType::DirectMessage)
-            } else {
-                self.type_filter
-            },
+            doc_type: message_scope.as_ref().map(crate::storage::MessageSearchScope::doc_type)
+                .or(self.type_filter),
             message_ids,
         };
 
@@ -1658,8 +1679,8 @@ impl ReplSession {
                         None,
                         scope.message_ids.as_deref(),
                     )?
-                } else if let Some(dm) = &dm_scope {
-                    dm.search_fts(&self.storage, query, dm.message_ids.len())?
+                } else if let Some(messages) = &message_scope {
+                    messages.search_fts(&self.storage, query, messages.message_ids.len())?
                 } else {
                     let limit = usize::try_from(self.storage.indexable_document_count()?)
                         .context("Invalid searchable document count")?;
@@ -2469,9 +2490,16 @@ impl ReplSession {
         let args = RefineArgs::try_parse_from(refine_tokens(filter)?)?;
         let (since, until) = args.date_bounds()?;
         anyhow::ensure!(
-            !args.has_dm_filter()
+            args.participant.is_none()
                 || args.types.as_deref().is_none_or(|types| types == [crate::SearchType::Dm]),
-            "DM conversation, sender and participant filters only support --types dm"
+            "Participant filters only support --types dm"
+        );
+        anyhow::ensure!(
+            !args.has_message_filter()
+                || args.types.as_deref().is_none_or(|types| {
+                    types == [crate::SearchType::Dm] || types == [crate::SearchType::Grok]
+                }),
+            "Conversation and sender filters only support --types dm or --types grok"
         );
         if self.last_results.is_empty() {
             warn!("No cached results to refine");
@@ -3195,7 +3223,8 @@ fn print_help(command: Option<&str>) {
             );
             println!("  Filter cached results by text, type, inclusive dates, or reply status");
             println!("  Reply filters: --replies-only or --no-replies");
-            println!("  DM filters: --conversation ID, --sender ID and --participant ID");
+            println!("  Message filters: --conversation ID and --sender ID (DMs by default; --types grok for Grok)");
+            println!("  DM participant filter: --participant ID");
             println!("  Example: refine --participant 123 --sender 456");
             println!("  Aliases: r");
             println!("  Example: refine hello");
@@ -3214,6 +3243,7 @@ fn print_help(command: Option<&str>) {
         Some("conversation" | ":conversation") => {
             println!("{}", ":conversation <id|all>".cyan());
             println!("  Search DMs in one conversation. Use 'list conversations' to find its ID.");
+            println!("  After ':type grok', search one exact chat_id from a Grok result instead.");
             println!("  Use ':conversation all' to clear the filter.");
         }
         Some("participant" | ":participant") => {
@@ -3224,6 +3254,7 @@ fn print_help(command: Option<&str>) {
         Some("sender" | ":sender") => {
             println!("{}", ":sender <id|all>".cyan());
             println!("  Search DMs written by this exact sender ID, including in group conversations.");
+            println!("  After ':type grok', match the exact archived sender role instead.");
             println!("  Combine with ':conversation <id>' or use ':sender all' to clear.");
         }
         Some("context") => {
@@ -5216,6 +5247,132 @@ mod tests {
         session.two_tier_config.blend_factor = 0.8;
         session.two_tier_config.quality_timeout_ms = 5_000;
         Ok((temp, session))
+    }
+
+    #[test]
+    fn grok_filters_keep_typed_scopes_and_cached_refinements_across_search_modes() -> Result<()> {
+        use crate::embedder::Embedder;
+        use crate::model::{DirectMessage, DmConversation, GrokMessage};
+
+        let temp = tempfile::tempdir()?;
+        let mut storage = Storage::open(temp.path().join("archive.db"))?;
+        let chat = "chat_%'雪_under_score";
+        let message = |chat: &str, sender: &str, nanos| GrokMessage {
+            chat_id: chat.into(), message: "needle".into(), sender: sender.into(),
+            created_at: DateTime::from_timestamp(1_700_000_000, nanos).unwrap(),
+            grok_mode: None,
+        };
+        let selected = [message(chat, "assistant", 1), message(chat, "assistant", 2)];
+        let mut messages: Vec<_> = (0..130).map(|i| message("outside", "user", i)).collect();
+        messages.extend(selected.iter().cloned());
+        messages.extend([message(chat, "user", 1), message("other_chat", "assistant", 1)]);
+        let dm = DmConversation {
+            conversation_id: chat.into(),
+            messages: vec![DirectMessage {
+                id: selected[0].search_document_id(), conversation_id: chat.into(),
+                sender_id: "assistant".into(), recipient_id: "recipient".into(),
+                text: "needle".into(), created_at: selected[0].created_at,
+                urls: vec![], media_urls: vec![],
+            }],
+        };
+        storage.store_grok_messages(&messages)?;
+        storage.store_dm_conversations(std::slice::from_ref(&dm))?;
+        let model = crate::hash_embedder::HashEmbedder::default();
+        let vector = model.embed_query("vectorneedle")?;
+        let distant: Vec<_> = vector.iter().map(|value| -value).collect();
+        let mut vectors: Vec<_> = messages.iter().map(|message| {
+            let embedding = if message.chat_id == chat { &distant } else { &vector };
+            (message.search_document_id(), "grok".into(), embedding.clone(), None)
+        }).collect();
+        vectors.push((dm.messages[0].id.clone(), "dm".into(), vector, None));
+        for slot in ["default", "fast", "quality"] {
+            storage.store_embeddings_batch_with_model(&vectors, slot)?;
+            storage.set_embedding_model(slot, model.model_name())?;
+        }
+        storage.set_primary_embedding_model_id("default")?;
+        let engine = SearchEngine::open_memory()?;
+        {
+            let mut writer = engine.writer(15_000_000)?;
+            engine.index_grok_messages(&mut writer, &messages)?;
+            engine.index_dms(&mut writer, &[dm])?;
+            engine.commit_for_storage(&mut writer, &storage)?;
+        }
+        let mut engine = Some(engine);
+        let mut session = make_stats_test_session(storage);
+        session.page_size = 1;
+        session.two_tier_config.quality_timeout_ms = 5_000;
+        session.execute_single(":type grok")?;
+        session.execute_single(&format!(":conversation \"{chat}\""))?;
+        session.execute_single(":sender assistant")?;
+        let selected_ids: HashSet<_> = selected.iter().map(GrokMessage::search_document_id).collect();
+        for indexed in [false, true] {
+            if indexed {
+                session.search = engine.take();
+            }
+            for (mode, query) in [
+                (SearchMode::Lexical, "needle"),
+                (SearchMode::Semantic, "vectorneedle"),
+                (SearchMode::Hybrid, "vectorneedle"),
+                (SearchMode::TwoTier, "vectorneedle"),
+            ] {
+                session.search_mode = mode;
+                session.run_search_with_initial(query, |page| {
+                    assert_eq!(page.len(), 1);
+                    assert!(page.iter().all(|row| selected_ids.contains(&row.id)
+                        && row.result_type == crate::SearchResultType::GrokMessage));
+                    Ok(())
+                })?;
+                assert_eq!(session.last_results.len(), 2, "{mode} indexed={indexed}");
+                assert!(session.last_results.iter().all(|row| selected_ids.contains(&row.id)
+                    && row.result_type == crate::SearchResultType::GrokMessage));
+                session.execute_single("more")?;
+                assert_eq!(session.current_offset, 1);
+            }
+        }
+        let snapshot = serde_json::to_value(&session.last_results)?;
+        session.last_selected = Some(1);
+        for command in [":type all", ":type dm", ":type tweet", ":participant user"] {
+            assert!(session.execute_single(command).is_err(), "{command}");
+            assert_eq!(serde_json::to_value(&session.last_results)?, snapshot);
+            assert_eq!(session.last_selected, Some(1));
+            assert_eq!(session.type_filter, Some(crate::search::DocType::GrokMessage));
+        }
+        // A different scope must also replace warmed quality membership.
+        session.execute_single(":sender user")?;
+        session.two_tier_config.blend_factor = 1.0;
+        session.run_search("vectorneedle")?;
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(session.last_results[0].metadata["sender"], "user");
+        session.execute_single(":conversation missing")?;
+        session.require_daemon = true;
+        session.two_tier_config.quality_model = Some("unavailable-model".into());
+        session.run_search_with_initial("vectorneedle", |_| panic!("empty chat produced a preview"))?;
+        assert!(session.last_results.is_empty());
+
+        session.require_daemon = false;
+        session.execute_single(":conversation all")?;
+        session.execute_single(":sender all")?;
+        session.execute_single(":type all")?;
+        session.search_mode = SearchMode::Lexical;
+        session.run_search("needle")?;
+        let original = session.last_results.clone();
+        for filter in [
+            "--types grok --participant user",
+            "--types dm,grok --conversation missing",
+            "--types all --sender assistant",
+        ] {
+            assert!(session.run_refine(filter).is_err(), "{filter}");
+            assert_eq!(serde_json::to_value(&session.last_results)?, serde_json::to_value(&original)?);
+        }
+        session.run_refine(&format!("--types grok --conversation \"{chat}\" --sender assistant"))?;
+        assert_eq!(session.last_results.len(), 2);
+        assert!(session.last_results.iter().all(|row| selected_ids.contains(&row.id)
+            && row.result_type == crate::SearchResultType::GrokMessage));
+        session.last_results = original;
+        session.run_refine(&format!("--conversation \"{chat}\" --sender assistant"))?;
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(session.last_results[0].result_type, crate::SearchResultType::DirectMessage);
+        Ok(())
     }
 
     #[test]

@@ -243,14 +243,21 @@ pub struct Storage {
 }
 
 /// Exact message membership used by keyword retrieval and every embedding tier.
-pub struct DmSearchScope<'a> {
+pub struct MessageSearchScope<'a> {
+    doc_type: crate::search::DocType,
     conversation_id: Option<&'a str>,
     sender_id: Option<&'a str>,
     participant_rooms: Option<String>,
     pub message_ids: std::sync::Arc<HashSet<String>>,
 }
 
-impl DmSearchScope<'_> {
+impl MessageSearchScope<'_> {
+    /// The collection belonging to every ID in this membership snapshot.
+    #[must_use]
+    pub const fn doc_type(&self) -> crate::search::DocType {
+        self.doc_type
+    }
+
     /// Execute the same restrictions in SQLite before ranking or limiting the query.
     pub fn search_fts(
         &self,
@@ -260,7 +267,7 @@ impl DmSearchScope<'_> {
     ) -> Result<Vec<crate::model::SearchResult>> {
         storage.search_fts_scoped(
             query,
-            Some(&[crate::search::DocType::DirectMessage]),
+            Some(&[self.doc_type]),
             self.conversation_id,
             self.sender_id,
             self.participant_rooms.as_deref(),
@@ -3388,7 +3395,7 @@ impl Storage {
         conversation_id: Option<&'a str>,
         sender_id: Option<&'a str>,
         participant_id: Option<&str>,
-    ) -> Result<Option<DmSearchScope<'a>>> {
+    ) -> Result<Option<MessageSearchScope<'a>>> {
         let mut participant_rooms = None;
         let ids = if let Some(participant) = participant_id {
             let rooms: Vec<_> = self
@@ -3416,10 +3423,37 @@ impl Storage {
         } else {
             return Ok(None);
         };
-        Ok(Some(DmSearchScope {
+        Ok(Some(MessageSearchScope {
+            doc_type: crate::search::DocType::DirectMessage,
             conversation_id,
             sender_id,
             participant_rooms,
+            message_ids: std::sync::Arc::new(ids),
+        }))
+    }
+
+    /// Resolve an exact Grok chat and/or archived sender role before retrieval.
+    /// Only identity columns are read; message bodies can be arbitrarily large.
+    pub fn grok_search_scope<'a>(
+        &self,
+        chat_id: Option<&'a str>,
+        sender: Option<&'a str>,
+    ) -> Result<Option<MessageSearchScope<'a>>> {
+        if chat_id.is_none() && sender.is_none() {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT chat_id, '', sender, created_at, NULL FROM grok_messages
+             WHERE (?1 IS NULL OR chat_id = ?1) AND (?2 IS NULL OR sender = ?2)",
+        )?;
+        let ids = stmt.query_map(params![chat_id, sender], GrokMessage::read)?
+            .map(|message| message.map(|message| message.search_document_id()))
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        Ok(Some(MessageSearchScope {
+            doc_type: crate::search::DocType::GrokMessage,
+            conversation_id: chat_id,
+            sender_id: sender,
+            participant_rooms: None,
             message_ids: std::sync::Arc::new(ids),
         }))
     }
@@ -3475,28 +3509,30 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn search_grok(&self, query: &str, limit: usize) -> Result<Vec<GrokMessage>> {
-        let limit = limit_to_i64(limit);
-        let mut stmt = self.conn.prepare(
+        self.search_ranked_grok(query, None, None, limit)
+    }
+
+    fn search_ranked_grok(
+        &self,
+        query: &str,
+        chat_id: Option<&str>,
+        sender: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<GrokMessage>> {
+        let mut stmt = self.conn.prepare_cached(
             r"
             SELECT g.chat_id, g.message, g.sender, g.created_at, g.grok_mode
             FROM grok_messages g
             JOIN fts_grok fts ON g.id = CAST(fts.grok_id AS INTEGER)
-            WHERE fts.message MATCH ?
-            ORDER BY rank
-            LIMIT ?
+            WHERE fts.message MATCH ?1
+              AND (?2 IS NULL OR g.chat_id = ?2) AND (?3 IS NULL OR g.sender = ?3)
+            ORDER BY rank, g.id
+            LIMIT ?4
             ",
         )?;
 
         let messages = stmt
-            .query_map(params![query, limit], |row| {
-                Ok(GrokMessage {
-                    chat_id: row.get(0)?,
-                    message: row.get(1)?,
-                    sender: row.get(2)?,
-                    created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(3)?),
-                    grok_mode: row.get(4)?,
-                })
-            })?
+            .query_map(params![query, chat_id, sender, limit_to_i64(limit)], GrokMessage::read)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok(messages)
@@ -3767,25 +3803,27 @@ impl Storage {
 
         if allows(DocType::GrokMessage) {
             let grok_msgs = match grok_query {
-                FtsQuery::All => self.get_all_grok_messages(Some(limit))?,
+                FtsQuery::All => self.collect_query(
+                    "SELECT chat_id, message, sender, created_at, grok_mode FROM grok_messages
+                     WHERE (?1 IS NULL OR chat_id = ?1) AND (?2 IS NULL OR sender = ?2)
+                     ORDER BY created_at DESC, id LIMIT ?3",
+                    params![conversation_id, sender_id, limit_to_i64(limit)],
+                )?,
                 FtsQuery::Empty => Vec::new(),
                 FtsQuery::Text { expression, excluded: true } => self.collect_query(
                     "SELECT chat_id, message, sender, created_at, grok_mode FROM grok_messages
-                     WHERE id NOT IN (
+                     WHERE (?2 IS NULL OR chat_id = ?2) AND (?3 IS NULL OR sender = ?3)
+                       AND id NOT IN (
                          SELECT CAST(grok_id AS INTEGER) FROM fts_grok WHERE message MATCH ?1 AND grok_id IS NOT NULL
-                     ) ORDER BY created_at DESC, id LIMIT ?2",
-                    params![expression, limit_to_i64(limit)],
+                     ) ORDER BY created_at DESC, id LIMIT ?4",
+                    params![expression, conversation_id, sender_id, limit_to_i64(limit)],
                 )?,
-                FtsQuery::Text { expression, .. } => self.search_grok(&expression, limit)?,
+                FtsQuery::Text { expression, .. } => {
+                    self.search_ranked_grok(&expression, conversation_id, sender_id, limit)?
+                }
             };
             for (rank, msg) in grok_msgs.into_iter().enumerate() {
-                let doc_id = format!(
-                    "{}_{}_{}_{}",
-                    msg.chat_id,
-                    msg.created_at.timestamp(),
-                    msg.created_at.timestamp_subsec_nanos(),
-                    msg.sender
-                );
+                let doc_id = msg.search_document_id();
                 results.push(SearchResult {
                     result_type: SearchResultType::GrokMessage,
                     id: doc_id,

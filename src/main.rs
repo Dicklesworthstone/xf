@@ -2033,16 +2033,30 @@ fn collect_search_page(
             );
         }
     }
-    let dm_scope = args.conversation.is_some() || args.sender.is_some() || args.participant.is_some();
-    if dm_scope && args.types.as_ref().is_some_and(|types| types.as_slice() != [SearchType::Dm]) {
+    let message_scope =
+        args.conversation.is_some() || args.sender.is_some() || args.participant.is_some();
+    let grok_scope = message_scope && args.types.as_deref() == Some(&[SearchType::Grok][..]);
+    if args.participant.is_some()
+        && args
+            .types
+            .as_ref()
+            .is_some_and(|types| types.as_slice() != [SearchType::Dm])
+    {
+        anyhow::bail!("--participant only supports --types dm.");
+    }
+    if message_scope
+        && !grok_scope
+        && args
+            .types
+            .as_ref()
+            .is_some_and(|types| types.as_slice() != [SearchType::Dm])
+    {
         let flag = if args.conversation.is_some() {
             "--conversation"
-        } else if args.sender.is_some() {
-            "--sender"
         } else {
-            "--participant"
+            "--sender"
         };
-        anyhow::bail!("{flag} only supports --types dm.");
+        anyhow::bail!("{flag} only supports --types dm or --types grok.");
     }
     let context_type = if args.context {
         Some(match args.types.as_deref() {
@@ -2077,7 +2091,9 @@ fn collect_search_page(
     // Convert data types to search doc types
     let doc_types: Option<Vec<search::DocType>> = if let Some(kind) = context_type {
         Some(vec![kind])
-    } else if dm_scope {
+    } else if grok_scope {
+        Some(vec![search::DocType::GrokMessage])
+    } else if message_scope {
         Some(vec![search::DocType::DirectMessage])
     } else {
         args.types.as_ref().and_then(|types| {
@@ -2102,11 +2118,15 @@ fn collect_search_page(
 
     // Use the same archive membership for both ranking phases. The final
     // source-generation check also covers this SQLite read.
-    let scope = storage.dm_search_scope(
-        args.conversation.as_deref(),
-        args.sender.as_deref(),
-        args.participant.as_deref(),
-    )?;
+    let scope = if grok_scope {
+        storage.grok_search_scope(args.conversation.as_deref(), args.sender.as_deref())?
+    } else {
+        storage.dm_search_scope(
+            args.conversation.as_deref(),
+            args.sender.as_deref(),
+            args.participant.as_deref(),
+        )?
+    };
     let scoped_ids = scope.as_ref().map(|scope| Arc::clone(&scope.message_ids));
     let empty_source = !single_archive && match &scoped_ids {
         Some(ids) => ids.is_empty(),
