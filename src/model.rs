@@ -197,6 +197,9 @@ pub(crate) struct NoteTweet {
     pub(crate) id: String,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) text: String,
+    /// The Note and timeline may use different t.co links for the same destination.
+    #[serde(default)]
+    pub(crate) url_aliases: Vec<(String, String)>,
 }
 
 /// A user mention in a tweet

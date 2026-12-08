@@ -23,7 +23,7 @@ use std::path::Path;
 use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf};
 use tracing::info;
 
-const SCHEMA_VERSION: i32 = 13;
+const SCHEMA_VERSION: i32 = 14;
 
 /// Input preparation and vector geometry used by newly published embeddings.
 pub const EMBEDDING_PIPELINE_REVISION: &str = "retrieval-v2";
@@ -694,7 +694,16 @@ impl Storage {
             if current_version < 11 {
                 self.migrate_v11_grok_identities()?;
             }
-            self.migrate_v13_tweet_descriptions()?;
+            if current_version < 13 {
+                self.migrate_v13_tweet_descriptions()?;
+            }
+            // Pre-v14 Notes retain their original body and gain URL evidence
+            // when the same export is read again.
+            if self.conn.prepare("SELECT url_aliases FROM archive_note_variants LIMIT 0").is_err() {
+                self.conn.execute(
+                    "ALTER TABLE archive_note_variants ADD COLUMN url_aliases TEXT NOT NULL DEFAULT '[]'", []
+                )?;
+            }
             self.set_schema_version(SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -1482,6 +1491,7 @@ impl Storage {
                 created_at TEXT NOT NULL,
                 second INTEGER NOT NULL,
                 body TEXT NOT NULL,
+                url_aliases TEXT NOT NULL DEFAULT '[]',
                 PRIMARY KEY(note_id, created_at, body)
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS idx_archive_note_second ON archive_note_variants(second);
@@ -8477,6 +8487,7 @@ mod tests {
             id: "note".into(),
             created_at: original.created_at,
             text: body.into(),
+            url_aliases: Vec::new(),
         };
         sparse.notes.insert(note.id.clone(), vec![note]);
         storage.conn.execute_batch(

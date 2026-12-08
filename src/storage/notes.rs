@@ -20,8 +20,14 @@ pub(super) struct Reconciliation {
 /// A conflicting identity can invalidate an earlier match in a different second.
 fn store_variants(tx: &Connection, archive: &TweetArchive) -> Result<HashSet<i64>> {
     let mut insert = tx.prepare(
-        "INSERT OR IGNORE INTO archive_note_variants(note_id, created_at, second, body)
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO archive_note_variants(note_id, created_at, second, body, url_aliases)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(note_id, created_at, body) DO UPDATE SET url_aliases = (
+             SELECT json_group_array(json(pair)) FROM (
+                 SELECT value AS pair FROM json_each(archive_note_variants.url_aliases)
+                 UNION SELECT value FROM json_each(excluded.url_aliases)
+             )
+         ) WHERE excluded.url_aliases != '[]' AND excluded.url_aliases != archive_note_variants.url_aliases",
     )?;
     let mut seconds = tx.prepare("SELECT DISTINCT second FROM archive_note_variants WHERE note_id = ?")?;
     let paired: HashMap<_, _> = archive.confirmed_notes.iter().map(|&i| {
@@ -29,7 +35,7 @@ fn store_variants(tx: &Connection, archive: &TweetArchive) -> Result<HashSet<i64
         ((tweet.created_at.timestamp(), tweet.full_text.as_str()), tweet.id.as_str())
     }).collect();
     let mut revise = tx.prepare(
-        "DELETE FROM archive_note_variants WHERE note_id = ?1 AND body = (
+        "DELETE FROM archive_note_variants WHERE note_id = ?1 AND (body != ?3 OR created_at != ?4) AND body = (
              SELECT t.full_text FROM tweets t JOIN archive_note_sources s ON s.tweet_id = t.id
              JOIN confirmed_note_tweets c ON c.tweet_id = t.id WHERE t.id = ?2
          )",
@@ -44,10 +50,13 @@ fn store_variants(tx: &Connection, archive: &TweetArchive) -> Result<HashSet<i64
             for second in seconds.query_map([id], |row| row.get::<_, i64>(0))? {
                 touched.insert(second?);
             }
-            revise.execute(params![id, status])?;
+            revise.execute(params![id, status, note.text, note.created_at.to_rfc3339()])?;
         }
         for note in variants {
-            insert.execute(params![id, note.created_at.to_rfc3339(), note.created_at.timestamp(), note.text])?;
+            insert.execute(params![
+                id, note.created_at.to_rfc3339(), note.created_at.timestamp(), note.text,
+                serde_json::to_string(&note.url_aliases)?,
+            ])?;
         }
         for second in seconds.query_map([id], |row| row.get::<_, i64>(0))? {
             touched.insert(second?);
@@ -125,7 +134,7 @@ pub(super) fn reconcile(tx: &Connection, archive: &TweetArchive) -> Result<Recon
          ORDER BY t.id",
     )?;
     let mut variants = tx.prepare(
-        "SELECT v.note_id, v.created_at, v.body,
+        "SELECT v.note_id, v.created_at, v.body, v.url_aliases,
                 (SELECT count(*) FROM archive_note_variants n WHERE v.note_id = n.note_id) > 1
          FROM archive_note_variants v WHERE v.second = ?",
     )?;
@@ -161,8 +170,9 @@ pub(super) fn reconcile(tx: &Connection, archive: &TweetArchive) -> Result<Recon
                 id: row.get(0)?,
                 created_at: DateTime::parse_from_rfc3339(&row.get::<_, String>(1)?)?.with_timezone(&Utc),
                 text: row.get(2)?,
+                url_aliases: serde_json::from_str(&row.get::<_, String>(3)?)?,
             };
-            if row.get::<_, bool>(3)? || legacy_bodies.contains(&note.text) {
+            if row.get::<_, bool>(4)? || legacy_bodies.contains(&note.text) {
                 blocked.insert(note.id.clone());
             }
             notes.entry(note.id.clone()).or_default().push(note);
@@ -201,4 +211,69 @@ pub(super) fn reconcile(tx: &Connection, archive: &TweetArchive) -> Result<Recon
 enum Origin {
     Incoming(usize),
     Retained { stored: Option<String>, confirmed: bool },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Storage;
+    use std::fs;
+
+    #[test]
+    fn migrated_note_aliases_recover_the_body_and_later_conflicts_restore_the_preview() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data");
+        fs::create_dir(&data)?;
+        let source = ArchiveParser::new(dir.path());
+        let path = dir.path().join("notes.db");
+        let note_file = data.join("note-tweet.js");
+        let status_file = data.join("tweets.js");
+        let preview = "Field guide https://t.co/T at the coast…";
+        let body = "Field guide https://t.co/N at the coast includes an oystercatcher";
+        let destination = "https://example.org/field-guide";
+        let write_note = |urls: serde_json::Value| -> Result<()> {
+            let data = serde_json::json!([{"noteTweet":{
+                "noteTweetId":"n", "createdAt":"2026-01-09T15:12:21.500Z", "core":{"text":body,"urls":urls}
+            }}]);
+            fs::write(&note_file, format!("window.YTD.note_tweet.part0 = {data}"))?;
+            Ok(())
+        };
+        write_note(serde_json::json!([]))?;
+        {
+            let mut storage = Storage::open(&path)?;
+            storage.store_tweet_archive(&mut source.parse_tweet_archive()?)?;
+            storage.conn.execute_batch("ALTER TABLE archive_note_variants DROP COLUMN url_aliases")?;
+            storage.set_schema_version(13)?;
+        }
+
+        let mut storage = Storage::open(&path)?;
+        let old_body: String = storage.conn.query_row("SELECT body FROM archive_note_variants", [], |r| r.get(0))?;
+        assert_eq!(old_body, body);
+        fs::remove_file(&note_file)?;
+        let post = serde_json::json!([{"tweet":{
+            "id_str":"status", "full_text":preview, "created_at":"Fri Jan 09 15:12:21 +0000 2026",
+            "entities":{"urls":[{"url":"https://t.co/T","expanded_url":destination}]}
+        }}]);
+        fs::write(&status_file, format!("window.YTD.tweets.part0 = {post}"))?;
+        storage.store_tweet_archive(&mut source.parse_tweet_archive()?)?;
+        assert_eq!(storage.get_tweet("status")?.unwrap().full_text, preview);
+        fs::remove_file(&status_file)?;
+
+        let alias = |url: &str| serde_json::json!([{"shortUrl":"https://t.co/N","expandedUrl":url}]);
+        write_note(alias(destination))?;
+        storage.store_tweet_archive(&mut source.parse_tweet_archive()?)?;
+        assert_eq!(storage.get_tweet("status")?.unwrap().full_text, body);
+        assert_eq!(storage.search_fts("oystercatcher", None, 10)?.len(), 1);
+        drop(storage);
+
+        let mut storage = Storage::open(&path)?;
+        write_note(serde_json::json!([]))?;
+        storage.store_tweet_archive(&mut source.parse_tweet_archive()?)?;
+        assert_eq!(storage.get_tweet("status")?.unwrap().full_text, body);
+        write_note(alias("https://example.org/different"))?;
+        storage.store_tweet_archive(&mut source.parse_tweet_archive()?)?;
+        assert_eq!(storage.get_tweet("status")?.unwrap().full_text, preview);
+        assert!(storage.search_fts("oystercatcher", None, 10)?.is_empty());
+        Ok(())
+    }
 }

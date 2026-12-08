@@ -387,7 +387,13 @@ impl ArchiveParser {
                 // Identical copies in overlapping parts are harmless. Keep
                 // conflicting variants as candidates so their ambiguity cannot
                 // accidentally make a different note look like a unique match.
-                if !variants.contains(&note) {
+                if let Some(copy) = variants.iter_mut().find(|copy| {
+                    copy.created_at == note.created_at && copy.text == note.text
+                }) {
+                    copy.url_aliases.extend(note.url_aliases);
+                    copy.url_aliases.sort_unstable();
+                    copy.url_aliases.dedup();
+                } else {
                     variants.push(note);
                 }
             }
@@ -438,8 +444,10 @@ impl ArchiveParser {
         for (note_index, (note, _)) in notes.iter().enumerate() {
             if let Some(candidates) = tweets_by_second.get(&note.created_at.timestamp()) {
                 for &(tweet_index, prefix) in candidates {
-                    if Self::note_extends_preview(prefix, &tweets[tweet_index].urls, &note.text) {
-                        matches[tweet_index].push(note_index);
+                    if let Some(certain) = Self::match_note_preview(
+                        prefix, &tweets[tweet_index].urls, &note.text, &note.url_aliases,
+                    ) {
+                        matches[tweet_index].push((note_index, certain));
                         note_matches[note_index] += 1;
                     }
                 }
@@ -451,7 +459,7 @@ impl ArchiveParser {
             .unresolved_previews
             .retain(|&index| matches[index].is_empty());
         for (index, (tweet, candidates)) in tweets.iter_mut().zip(matches).enumerate() {
-            if let [note_index] = candidates.as_slice()
+            if let [(note_index, true)] = candidates.as_slice()
                 && note_matches[*note_index] == 1
                 && notes[*note_index].1
             {
@@ -476,7 +484,7 @@ impl ArchiveParser {
         // body is evidence of a longer post. A confirmed Note can itself end in an ellipsis.
         (confirmed || Self::note_tweet_prefix(body).is_none())
             && Self::status_note_preview(tweet)
-                .is_some_and(|prefix| Self::note_extends_preview(prefix, &tweet.urls, body))
+                .is_some_and(|prefix| Self::match_note_preview(prefix, &tweet.urls, body, &[]) == Some(true))
     }
 
     fn parse_note_tweet(item: &Value) -> Option<NoteTweet> {
@@ -487,6 +495,12 @@ impl ArchiveParser {
                 .filter(|id| !id.is_empty())?
                 .to_owned(),
             created_at: note["createdAt"].as_str().and_then(Self::parse_iso_date)?,
+            url_aliases: Self::as_array_or_empty(&note["core"]["urls"])
+                .iter()
+                .filter_map(|url| Some((
+                    url["shortUrl"].as_str()?.to_owned(), url["expandedUrl"].as_str()?.to_owned(),
+                )))
+                .collect(),
             text: note["core"]["text"]
                 .as_str()
                 .filter(|text| !text.is_empty())?
@@ -511,21 +525,26 @@ impl ArchiveParser {
 
     /// Compare the entire preview, allowing the status export's HTML escapes
     /// and shortened URLs to represent literal text in the note export.
-    fn note_extends_preview(prefix: &str, urls: &[TweetUrl], body: &str) -> bool {
+    /// A possible match with conflicting URL evidence participates in ambiguity
+    /// checks, but cannot supply a body, even if it is the sole candidate.
+    fn match_note_preview(
+        prefix: &str, urls: &[TweetUrl], body: &str, note_aliases: &[(String, String)],
+    ) -> Option<bool> {
         static TOKENS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"&(?:amp|lt|gt);|https?://t\.co/[A-Za-z0-9]+")
                 .expect("valid preview token regex")
         });
         let mut remaining = body;
         let mut offset = 0;
+        let mut certain = true;
         for token in TOKENS.find_iter(prefix) {
-            let Some(after_literal) = remaining.strip_prefix(&prefix[offset..token.start()]) else {
-                return false;
-            };
+            let after_literal = remaining.strip_prefix(&prefix[offset..token.start()])?;
             offset = token.end();
             let raw = token.as_str();
             let equivalent = match raw {
-                literal if after_literal.starts_with(literal) => literal,
+                literal if after_literal.starts_with(literal) && (!literal.starts_with("http")
+                    || !after_literal.as_bytes().get(literal.len()).is_some_and(u8::is_ascii_alphanumeric))
+                    => literal,
                 "&amp;" => "&",
                 "&lt;" => "<",
                 "&gt;" => ">",
@@ -534,20 +553,36 @@ impl ArchiveParser {
                         .iter()
                         .filter(|url| url.url == short_url)
                         .filter_map(|url| url.expanded_url.as_deref());
-                    let Some(expanded) = expansions.next() else {
-                        return false;
-                    };
+                    let expanded = expansions.next()?;
                     if !(expanded.starts_with("https://") || expanded.starts_with("http://"))
                         || expansions.any(|other| other != expanded)
                     {
-                        return false;
+                        return None;
                     }
-                    expanded
+                    if after_literal.starts_with(expanded) {
+                        expanded
+                    } else {
+                        // Only use the complete token at this position. Short
+                        // links from different exports can share a prefix.
+                        let alias = TOKENS.find(after_literal)
+                            .filter(|token| token.start() == 0 && token.as_str().starts_with("http"))?
+                            .as_str();
+                        let mut corroborated = false;
+                        for (_, target) in note_aliases.iter().filter(|(short, _)| short == alias) {
+                            if target == expanded {
+                                corroborated = true;
+                            } else {
+                                certain = false;
+                            }
+                        }
+                        if !corroborated {
+                            return None;
+                        }
+                        alias
+                    }
                 }
             };
-            let Some(tail) = after_literal.strip_prefix(equivalent) else {
-                return false;
-            };
+            let tail = after_literal.strip_prefix(equivalent)?;
             // If the preview ends at this shortened link, do not mistake a
             // longer URL with the same initial path for the archived URL.
             if offset == prefix.len() && raw.starts_with("http") {
@@ -556,14 +591,15 @@ impl ArchiveParser {
                 if !after_punctuation.is_empty()
                     && !after_punctuation.starts_with(char::is_whitespace)
                 {
-                    return false;
+                    return None;
                 }
             }
             remaining = tail;
         }
         remaining
             .strip_prefix(&prefix[offset..])
-            .is_some_and(|tail| !tail.is_empty())
+            .filter(|tail| !tail.is_empty())
+            .map(|_| certain)
     }
 
     /// Retain overlapping records so archive diagnostics can detect duplicate IDs.
@@ -2070,6 +2106,43 @@ mod tests {
                 .iter()
                 .all(|t| t.full_text.ends_with("… https://t.co/preview"))
         );
+    }
+
+    #[test]
+    fn long_notes_with_independently_shortened_links_need_both_destinations() {
+        let archive = TempDir::new().unwrap();
+        let data = archive.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        // The two exports assign different short links to the same URL in
+        // the middle of the preview; archive Note entities use camelCase.
+        let preview = "Read &gt; https://t.co/A for this week…";
+        let body = "Read > https://t.co/A1 for this week's full update 🐦";
+        let destination = "https://example.org/books/three";
+        let post = serde_json::json!({"tweet":{
+            "id_str":"status", "created_at":"Fri Jan 09 15:12:21 +0000 2026",
+            "full_text":preview, "entities":{"urls":[{"url":"https://t.co/A","expanded_url":destination}]}
+        }});
+        let note = |urls: Value| serde_json::json!({"noteTweet":{
+            "noteTweetId":"note","createdAt":"2026-01-09T15:12:21.120Z",
+            "core":{"text":body,"urls":urls}
+        }});
+        let alias = |target: &str| serde_json::json!({
+            "shortUrl":"https://t.co/A1", "expandedUrl":target, "displayUrl":"example.org/books/three"
+        });
+        write_part(&data, "tweets.js", &serde_json::json!([post]));
+        for (entries, expected) in [
+            (serde_json::json!([note(serde_json::json!([]))]), preview),
+            (serde_json::json!([note(serde_json::json!([alias("https://example.org/books")]))]), preview),
+            (serde_json::json!([note(serde_json::json!([])),note(serde_json::json!([alias(destination)]))]), body),
+            (serde_json::json!([note(serde_json::json!([alias(destination)])),
+                note(serde_json::json!([alias("https://example.org/elsewhere")]))]), preview),
+        ] {
+            write_part(&data, "note-tweet.js", &entries);
+            let tweets = ArchiveParser::new(archive.path()).parse_tweets().unwrap();
+            assert_eq!(tweets.len(), 1);
+            assert_eq!(tweets[0].id, "status");
+            assert_eq!(tweets[0].full_text, expected);
+        }
     }
 
     #[test]
