@@ -108,13 +108,22 @@ fn respond(request: Request, reply: Reply) -> std::io::Result<()> {
     request.respond(response)
 }
 
-pub(super) fn run(cli: &Cli, port: u16) -> Result<()> {
+pub(super) fn run(cli: &Cli, port: u16, sources: &[std::path::PathBuf]) -> Result<()> {
     let token = std::env::var("XF_SERVE_TOKEN").context("Set XF_SERVE_TOKEN to a secret bearer token")?;
     anyhow::ensure!(!token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
         "XF_SERVE_TOKEN must contain printable ASCII without whitespace");
     let db_path = get_db_path(cli);
     let index_path = get_index_path(cli);
-    anyhow::ensure!(db_path.is_file(), "Archive database does not exist: {}", db_path.display());
+    let archives = if sources.is_empty() {
+        anyhow::ensure!(
+            db_path.is_file(),
+            "Archive database does not exist: {}",
+            db_path.display()
+        );
+        None
+    } else {
+        Some(super::federated::Archives::open(sources)?)
+    };
     let server = Server::http((std::net::Ipv4Addr::LOCALHOST, port))
         .map_err(anyhow::Error::from_boxed).context("Bind archive search API")?;
     eprintln!("Listening on http://{}", server.server_addr());
@@ -123,6 +132,9 @@ pub(super) fn run(cli: &Cli, port: u16) -> Result<()> {
     let refiner = QualityRefiner::default();
     let search = |cli: Cli| -> Result<Vec<u8>> {
         let Some(Commands::Search(args)) = &cli.command else { unreachable!() };
+        if let Some(archives) = &archives {
+            return super::federated::search_json(archives, &cli, args, &output, &config, &refiner);
+        }
         let target = SearchTarget {
             db_path: db_path.clone(),
             index_path: index_path.clone(),

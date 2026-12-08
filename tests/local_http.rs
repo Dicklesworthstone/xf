@@ -26,6 +26,26 @@ fn get(address: &str, path: &str, token: &str) -> anyhow::Result<(u16, Value)> {
     Ok((status, serde_json::from_str(body)?))
 }
 
+fn start(cmd: &mut Command) -> anyhow::Result<(Service, String)> {
+    let mut service = Service(
+        cmd.env("XF_SERVE_TOKEN", "test-archive")
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let stderr = service.0.stderr.take().unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if let Some(address) = line.strip_prefix("Listening on http://") {
+                let _ = send.send(address.to_owned());
+            }
+        }
+    });
+    let address = recv.recv_timeout(Duration::from_secs(15))?;
+    assert!(address.starts_with("127.0.0.1:"));
+    Ok((service, address))
+}
+
 #[test]
 fn local_search_authenticates_and_reads_new_commits() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -40,19 +60,7 @@ fn local_search_authenticates_and_reads_new_commits() -> anyhow::Result<()> {
             .env("XDG_CONFIG_HOME", dir.path()).env("XF_RERANKER", "none");
         cmd
     };
-    let mut service = Service(archive_command().args(["serve", "--port", "0"])
-        .env("XF_SERVE_TOKEN", "test-archive").stderr(Stdio::piped()).spawn()?);
-    let stderr = service.0.stderr.take().unwrap();
-    let (send, recv) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if let Some(address) = line.strip_prefix("Listening on http://") {
-                let _ = send.send(address.to_owned());
-            }
-        }
-    });
-    let address = recv.recv_timeout(Duration::from_secs(15))?;
-    assert!(address.starts_with("127.0.0.1:"));
+    let (_service, address) = start(archive_command().args(["serve", "--port", "0"]))?;
     let path = "/v1/search?q=meeting+notes&types=like&mode=lexical";
     assert_eq!(get(&address, path, "incorrect")?.0, 401);
     assert_eq!(get(&address, "/v1/search?q=x&db=other", "test-archive")?.0, 400);
@@ -66,5 +74,106 @@ fn local_search_authenticates_and_reads_new_commits() -> anyhow::Result<()> {
         "--mode", "lexical", "--format", "json"]).output()?;
     anyhow::ensure!(expected.status.success(), "{}", String::from_utf8_lossy(&expected.stderr));
     assert_eq!(rows, serde_json::from_slice::<Value>(&expected.stdout)?);
+    Ok(())
+}
+
+#[test]
+fn federated_http_uses_one_global_page_and_keeps_overlapping_transcripts_private()
+-> anyhow::Result<()> {
+    use xf::model::{DirectMessage, DmConversation};
+
+    let dir = tempfile::tempdir()?;
+    let mut paths = Vec::new();
+    for (name, day) in [("personal", 1), ("work", 2)] {
+        let database = dir.path().join(format!("{name}.db"));
+        let mut storage = Storage::open(&database)?;
+        let messages = [
+            ("shared", "needle", day),
+            ("reply", "needle", day + 2),
+            ("extra", "context", day + 4),
+        ]
+        .into_iter()
+        .map(|(id, text, day)| -> anyhow::Result<_> {
+            Ok(DirectMessage {
+                id: id.into(),
+                conversation_id: "same-room".into(),
+                sender_id: name.into(),
+                recipient_id: "other".into(),
+                text: format!("{name} {text}"),
+                created_at: format!("2025-01-{day:02}T12:00:00Z").parse()?,
+                urls: Vec::new(),
+                media_urls: Vec::new(),
+            })
+        })
+        .collect::<anyhow::Result<_>>()?;
+        storage.store_dm_conversations(&[DmConversation {
+            conversation_id: "same-room".into(),
+            messages,
+        }])?;
+        paths.push((database, dir.path().join(format!("{name}-index"))));
+    }
+    let command = |subcommand: &[&str]| {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("xf"));
+        cmd.args(subcommand)
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("XF_RERANKER", "none");
+        for (database, index) in &paths {
+            cmd.arg("--source").arg(database).arg(index);
+        }
+        cmd
+    };
+    let (_service, address) = start(&mut command(&["serve", "--port", "0"]))?;
+    let base = "/v1/search?q=needle&types=dm&mode=lexical&sort=date&offset=1&limit=2";
+    assert_eq!(get(&address, base, "wrong")?.0, 401);
+    assert_eq!(
+        get(&address, &format!("{base}&source=other"), "test-archive")?.0,
+        400
+    );
+    for context in [false, true] {
+        let mut cli = command(&["search-all", "needle"]);
+        cli.args([
+            "--mode", "lexical", "--types", "dm", "--sort", "date", "--offset", "1", "--limit",
+            "2", "--format", "json",
+        ]);
+        if context {
+            cli.arg("--context");
+        }
+        let expected = cli.output()?;
+        anyhow::ensure!(
+            expected.status.success(),
+            "{}",
+            String::from_utf8_lossy(&expected.stderr)
+        );
+        let (status, rows) = get(
+            &address,
+            &format!("{base}&context={context}"),
+            "test-archive",
+        )?;
+        assert_eq!(status, 200, "{rows}");
+        assert_eq!(rows, serde_json::from_slice::<Value>(&expected.stdout)?);
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        for (row, source) in rows.as_array().unwrap().iter().zip([1, 0]) {
+            assert_eq!(row["source"]["database"].as_str(), paths[source].0.to_str());
+            if context {
+                let messages = row["messages"].as_array().unwrap();
+                let label = paths[source].0.file_stem().unwrap().to_str().unwrap();
+                assert_eq!(messages.len(), 3);
+                assert!(
+                    messages
+                        .iter()
+                        .all(|m| m["text"].as_str().unwrap().starts_with(label))
+                );
+                assert_eq!(messages.iter().filter(|m| m["is_match"] == true).count(), 1);
+            }
+        }
+    }
+    let output = command(&["serve", "--port", "0"])
+        .args(["--source"])
+        .arg(&paths[0].0)
+        .arg(&paths[0].1)
+        .env("XF_SERVE_TOKEN", "test-archive")
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Duplicate archive database"));
     Ok(())
 }

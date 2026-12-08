@@ -1,14 +1,19 @@
 //! Search independently indexed accounts and merge one globally paginated result set.
 
 use super::{
-    Cli, Config, ConversationContext, ConversationId, Output, OutputFormat, SearchDates, SearchGenerations, SearchResult, SearchTarget,
-    SortOrder, Storage, build_context, collect_search_page, engagement_score,
-    filter_results_fields, print_context_text, print_result, search_limit,
+    Cli, Config, ConversationContext, Output, OutputFormat, SearchDates, SearchGenerations,
+    SearchResult, SearchTarget, SortOrder, Storage, build_context, collect_search_page,
+    engagement_score, filter_results_fields, print_context_text, print_result, search_limit,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use std::{cmp::Ordering, collections::HashSet, sync::Arc};
-use xf::cli::SearchAllArgs;
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
+use xf::cli::{SearchAllArgs, SearchArgs};
 use xf::embedder_resolution::QueryVectorCache;
 use xf::quality_deadline::QualityRefiner;
 
@@ -80,39 +85,82 @@ pub(super) fn has_selected_documents(
     Ok(false)
 }
 
-pub(super) fn run(cli: &Cli, args: &SearchAllArgs, output: &Output) -> Result<()> {
-    let query = &args.search;
-    let config = Config::load();
-    let limit = search_limit(query, &config);
+/// Resolve source paths once at startup. HTTP clients can only search these archives.
+pub(super) struct Archives(Vec<(PathBuf, PathBuf)>);
+
+impl Archives {
+    pub(super) fn open(paths: &[PathBuf]) -> Result<Self> {
+        ensure!(
+            !paths.is_empty() && paths.len().is_multiple_of(2),
+            "Provide --source DATABASE INDEX for each archive"
+        );
+        let mut seen = HashSet::new();
+        let mut pairs = Vec::new();
+        for pair in paths.chunks_exact(2) {
+            let database = pair[0]
+                .canonicalize()
+                .with_context(|| format!("Cannot open archive database {}", pair[0].display()))?;
+            ensure!(
+                database.is_file(),
+                "Expected an archive database file: {}",
+                database.display()
+            );
+            ensure!(
+                seen.insert(database.clone()),
+                "Duplicate archive database: {}",
+                database.display()
+            );
+            pairs.push((database, pair[1].clone()));
+        }
+        Ok(Self(pairs))
+    }
+}
+
+struct Page {
+    archives: Vec<Archive>,
+    rows: Rows,
+}
+
+enum Rows {
+    Hits(Vec<Hit>),
+    Contexts(Vec<(usize, ConversationContext)>),
+}
+
+#[derive(Serialize)]
+struct Transcript<'a> {
+    source: &'a Archive,
+    #[serde(flatten)]
+    room: &'a ConversationContext,
+}
+
+fn collect(
+    archives: &Archives,
+    cli: &Cli,
+    query: &SearchArgs,
+    output: &Output,
+    config: &Config,
+    limit: usize,
+    quality_refiner: &QualityRefiner,
+) -> Result<Page> {
     let window = query
         .offset
         .checked_add(limit)
         .context("Search offset plus limit is too large")?;
     let dates = SearchDates::resolve(query, cli.verbose > 0)?;
     let query_vectors = Arc::new(QueryVectorCache::default());
-    let quality_refiner = QualityRefiner::default();
-    let mut paths = HashSet::new();
     let mut sources = Vec::new();
     let mut hits = Vec::new();
-    for (i, pair) in args.sources.chunks_exact(2).enumerate() {
-        let database = pair[0]
-            .canonicalize()
-            .with_context(|| format!("Cannot open archive database {}", pair[0].display()))?;
-        ensure!(
-            paths.insert(database.clone()),
-            "Duplicate archive database: {}",
-            database.display()
-        );
+    for (i, (database, index)) in archives.0.iter().enumerate() {
         let target = SearchTarget {
             db_path: database.clone(),
-            index_path: pair[1].clone(),
+            index_path: index.clone(),
             offset: 0,
             limit: window,
             single_archive: false,
             dates: Some(dates),
             query_vectors: Some(Arc::clone(&query_vectors)),
         };
-        let page = collect_search_page(cli, query, output, target, config.clone(), &quality_refiner)
+        let page = collect_search_page(cli, query, output, target, config.clone(), quality_refiner)
             .with_context(|| format!("Search failed for archive {}", database.display()))?;
         let identity = if let Some(manifest) = page.storage.get_archive_info()? {
             Some((manifest.account_id, manifest.username))
@@ -143,21 +191,122 @@ pub(super) fn run(cli: &Cli, args: &SearchAllArgs, output: &Output) -> Result<()
         hits.truncate(window);
     }
     let selected: Vec<_> = hits.into_iter().skip(query.offset).take(limit).collect();
-    if query.context {
-        return contexts(cli, &sources, selected, config.search.highlight, output);
-    }
+    let rows = if query.context {
+        Rows::Contexts(contexts(&sources, selected)?)
+    } else {
+        Rows::Hits(selected)
+    };
     verify_sources(&sources)?;
+    Ok(Page {
+        archives: sources.into_iter().map(|s| s.archive).collect(),
+        rows,
+    })
+}
+
+impl Page {
+    fn result_rows(
+        &self,
+        hits: &[Hit],
+        fields: Option<&[String]>,
+    ) -> Result<Vec<serde_json::Value>> {
+        hits.iter()
+            .map(|hit| {
+                let mut row = if let Some(fields) = fields {
+                    filter_results_fields(std::slice::from_ref(&hit.result), fields)?.remove(0)
+                } else {
+                    serde_json::to_value(&hit.result)?
+                };
+                row["source"] = serde_json::to_value(&self.archives[hit.source])?;
+                Ok(row)
+            })
+            .collect()
+    }
+
+    fn transcripts<'a>(&'a self, rooms: &'a [(usize, ConversationContext)]) -> Vec<Transcript<'a>> {
+        rooms
+            .iter()
+            .map(|(i, room)| Transcript {
+                source: &self.archives[*i],
+                room,
+            })
+            .collect()
+    }
+}
+
+pub(super) fn search_json(
+    archives: &Archives,
+    cli: &Cli,
+    query: &SearchArgs,
+    output: &Output,
+    config: &Config,
+    quality_refiner: &QualityRefiner,
+) -> Result<Vec<u8>> {
+    let page = collect(
+        archives,
+        cli,
+        query,
+        output,
+        config,
+        query.limit,
+        quality_refiner,
+    )?;
+    Ok(match &page.rows {
+        Rows::Hits(hits) => serde_json::to_vec(&page.result_rows(hits, query.fields.as_deref())?)?,
+        Rows::Contexts(rooms) => serde_json::to_vec(&page.transcripts(rooms))?,
+    })
+}
+
+pub(super) fn run(cli: &Cli, args: &SearchAllArgs, output: &Output) -> Result<()> {
+    let archives = Archives::open(&args.sources)?;
+    let query = &args.search;
+    let config = Config::load();
+    let page = collect(
+        &archives,
+        cli,
+        query,
+        output,
+        &config,
+        search_limit(query, &config),
+        &QualityRefiner::default(),
+    )?;
+    let selected = match &page.rows {
+        Rows::Hits(hits) => hits,
+        Rows::Contexts(rooms) => {
+            let transcripts = page.transcripts(rooms);
+            if cli.format == OutputFormat::Text {
+                for transcript in transcripts {
+                    output.print(&transcript.source.label());
+                    print_context_text(
+                        std::slice::from_ref(transcript.room),
+                        config.search.highlight,
+                        output,
+                    );
+                }
+                return Ok(());
+            }
+            return write_rows(cli, &transcripts, output);
+        }
+    };
+    if !matches!(
+        cli.format,
+        OutputFormat::Text | OutputFormat::Compact | OutputFormat::Csv
+    ) {
+        return write_rows(
+            cli,
+            &page.result_rows(selected, query.fields.as_deref())?,
+            output,
+        );
+    }
     let terms = if config.search.highlight {
         xf::search_results::extract_terms(&query.query)
     } else {
         Vec::new()
     };
-    let mut rows = Vec::new();
     if cli.format == OutputFormat::Csv {
         output.print_data("database,account_id,username,type,id,created_at,score,text");
     }
     for (i, hit) in selected.iter().enumerate() {
-        let archive = &sources[hit.source].archive;
+        let archive = &page.archives[hit.source];
         let r = &hit.result;
         match cli.format {
             OutputFormat::Text => {
@@ -190,74 +339,50 @@ pub(super) fn run(cli: &Cli, args: &SearchAllArgs, output: &Output) -> Result<()
                         .join(","),
                 );
             }
-            _ => {
-                let mut row = if let Some(fields) = &query.fields {
-                    filter_results_fields(std::slice::from_ref(r), fields)?.remove(0)
-                } else {
-                    serde_json::to_value(r)?
-                };
-                row["source"] = serde_json::to_value(archive)?;
-                rows.push(row);
-            }
+            _ => unreachable!("structured formats were handled above"),
         }
     }
     if cli.format == OutputFormat::Text && selected.is_empty() {
         output.print("No matching results in the selected archives.");
     }
-    write_rows(cli, &rows, output)
+    Ok(())
 }
 
 // Hydrate only rooms selected by the global page. The same conversation/message
 // ID can legitimately appear in both accounts, with different private histories.
-fn contexts(
-    cli: &Cli,
-    sources: &[Source],
-    hits: Vec<Hit>,
-    highlight: bool,
-    output: &Output,
-) -> Result<()> {
-    let mut groups: Vec<Vec<SearchResult>> = (0..sources.len()).map(|_| Vec::new()).collect();
-    let mut order = Vec::new();
-    let mut seen = HashSet::new();
-    for hit in hits {
-        let room = ConversationId::from_result(&hit.result)?;
-        let key = (hit.source, room);
-        if seen.insert(key.clone()) {
-            order.push(key);
-        }
-        groups[hit.source].push(hit.result);
+fn contexts(sources: &[Source], hits: Vec<Hit>) -> Result<Vec<(usize, ConversationContext)>> {
+    let mut groups: Vec<Vec<(usize, SearchResult)>> =
+        (0..sources.len()).map(|_| Vec::new()).collect();
+    for (rank, hit) in hits.into_iter().enumerate() {
+        groups[hit.source].push((rank, hit.result));
     }
-    let mut found = std::collections::HashMap::new();
-    for (i, messages) in groups
-        .iter()
+    let mut rooms = Vec::new();
+    for (source, group) in groups
+        .into_iter()
         .enumerate()
-        .filter(|(_, rows)| !rows.is_empty())
+        .filter(|(_, group)| !group.is_empty())
     {
-        for room in build_context(messages, &sources[i].storage)? {
-            found.insert((i, room.id.clone()), room);
+        let (positions, hits): (Vec<_>, Vec<_>) = group.into_iter().unzip();
+        let ranks: HashMap<_, _> = hits.iter().map(|r| r.id.as_str()).zip(positions).collect();
+        for room in build_context(&hits, &sources[source].storage)? {
+            // Thread membership can require following archived parent links. Use
+            // the hydrated matches to order rooms by their first global result.
+            let rank = room
+                .messages
+                .iter()
+                .filter(|m| m.is_match)
+                .filter_map(|m| ranks.get(m.id.as_str()))
+                .min()
+                .copied()
+                .context("Selected conversation contains no matching result")?;
+            rooms.push((rank, source, room));
         }
     }
-    #[derive(Serialize)]
-    struct Transcript<'a> {
-        source: &'a Archive,
-        #[serde(flatten)]
-        room: ConversationContext,
-    }
-    verify_sources(sources)?;
-    let mut rows = Vec::new();
-    for key in order {
-        let source = &sources[key.0].archive;
-        let room = found
-            .remove(&key)
-            .context("Missing selected conversation")?;
-        if cli.format == OutputFormat::Text {
-            output.print(&source.label());
-            print_context_text(std::slice::from_ref(&room), highlight, output);
-        } else {
-            rows.push(Transcript { source, room });
-        }
-    }
-    write_rows(cli, &rows, output)
+    rooms.sort_by_key(|(rank, source, _)| (*rank, *source));
+    Ok(rooms
+        .into_iter()
+        .map(|(_, source, room)| (source, room))
+        .collect())
 }
 
 // Check every source after the last ranking or transcript read, before writing

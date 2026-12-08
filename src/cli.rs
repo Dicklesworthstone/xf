@@ -112,6 +112,10 @@ pub enum Commands {
         /// TCP port on 127.0.0.1 (use 0 for an available port)
         #[arg(long, default_value_t = 8787)]
         port: u16,
+
+        /// Serve these archives together. Repeat --source DATABASE INDEX for each account.
+        #[arg(long = "source", value_names = ["DATABASE", "INDEX"], num_args = 2, action = clap::ArgAction::Append)]
+        sources: Vec<PathBuf>,
     },
 
     /// Show archive statistics
