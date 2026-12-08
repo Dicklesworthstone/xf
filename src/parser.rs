@@ -276,12 +276,46 @@ impl ArchiveParser {
 
         let mut tweets: Vec<Tweet> = Vec::new();
         let mut positions = HashMap::<String, usize>::new();
+        let mut alternate_bodies: HashMap<usize, Vec<Tweet>> = HashMap::new();
         for tweet in self.parse_tweet_records()? {
             if let Some(&index) = positions.get(&tweet.id) {
-                tweets[index].merge_archived_metadata(tweet, None, None);
+                let primary = &mut tweets[index];
+                if primary.full_text == tweet.full_text {
+                    primary.merge_archived_metadata(tweet, None, None);
+                } else if primary.created_at == tweet.created_at
+                    && !primary.is_retweet
+                    && !tweet.is_retweet
+                    && !primary.full_text.starts_with("RT @")
+                    && !tweet.full_text.starts_with("RT @")
+                    && (Self::status_note_preview(primary).is_some()
+                        || Self::status_note_preview(&tweet).is_some())
+                {
+                    alternate_bodies.entry(index).or_default().push(tweet);
+                }
             } else {
                 positions.insert(tweet.id.clone(), tweets.len());
                 tweets.push(tweet);
+            }
+        }
+        for (index, copies) in alternate_bodies {
+            let primary = &mut tweets[index];
+            if Self::status_note_preview(primary).is_some() {
+                // Decide after seeing every part. Repeated copies of one complete
+                // body corroborate it; two different completions are ambiguous.
+                let mut matches = copies.iter().filter(|copy| {
+                    Self::stored_body_extends_preview(primary, &copy.full_text, false)
+                });
+                let Some(complete) = matches.next() else { continue };
+                if matches.any(|copy| copy.full_text != complete.full_text) {
+                    continue;
+                }
+                primary.full_text.clone_from(&complete.full_text);
+            }
+            for mut copy in copies {
+                if Self::stored_body_extends_preview(&copy, &primary.full_text, false) {
+                    copy.full_text.clone_from(&primary.full_text);
+                }
+                primary.merge_archived_metadata(copy, None, None);
             }
         }
         let mut archive = TweetArchive {
@@ -2437,6 +2471,52 @@ mod tests {
             })
             .unwrap();
         assert_eq!(group_records, 0);
+    }
+
+    #[test]
+    fn overlapping_status_parts_restore_only_unambiguous_complete_bodies() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let post = |id: &str, body: &str, tag: &str, count: &str| serde_json::json!({"tweet": {
+            "id_str": id, "created_at": "Fri Jan 09 15:12:21 +0000 2026",
+            "full_text": body, "favorite_count": count,
+            "entities": {"hashtags": [{"text": tag}]}
+        }});
+        let preview = "研究 &amp; café… https://t.co/end";
+        let complete = "研究 & café with the searchable tail";
+        write_part(&data, "tweets.js", &serde_json::json!([
+            post("short", preview, "timeline", "8"),
+            post("full", complete, "timeline", "7"),
+            post("ambiguous", preview, "timeline", "6"),
+            post("other-time", preview, "timeline", "5"),
+        ]));
+        let mut newer = post("other-time", complete, "unrelated", "0");
+        newer["tweet"]["created_at"] = serde_json::json!("Fri Jan 09 15:12:22 +0000 2026");
+        write_part(&data, "community-tweet.js", &serde_json::json!([
+            post("short", complete, "community", "0"),
+            post("full", preview, "community", "0"),
+            post("ambiguous", complete, "conflict1", "0"),
+            newer,
+        ]));
+        write_part(&data, "deleted-tweets.js", &serde_json::json!([
+            post("short", complete, "repeat", "0"),
+            post("ambiguous", "研究 & café with a different tail", "conflict2", "0"),
+        ]));
+        let archive = ArchiveParser::new(dir.path()).parse_tweet_archive().unwrap();
+        assert!(archive.confirmed_notes.is_empty());
+        let tweets = &archive.tweets;
+        assert_eq!(tweets.len(), 4);
+        assert_eq!(tweets[0].full_text, complete);
+        assert_eq!(tweets[0].favorite_count, 8);
+        assert_eq!(tweets[0].hashtags, ["timeline", "community", "repeat"]);
+        assert_eq!(tweets[1].full_text, complete);
+        assert_eq!(tweets[1].favorite_count, 7);
+        assert_eq!(tweets[1].hashtags, ["timeline", "community"]);
+        for tweet in &tweets[2..] {
+            assert_eq!(tweet.full_text, preview);
+            assert_eq!(tweet.hashtags, ["timeline"]);
+        }
     }
 
     #[test]
