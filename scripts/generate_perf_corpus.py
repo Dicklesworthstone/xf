@@ -202,7 +202,10 @@ def generate_direct_messages(rng: random.Random, message_count: int, convo_count
     """Generate deterministic DM data with conversations."""
     base_time = GENERATION_TIMESTAMP
     conversations = []
-    messages_per_convo = message_count // convo_count
+    if not message_count:
+        return conversations
+    messages_per_convo, remainder = divmod(message_count, convo_count)
+    global_idx = 0
 
     for convo_idx in range(convo_count):
         convo_id = str(3_000_000_000_000 + convo_idx)
@@ -212,8 +215,7 @@ def generate_direct_messages(rng: random.Random, message_count: int, convo_count
         topic_idx = convo_idx % len(DM_TOPICS)
         topic_q, topic_a = DM_TOPICS[topic_idx]
 
-        for msg_idx in range(messages_per_convo):
-            global_idx = convo_idx * messages_per_convo + msg_idx
+        for msg_idx in range(messages_per_convo + (convo_idx < remainder)):
             sender_idx = msg_idx % 2
 
             # Alternate between participants
@@ -243,6 +245,7 @@ def generate_direct_messages(rng: random.Random, message_count: int, convo_count
                 }
             }
             messages.append(message)
+            global_idx += 1
 
         conversation = {
             "dmConversation": {
@@ -297,7 +300,7 @@ def write_js_file(path: Path, var_name: str, data: list | dict) -> str:
 def generate_manifest(
     tweet_count: int,
     like_count: int,
-    dm_message_count: int,
+    dm_convo_count: int,
     grok_count: int,
     total_size: int,
 ) -> dict:
@@ -338,7 +341,7 @@ def generate_manifest(
                     {
                         "fileName": "data/direct-messages.js",
                         "globalName": "YTD.direct_messages.part0",
-                        "count": str(dm_message_count),
+                        "count": str(dm_convo_count),
                     }
                 ]
             },
@@ -373,7 +376,7 @@ def main():
     tweet_count = int(10_000 * args.scale)
     like_count = int(5_000 * args.scale)
     dm_message_count = int(2_000 * args.scale)
-    dm_convo_count = int(100 * args.scale)
+    dm_convo_count = max(int(100 * args.scale), 1 if dm_message_count else 0)
     grok_count = int(500 * args.scale)
 
     # Ensure output directory exists
@@ -422,7 +425,7 @@ def main():
     archive_manifest = generate_manifest(
         len(tweets),
         len(likes),
-        dm_message_count,
+        len(dms),
         len(grok),
         total_size,
     )

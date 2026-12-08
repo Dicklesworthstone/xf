@@ -1454,8 +1454,9 @@ impl ArchiveParser {
             let mut dm_events = 0;
             read_part_batches(&mut reader, |offset, items| {
                 records += items.len() as u64;
-                // X exports count DM conversations, while generated archives may
-                // count the events inside them. Count both before normalization.
+                // X exports count conversations. Earlier perf corpora declared
+                // the number of nested messages instead. Count raw events so
+                // only an exact match can explain a conversation shortfall.
                 if is_dm && minimum.is_some_and(|count| count > 0) {
                     dm_events += items.iter()
                         .filter_map(|item| item["dmConversation"]["messages"].as_array())
@@ -1469,7 +1470,8 @@ impl ArchiveParser {
                     "{} contains {records} records, tweet_index.js declares {expected}", path.display());
             }
             if let Some(expected) = minimum
-                && records.max(dm_events) < expected
+                && records < expected
+                && !(is_dm && dm_events == expected)
             {
                 let events = if is_dm { format!(" ({dm_events} nested DM events)") } else { String::new() };
                 anyhow::bail!("{} contains {records} records{events}, manifest.js declares {expected}", path.display());
@@ -2717,14 +2719,21 @@ mod tests {
             "dataTypes":{"directMessages":{"files":[{"fileName":"data/direct-messages.js","count":n}]}}
         }));
         declare(2);
-        write_part(&data, "direct-messages.js", &Value::Array(vec![room(vec![event.clone(), event])]));
+        write_part(&data, "direct-messages.js", &Value::Array(vec![room(vec![event.clone(), event.clone()])]));
         let parser = ArchiveParser::new(archive.path());
         assert_eq!(parser.parse_direct_messages().unwrap()[0].messages.len(), 1);
         declare(3);
         let error = format!("{:#}", ArchiveParser::new(archive.path()).parse_direct_messages().unwrap_err());
         assert!(error.contains("1 records (2 nested DM events), manifest.js declares 3"), "{error}");
 
+        // A single surviving busy room cannot hide a missing conversation.
         declare(2);
+        write_part(&data, "direct-messages.js", &Value::Array(vec![
+            room(vec![event.clone(), event.clone(), event])
+        ]));
+        let error = format!("{:#}", ArchiveParser::new(archive.path()).parse_direct_messages().unwrap_err());
+        assert!(error.contains("1 records (3 nested DM events), manifest.js declares 2"), "{error}");
+
         write_part(&data, "direct-messages.js", &Value::Array(vec![room(vec![]), room(vec![])]));
         ArchiveParser::new(archive.path()).parse_direct_messages().unwrap();
     }
