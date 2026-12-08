@@ -373,6 +373,7 @@ pub fn render_repl_help(output: &Output) {
         println!("  :type TYPE  - Filter by type (tweet|like|dm|grok|bookmark)");
         println!("  :conversation ID|all - Search DMs in one conversation or clear the filter");
         println!("  :sender ID|all - Search DMs from an exact sender or clear the filter");
+        println!("  :participant ID|all - Search rooms that include this account");
         println!("  :quit       - Exit REPL");
         println!();
         println!("Search Commands:");
@@ -411,6 +412,7 @@ pub fn render_repl_help(output: &Output) {
             (":limit <n>", "Set results per page"),
             (":conversation <id|all>", "Filter DMs by conversation"),
             (":sender <id|all>", "Filter DMs by exact sender ID"),
+            (":participant <id|all>", "Filter rooms by exact participant ID"),
             (
                 ":type <type>",
                 "Filter by doc type (tweet|like|dm|grok|bookmark)",
@@ -443,6 +445,7 @@ pub fn render_repl_help(output: &Output) {
             (":limit <n>", "Set results per page"),
             (":conversation <id|all>", "Filter DMs by conversation"),
             (":sender <id|all>", "Filter DMs by exact sender ID"),
+            (":participant <id|all>", "Filter rooms by exact participant ID"),
             (
                 ":type <type>",
                 "Filter by doc type (tweet|like|dm|grok|bookmark)",
@@ -514,6 +517,7 @@ pub struct ReplSession {
     type_filter: Option<crate::search::DocType>,
     conversation_filter: Option<String>,
     sender_filter: Option<String>,
+    participant_filter: Option<String>,
     history_entries: Vec<HistoryEntry>,
     last_results: Vec<SearchResult>,
     last_query: Option<String>,
@@ -565,6 +569,7 @@ enum PromptContext {
 enum DmFilter {
     Conversation,
     Sender,
+    Participant,
 }
 
 impl DmFilter {
@@ -572,6 +577,7 @@ impl DmFilter {
         match self {
             Self::Conversation => "conversation",
             Self::Sender => "sender",
+            Self::Participant => "participant",
         }
     }
 }
@@ -837,6 +843,8 @@ const COMMANDS: &[&str] = &[
     ":conversation",
     "sender",
     ":sender",
+    "participant",
+    ":participant",
     "help",
     ":help",
     "h",
@@ -1171,6 +1179,7 @@ pub fn run_with_daemon(
         type_filter: None,
         conversation_filter: None,
         sender_filter: None,
+        participant_filter: None,
         history_entries: Vec::new(),
         last_results: Vec::new(),
         last_query: None,
@@ -1242,6 +1251,9 @@ pub fn run_with_daemon(
 impl ReplSession {
     fn format_prompt(&self) -> String {
         let mut prompt = self.format_context_prompt();
+        if let Some(id) = &self.participant_filter {
+            prompt = format!("[participant {id:?}] {prompt}");
+        }
         if let Some(id) = &self.sender_filter {
             prompt = format!("[sender {id:?}] {prompt}");
         }
@@ -1399,6 +1411,9 @@ impl ReplSession {
                 if let Some(id) = &self.sender_filter {
                     println!("Search sender: {id:?}");
                 }
+                if let Some(id) = &self.participant_filter {
+                    println!("Search participant: {id:?}");
+                }
             }
             Command::Limit { limit } => {
                 if limit == 0 {
@@ -1422,6 +1437,7 @@ impl ReplSession {
                 let selected = match filter {
                     DmFilter::Conversation => &mut self.conversation_filter,
                     DmFilter::Sender => &mut self.sender_filter,
+                    DmFilter::Participant => &mut self.participant_filter,
                 };
                 if *selected != id {
                     *selected = id;
@@ -1439,10 +1455,11 @@ impl ReplSession {
                 }
             }
             Command::TypeFilter { doc_type } => {
-                let scoped = self.conversation_filter.is_some() || self.sender_filter.is_some();
+                let scoped = self.conversation_filter.is_some() || self.sender_filter.is_some()
+                    || self.participant_filter.is_some();
                 anyhow::ensure!(
                     !scoped || doc_type.is_none_or(|t| t == crate::search::DocType::DirectMessage),
-                    "Clear the active DM filters with ':conversation all' or ':sender all' before searching another document type."
+                    "Clear the active DM filters with ':conversation all', ':sender all', or ':participant all' before searching another document type."
                 );
                 self.type_filter = doc_type;
                 match doc_type {
@@ -1576,14 +1593,12 @@ impl ReplSession {
         let source_generation = self.storage.lexical_generation()?;
         let index_current = self.refresh_lexical_index()?;
         let start = std::time::Instant::now();
-        let room = self.conversation_filter.as_deref();
-        let sender = self.sender_filter.as_deref();
-        let message_ids = match (room, sender) {
-            (room, Some(id)) => Some(self.storage.sender_message_ids(id, room)?),
-            (Some(id), None) => Some(self.storage.conversation_message_ids(id)?),
-            (None, None) => None,
-        }
-        .map(Arc::new);
+        let dm_scope = self.storage.dm_search_scope(
+            self.conversation_filter.as_deref(),
+            self.sender_filter.as_deref(),
+            self.participant_filter.as_deref(),
+        )?;
+        let message_ids = dm_scope.as_ref().map(|scope| Arc::clone(&scope.message_ids));
         let scope = SearchScope {
             doc_type: if message_ids.is_some() {
                 Some(crate::search::DocType::DirectMessage)
@@ -1611,9 +1626,8 @@ impl ReplSession {
                         None,
                         scope.message_ids.as_deref(),
                     )?
-                } else if let Some(ids) = &scope.message_ids {
-                    self.storage
-                        .search_filtered_dms_fts(query, room, sender, ids.len())?
+                } else if let Some(dm) = &dm_scope {
+                    dm.search_fts(&self.storage, query, dm.message_ids.len())?
                 } else {
                     let limit = usize::try_from(self.storage.indexable_document_count()?)
                         .context("Invalid searchable document count")?;
@@ -2799,9 +2813,10 @@ fn parse_command(input: &str) -> Result<Command> {
                 .map_err(|_| anyhow::anyhow!("Invalid limit: {limit_str}"))?;
             Ok(Command::Limit { limit })
         }
-        "conversation" | ":conversation" | "sender" | ":sender" => {
+        "conversation" | ":conversation" | "sender" | ":sender" | "participant" | ":participant" => {
             let filter = match parts[0] {
                 "sender" | ":sender" => DmFilter::Sender,
+                "participant" | ":participant" => DmFilter::Participant,
                 _ => DmFilter::Conversation,
             };
             let value = input.trim_start()[parts[0].len()..].trim();
@@ -3111,6 +3126,11 @@ fn print_help(command: Option<&str>) {
             println!("{}", ":conversation <id|all>".cyan());
             println!("  Search DMs in one conversation. Use 'list conversations' to find its ID.");
             println!("  Use ':conversation all' to clear the filter.");
+        }
+        Some("participant" | ":participant") => {
+            println!("{}", ":participant <id|all>".cyan());
+            println!("  Search messages in rooms where this exact account was a member.");
+            println!("  Combine with :sender or :conversation. Use :participant all to clear.");
         }
         Some("sender" | ":sender") => {
             println!("{}", ":sender <id|all>".cyan());
@@ -4504,6 +4524,7 @@ mod tests {
             type_filter: None,
             conversation_filter: None,
             sender_filter: None,
+            participant_filter: None,
             history_entries: Vec::new(),
             last_results: vec![SearchResult {
                 result_type: crate::SearchResultType::DirectMessage,
@@ -4702,6 +4723,7 @@ mod tests {
             type_filter: None,
             conversation_filter: None,
             sender_filter: None,
+            participant_filter: None,
             history_entries: Vec::new(),
             last_results: Vec::new(),
             last_query: None,
@@ -4945,6 +4967,9 @@ mod tests {
             Command::DmFilter { filter: DmFilter::Sender, id: Some(id) } if id == "all"
         ));
         assert!(parse_command(":sender two ids").is_err());
+        assert!(matches!(parse_command(r#":participant "all""#)?,
+            Command::DmFilter { filter: DmFilter::Participant, id: Some(id) } if id == "all"));
+        assert!(parse_command(":participant two ids").is_err());
         session.execute_single(":type tweet")?;
         assert!(session.execute_single(":sender sender").is_err());
         assert!(session.execute_single(":conversation first").is_err());
@@ -4957,6 +4982,12 @@ mod tests {
             session.last_results.iter().all(|r| r.metadata["sender_id"] == "sender")
         );
         assert!(session.execute_single(":type tweet").is_err());
+        session.execute_single(":participant other")?;
+        assert!(session.last_results.is_empty());
+        assert!(session.format_prompt().contains("[participant "));
+        session.run_search("needle")?;
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(session.last_results[0].id, "shared");
         session.execute_single(":conversation first")?;
         assert!(session.last_results.is_empty());
         assert!(session.format_prompt().contains("[sender \"sender\"]"));
@@ -4986,7 +5017,9 @@ mod tests {
             assert_eq!(session.last_results[0].id, "shared");
             assert_eq!(session.last_results[0].metadata["sender_id"], "sender");
         }
-        // Warmed quality data must respect changes to either active filter.
+        session.execute_single(":participant all")?;
+        assert!(!session.format_prompt().contains("[participant "));
+        // Warmed quality data must respect changes to the active filters.
         session.execute_single(":sender other")?;
         assert!(session.last_results.is_empty());
         session.two_tier_config.blend_factor = 1.0;
@@ -6341,6 +6374,7 @@ mod tests {
             type_filter: None,
             conversation_filter: None,
             sender_filter: None,
+            participant_filter: None,
             history_entries: Vec::new(),
             last_results: Vec::new(),
             last_query: None,
