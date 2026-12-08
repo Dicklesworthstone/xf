@@ -412,6 +412,20 @@ pub struct GrokMessage {
     pub grok_mode: Option<String>,
 }
 
+impl GrokMessage {
+    /// Identity shared by indexed hits and archived transcript messages.
+    #[must_use]
+    pub fn search_document_id(&self) -> String {
+        format!(
+            "{}_{}_{}_{}",
+            self.chat_id,
+            self.created_at.timestamp(),
+            self.created_at.timestamp_subsec_nanos(),
+            self.sender
+        )
+    }
+}
+
 /// Archive metadata from manifest.js
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveInfo {

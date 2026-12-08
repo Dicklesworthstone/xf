@@ -1910,7 +1910,7 @@ impl SearchGenerations {
 
 struct SearchPage {
     results: Vec<SearchResult>,
-    contexts: Option<Vec<DmConversationContext>>,
+    contexts: Option<Vec<ConversationContext>>,
     storage: Storage,
     generations: SearchGenerations,
     elapsed: Duration,
@@ -2005,15 +2005,9 @@ fn collect_search_page(
         }
     }
     let dm_scope = args.conversation.is_some() || args.sender.is_some() || args.participant.is_some();
-    if (args.context || dm_scope)
-        && args
-            .types
-            .as_ref()
-            .is_some_and(|types| types.as_slice() != [SearchType::Dm])
-    {
-        let flag = if args.context {
-            "--context"
-        } else if args.conversation.is_some() {
+    let grok_context = args.context && args.types.as_deref() == Some(&[SearchType::Grok][..]);
+    if dm_scope && args.types.as_ref().is_some_and(|types| types.as_slice() != [SearchType::Dm]) {
+        let flag = if args.conversation.is_some() {
             "--conversation"
         } else if args.sender.is_some() {
             "--sender"
@@ -2021,6 +2015,11 @@ fn collect_search_page(
             "--participant"
         };
         anyhow::bail!("{flag} only supports --types dm.");
+    }
+    if args.context && !grok_context
+        && args.types.as_ref().is_some_and(|types| types.as_slice() != [SearchType::Dm])
+    {
+        anyhow::bail!("--context only supports --types dm or --types grok.");
     }
 
     if let Some(fields) = &args.fields {
@@ -2043,7 +2042,9 @@ fn collect_search_page(
 
     let source_generation = storage.lexical_generation()?;
     // Convert data types to search doc types
-    let doc_types: Option<Vec<search::DocType>> = if args.context || dm_scope {
+    let doc_types: Option<Vec<search::DocType>> = if grok_context {
+        Some(vec![search::DocType::GrokMessage])
+    } else if args.context || dm_scope {
         Some(vec![search::DocType::DirectMessage])
     } else {
         args.types.as_ref().and_then(|types| {
@@ -2784,7 +2785,7 @@ fn collect_search_page(
     // Hydrating whole conversations can span multiple SQLite reads. Finish
     // those reads before checking the source and vector generations.
     let contexts = (single_archive && args.context)
-        .then(|| build_dm_context(&results, &storage))
+        .then(|| build_context(&results, &storage))
         .transpose()?;
     let primary = if primary_used {
         let meta = cache.meta().context("Missing primary vector cache metadata")?;
@@ -2876,7 +2877,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
     }
 
     if let Some(contexts) = contexts {
-        output_dm_context(cli, &contexts, config.search.highlight, output)?;
+        output_conversation_context(cli, &contexts, config.search.highlight, output)?;
         return Ok(());
     }
 
@@ -3034,91 +3035,105 @@ fn has_embeddings_for_types(cache: &VectorIndexCache, doc_types: Option<&[search
     })
 }
 
-#[derive(Serialize)]
-struct DmConversationContext {
-    conversation_id: String,
-    messages: Vec<DmContextMessage>,
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+enum ConversationId {
+    #[serde(rename = "conversation_id")]
+    Dm(String),
+    #[serde(rename = "chat_id")]
+    Grok(String),
+}
+
+impl ConversationId {
+    fn from_result(row: &SearchResult) -> Result<Self> {
+        match row.result_type {
+            SearchResultType::DirectMessage => row.metadata["conversation_id"]
+                .as_str().map(|id| Self::Dm(id.to_owned())).context("DM missing conversation_id"),
+            SearchResultType::GrokMessage => row.metadata["chat_id"]
+                .as_str().map(|id| Self::Grok(id.to_owned())).context("Grok message missing chat_id"),
+            _ => anyhow::bail!("Search result has no conversation"),
+        }
+    }
 }
 
 #[derive(Serialize)]
-struct DmContextMessage {
+struct ConversationContext {
+    #[serde(flatten)]
+    id: ConversationId,
+    messages: Vec<ContextMessage>,
+}
+
+#[derive(Serialize)]
+struct ContextMessage {
     id: String,
-    sender_id: String,
-    recipient_id: String,
-    text: String,
-    created_at: DateTime<Utc>,
-    urls: Vec<TweetUrl>,
-    media_urls: Vec<String>,
+    #[serde(flatten)]
+    content: ContextContent,
     is_match: bool,
     highlights: Vec<String>,
 }
 
-fn build_dm_context(
-    results: &[SearchResult],
-    storage: &Storage,
-) -> Result<Vec<DmConversationContext>> {
-    let mut conversation_order = Vec::new();
-    let mut seen = HashSet::new();
-    let mut matches: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ContextContent {
+    Dm {
+        sender_id: String,
+        recipient_id: String,
+        text: String,
+        created_at: DateTime<Utc>,
+        urls: Vec<TweetUrl>,
+        media_urls: Vec<String>,
+    },
+    Grok(xf::GrokMessage),
+}
 
+fn build_context(results: &[SearchResult], storage: &Storage) -> Result<Vec<ConversationContext>> {
+    let mut order = Vec::new();
+    let mut matches: HashMap<ConversationId, HashMap<&str, &[String]>> = HashMap::new();
     for result in results {
-        let conv_id = result
-            .metadata
-            .get("conversation_id")
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| anyhow::anyhow!("DM result missing conversation_id metadata"))?;
-        let conv_id = conv_id.to_string();
-
-        if seen.insert(conv_id.clone()) {
-            conversation_order.push(conv_id.clone());
-        }
-
-        matches
-            .entry(conv_id)
-            .or_default()
-            .entry(result.id.clone())
-            .or_insert_with(|| result.highlights.clone());
-    }
-
-    let mut contexts = Vec::with_capacity(conversation_order.len());
-    for conversation_id in conversation_order {
-        let messages = storage.get_conversation_messages(&conversation_id)?;
-        let mut context_messages = Vec::with_capacity(messages.len());
-
-        let message_matches = matches.get(&conversation_id);
-        for message in messages {
-            let (is_match, highlights) = match message_matches {
-                Some(match_map) => match_map
-                    .get(&message.id)
-                    .map_or((false, Vec::new()), |items| (true, items.clone())),
-                None => (false, Vec::new()),
-            };
-
-            context_messages.push(DmContextMessage {
-                id: message.id,
-                sender_id: message.sender_id,
-                recipient_id: message.recipient_id,
-                text: message.text,
-                created_at: message.created_at,
-                urls: message.urls,
-                media_urls: message.media_urls,
-                is_match,
-                highlights,
-            });
-        }
-
-        contexts.push(DmConversationContext {
-            conversation_id,
-            messages: context_messages,
+        let id = ConversationId::from_result(result)?;
+        let hits = matches.entry(id.clone()).or_insert_with(|| {
+            order.push(id);
+            HashMap::new()
         });
+        hits.insert(result.id.as_str(), &result.highlights);
     }
 
+    let mut contexts = Vec::with_capacity(order.len());
+    for id in order {
+        let hits = &matches[&id];
+        let mut messages = Vec::new();
+        let mut add = |message_id: String, content| {
+            let highlights = hits.get(message_id.as_str());
+            messages.push(ContextMessage {
+                id: message_id,
+                content,
+                is_match: highlights.is_some(),
+                highlights: highlights.copied().unwrap_or_default().to_vec(),
+            });
+            Ok(())
+        };
+        match &id {
+            ConversationId::Dm(room) => storage.visit_conversation_messages(room, None, |msg| {
+                add(msg.id, ContextContent::Dm {
+                    sender_id: msg.sender_id,
+                    recipient_id: msg.recipient_id,
+                    text: msg.text,
+                    created_at: msg.created_at,
+                    urls: msg.urls,
+                    media_urls: msg.media_urls,
+                })
+            })?,
+            ConversationId::Grok(chat) => storage.visit_grok_conversation_messages(chat, None, |msg| {
+                add(msg.search_document_id(), ContextContent::Grok(msg))
+            })?,
+        }
+        contexts.push(ConversationContext { id, messages });
+    }
     Ok(contexts)
 }
 
-fn output_dm_context(
+fn output_conversation_context(
     cli: &Cli,
-    contexts: &[DmConversationContext],
+    contexts: &[ConversationContext],
     highlight_enabled: bool,
     output: &Output,
 ) -> Result<()> {
@@ -3135,7 +3150,7 @@ fn output_dm_context(
             output.print_data(&serde_json::to_string_pretty(contexts)?);
         }
         OutputFormat::Text => {
-            print_dm_context_text(contexts, highlight_enabled, output);
+            print_context_text(contexts, highlight_enabled, output);
         }
         OutputFormat::Toon => {
             let json = serde_json::to_value(contexts)?;
@@ -3150,28 +3165,32 @@ fn output_dm_context(
     Ok(())
 }
 
-fn print_dm_context_text(
-    contexts: &[DmConversationContext],
+fn print_context_text(
+    contexts: &[ConversationContext],
     highlight_enabled: bool,
     output: &Output,
 ) {
     for context in contexts {
-        output.print(&format!(
-            "[bold cyan]Conversation[/] [dim]{}[/]",
-            context.conversation_id
-        ));
+        let (label, id) = match &context.id {
+            ConversationId::Dm(id) => ("Conversation", id),
+            ConversationId::Grok(id) => ("Grok chat", id),
+        };
+        output.print(&format!("[bold cyan]{label}[/] [dim]{id}[/]"));
         output.print(&format!("[dim]{}[/]", "─".repeat(CONTENT_DIVIDER_WIDTH)));
 
         for message in &context.messages {
-            let timestamp = format_relative_date(message.created_at);
-            output.print(&format!(
-                "[dim]{} {} → {}[/]",
-                timestamp,
-                format_short_id(&message.sender_id),
-                format_short_id(&message.recipient_id)
-            ));
+            let (created_at, author, text) = match &message.content {
+                ContextContent::Dm { sender_id, recipient_id, text, created_at, .. } => (
+                    *created_at,
+                    format!("{} → {}", format_short_id(sender_id), format_short_id(recipient_id)),
+                    text,
+                ),
+                ContextContent::Grok(msg) => (msg.created_at, msg.sender.clone(), &msg.message),
+            };
+            let timestamp = format_relative_date(created_at);
+            output.print(&format!("[dim]{timestamp} {author}[/]"));
 
-            let lines = textwrap::wrap(&message.text, 78);
+            let lines = textwrap::wrap(text, 78);
             for line in lines {
                 if highlight_enabled && message.is_match {
                     output.print(&format!("  [bold yellow]{line}[/]"));

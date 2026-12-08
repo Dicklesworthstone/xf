@@ -1,9 +1,9 @@
 //! Search independently indexed accounts and merge one globally paginated result set.
 
 use super::{
-    Cli, Config, DmConversationContext, Output, OutputFormat, SearchDates, SearchGenerations, SearchResult, SearchTarget,
-    SortOrder, Storage, build_dm_context, collect_search_page, engagement_score,
-    filter_results_fields, print_dm_context_text, print_result, search_limit,
+    Cli, Config, ConversationContext, ConversationId, Output, OutputFormat, SearchDates, SearchGenerations, SearchResult, SearchTarget,
+    SortOrder, Storage, build_context, collect_search_page, engagement_score,
+    filter_results_fields, print_context_text, print_result, search_limit,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -215,13 +215,7 @@ fn contexts(
     let mut order = Vec::new();
     let mut seen = HashSet::new();
     for hit in hits {
-        let room = hit
-            .result
-            .metadata
-            .get("conversation_id")
-            .and_then(serde_json::Value::as_str)
-            .context("DM result missing conversation ID")?
-            .to_owned();
+        let room = ConversationId::from_result(&hit.result)?;
         let key = (hit.source, room);
         if seen.insert(key.clone()) {
             order.push(key);
@@ -234,15 +228,15 @@ fn contexts(
         .enumerate()
         .filter(|(_, rows)| !rows.is_empty())
     {
-        for room in build_dm_context(messages, &sources[i].storage)? {
-            found.insert((i, room.conversation_id.clone()), room);
+        for room in build_context(messages, &sources[i].storage)? {
+            found.insert((i, room.id.clone()), room);
         }
     }
     #[derive(Serialize)]
     struct Transcript<'a> {
         source: &'a Archive,
         #[serde(flatten)]
-        room: DmConversationContext,
+        room: ConversationContext,
     }
     verify_sources(sources)?;
     let mut rows = Vec::new();
@@ -250,10 +244,10 @@ fn contexts(
         let source = &sources[key.0].archive;
         let room = found
             .remove(&key)
-            .context("Missing selected DM conversation")?;
+            .context("Missing selected conversation")?;
         if cli.format == OutputFormat::Text {
             output.print(&source.label());
-            print_dm_context_text(std::slice::from_ref(&room), highlight, output);
+            print_context_text(std::slice::from_ref(&room), highlight, output);
         } else {
             rows.push(Transcript { source, room });
         }

@@ -247,3 +247,67 @@ fn searches_independent_archives_and_paginates_before_context_hydration() {
     }
     assert!(!missing.exists());
 }
+
+#[test]
+fn grok_context_expands_only_the_selected_hits_in_their_own_archives() {
+    use xf::model::GrokMessage;
+
+    let dir = tempdir().unwrap();
+    let source = |account: &str| {
+        let db = dir.path().join(format!("{account}.db"));
+        let index = dir.path().join(format!("{account}-index"));
+        let mut store = Storage::open(&db).unwrap();
+        let messages: Vec<_> = [
+            ("chat_shared", "user", "needle", "2026-01-01T00:00:00.100Z"),
+            ("chat_shared", "bot", "surrounding reply", "2026-01-01T00:00:00.101Z"),
+            ("chat_shared", "user", "needle again", "2026-01-02T00:00:00Z"),
+            ("elsewhere", "bot", "private", "2026-01-03T00:00:00Z"),
+        ].into_iter().map(|(chat, sender, text, time)| GrokMessage {
+            chat_id: chat.into(),
+            message: format!("{account} {text}"),
+            sender: sender.into(),
+            created_at: time.parse().unwrap(),
+            grok_mode: Some("fun".into()),
+        }).collect();
+        store.store_grok_messages(&messages).unwrap();
+        if account == "one" {
+            let engine = xf::SearchEngine::open(&index).unwrap();
+            let mut writer = engine.writer(50_000_000).unwrap();
+            engine.index_grok_messages(&mut writer, &messages).unwrap();
+            engine.commit_for_storage(&mut writer, &store).unwrap();
+        }
+        (db, index)
+    };
+    let one = source("one");
+    let two = source("two");
+    for federated in [false, true] {
+        let mut cmd = cargo_bin_cmd!("xf");
+        cmd.env("XDG_CONFIG_HOME", dir.path());
+        let account = if federated {
+            cmd.args(["search-all", "needle", "--source"]).arg(&one.0).arg(&one.1)
+                .arg("--source").arg(&two.0).arg(&two.1).args(["--offset", "1"]);
+            "two"
+        } else {
+            cmd.arg("--db").arg(&one.0).arg("--index").arg(&one.1).args(["search", "needle"]);
+            "one"
+        };
+        let result = cmd.args(["--types", "grok", "--context", "--mode", "lexical",
+            "--sort", "date", "--limit", "1", "--format", "json"]).assert().success();
+        let chats: Vec<Value> = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0]["chat_id"], "chat_shared");
+        if federated {
+            assert_eq!(chats[0]["source"]["database"].as_str(), two.0.canonicalize().unwrap().to_str());
+        }
+        let messages = chats[0]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        for (row, (body, matched)) in messages.iter().zip([
+            ("needle", true), ("surrounding reply", false), ("needle again", false)
+        ]) {
+            assert_eq!(row["message"], format!("{account} {body}"));
+            assert_eq!(row["is_match"], matched);
+            assert_eq!(row["grok_mode"], "fun");
+        }
+        assert_eq!(messages[0]["created_at"], "2026-01-01T00:00:00.100Z");
+    }
+}

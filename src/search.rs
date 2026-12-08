@@ -727,18 +727,7 @@ impl SearchEngine {
         let (id_field, text_field, prefix_field, type_field, created_at_field, metadata_field) =
             self.get_fields();
 
-        let doc_ids: Vec<String> = messages
-            .iter()
-            .map(|msg| {
-                format!(
-                    "{}_{}_{}_{}",
-                    msg.chat_id,
-                    msg.created_at.timestamp(),
-                    msg.created_at.timestamp_subsec_nanos(),
-                    msg.sender
-                )
-            })
-            .collect();
+        let doc_ids: Vec<String> = messages.iter().map(GrokMessage::search_document_id).collect();
         Self::delete_existing_docs(
             writer,
             id_field,

@@ -310,10 +310,10 @@ pub struct SearchArgs {
     #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub participant: Option<String>,
 
-    /// Show full conversation context for DM searches.
+    /// Show the conversations containing this page's matches, oldest message first.
     ///
-    /// Implies --types dm. Displays all messages in matching conversations
-    /// with search hits highlighted. Works with text and JSON formats.
+    /// Defaults to DMs. Use --types grok to show complete Grok chats.
+    /// Only messages matched on this page are highlighted.
     #[arg(long, short = 'c')]
     pub context: bool,
 

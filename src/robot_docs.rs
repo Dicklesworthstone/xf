@@ -384,7 +384,7 @@ fn commands() -> Vec<CommandDoc> {
                 FlagDoc {
                     name: "--context".into(),
                     short: Some("-c".into()),
-                    description: "Return full DM conversation context for matching messages".into(),
+                    description: "Return complete conversations containing matching messages (DM by default, or --types grok)".into(),
                     default: None,
                     required: false,
                 },

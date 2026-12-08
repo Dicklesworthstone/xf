@@ -141,7 +141,7 @@ Key Flags
 --format csv                          # Spreadsheet export
 --limit 50                            # Results count (default: 20)
 --offset 20                           # Pagination
---context                             # Full DM conversation thread (--types dm only)
+--context                             # Full conversation (DM by default, or --types grok)
 --since "2024-01-01"                  # Date filter (supports natural language)
 --until "last week"                   # Date filter
 --sort date|date_desc|relevance|engagement
@@ -172,7 +172,7 @@ Notes
 
 - First search after restart may be slower (index loading). Subsequent searches <10ms.
 - Semantic mode uses hash-based similarity by default. Run `xf index --semantic` for true semantic embeddings.
-- --context only works with --types dm — shows full conversation around matches.
+- --context shows the complete DM conversation around a match. Add --types grok for a Grok chat.
 - All data stays local. No network access during search; optional model download only when you enable `--semantic`.
 ```
 
@@ -617,6 +617,7 @@ xf search "query" --format compact
 # DM context: show full conversation with matches highlighted
 xf search "meeting" --types dm --context
 xf search "meeting" --types dm --context --format json
+xf search "debugging" --types grok --context --format json
 ```
 
 To search one conversation, copy its `conversation_id` from `xf list conversations --format json`, then run `xf search "meeting" --conversation "$conversation_id"`. The restriction applies before keyword and vector ranking, reranking, and pagination in every search mode. To find what one person wrote across direct and group conversations, run `xf search "meeting" --sender "$sender_id"`. Combine `--sender` and `--conversation` to search that person's messages in one conversation. To search both sides of conversations with an account, including groups where they appear only in membership events, use `--participant ID`. For example, `xf search "meeting" --participant 123 --sender 456` finds what account 456 wrote in rooms that included 123. All three filters imply `--types dm`. Add `--context` to read the whole conversation with just the matching messages marked.
