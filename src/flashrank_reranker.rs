@@ -19,10 +19,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use ndarray::Array2;
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::TensorRef;
-use tokenizers::Tokenizer;
+use tokenizers::{Encoding, Tokenizer};
+
+use crate::reranker::passages::PassageTokenizer;
 
 use crate::reranker::{Reranker, RerankerError, RerankerResult};
 
@@ -43,8 +44,7 @@ const REQUIRED_FILES: &[&str] = &["model.onnx", "tokenizer.json"];
 /// Uses a distilled MiniLM variant (~4MB) for fast CPU reranking.
 pub struct FlashRankReranker {
     session: Mutex<Session>,
-    tokenizer: Tokenizer,
-    max_length: usize,
+    passages: PassageTokenizer,
     name: String,
     _model_dir: PathBuf,
 }
@@ -72,6 +72,8 @@ impl FlashRankReranker {
         let tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| RerankerError::Internal(format!("failed to load tokenizer: {e}")))?;
 
+        let passages = PassageTokenizer::new(tokenizer, MAX_SEQ_LEN)?;
+
         // Load ONNX model
         let model_path = model_dir.join("model.onnx");
         let session = Session::builder()
@@ -85,8 +87,7 @@ impl FlashRankReranker {
 
         Ok(Self {
             session: Mutex::new(session),
-            tokenizer,
-            max_length: MAX_SEQ_LEN,
+            passages,
             name: MODEL_NAME.to_string(),
             _model_dir: model_dir.to_path_buf(),
         })
@@ -148,77 +149,9 @@ impl FlashRankReranker {
 
     /// Batch score multiple query-document pairs.
     #[allow(clippy::significant_drop_tightening)] // Session lock needed throughout inference
-    fn score_batch(&self, query: &str, documents: &[&str]) -> RerankerResult<Vec<f32>> {
-        if documents.is_empty() {
-            return Ok(vec![]);
-        }
-
-        // Tokenize all pairs
-        let mut all_input_ids = Vec::with_capacity(documents.len());
-        let mut all_attention_masks = Vec::with_capacity(documents.len());
-        let mut all_type_ids = Vec::with_capacity(documents.len());
-
-        for doc in documents {
-            let encoding = self
-                .tokenizer
-                .encode((query, *doc), true)
-                .map_err(|e| RerankerError::Internal(format!("tokenization failed: {e}")))?;
-
-            // Truncate if needed
-            let ids = encoding.get_ids();
-            let mask = encoding.get_attention_mask();
-            let type_ids = encoding.get_type_ids();
-
-            let len = ids.len().min(self.max_length);
-            all_input_ids.push(ids[..len].to_vec());
-            all_attention_masks.push(mask[..len].to_vec());
-            all_type_ids.push(type_ids[..len].to_vec());
-        }
-
-        // Pad to uniform length
-        let max_len = all_input_ids.iter().map(Vec::len).max().unwrap_or(0);
-
-        let mut input_ids_flat = Vec::with_capacity(documents.len() * max_len);
-        let mut attention_mask_flat = Vec::with_capacity(documents.len() * max_len);
-        let mut type_ids_flat = Vec::with_capacity(documents.len() * max_len);
-
-        for i in 0..documents.len() {
-            let ids = &all_input_ids[i];
-            let mask = &all_attention_masks[i];
-            let types = &all_type_ids[i];
-
-            // Add tokens
-            for &id in ids {
-                input_ids_flat.push(i64::from(id));
-            }
-            for &m in mask {
-                attention_mask_flat.push(i64::from(m));
-            }
-            for &t in types {
-                type_ids_flat.push(i64::from(t));
-            }
-
-            // Pad to max_len
-            let padding = max_len - ids.len();
-            input_ids_flat.extend(std::iter::repeat_n(0i64, padding));
-            attention_mask_flat.extend(std::iter::repeat_n(0i64, padding));
-            type_ids_flat.extend(std::iter::repeat_n(0i64, padding));
-        }
-
-        // Create tensors
-        let batch_size = documents.len();
-        let input_ids =
-            Array2::from_shape_vec((batch_size, max_len), input_ids_flat).map_err(|e| {
-                RerankerError::Internal(format!("failed to create input_ids tensor: {e}"))
-            })?;
-        let attention_mask = Array2::from_shape_vec((batch_size, max_len), attention_mask_flat)
-            .map_err(|e| {
-                RerankerError::Internal(format!("failed to create attention_mask tensor: {e}"))
-            })?;
-        let token_type_ids =
-            Array2::from_shape_vec((batch_size, max_len), type_ids_flat).map_err(|e| {
-                RerankerError::Internal(format!("failed to create token_type_ids tensor: {e}"))
-            })?;
+    fn score_batch(&self, pairs: &[Encoding]) -> RerankerResult<Vec<f32>> {
+        let batch_size = pairs.len();
+        let [input_ids, attention_mask, token_type_ids] = self.passages.inputs(pairs);
 
         // Run inference. ort rc.11 tightened `Session::run` to take
         // &mut self, so the lock-guard binding needs to be mut.
@@ -277,19 +210,9 @@ impl FlashRankReranker {
 
 impl Reranker for FlashRankReranker {
     fn rerank(&self, query: &str, documents: &[&str]) -> RerankerResult<Vec<f32>> {
-        if documents.is_empty() {
-            return Ok(vec![]);
-        }
-
-        // Process in batches
-        let mut all_scores = Vec::with_capacity(documents.len());
-
-        for chunk in documents.chunks(BATCH_SIZE) {
-            let batch_scores = self.score_batch(query, chunk)?;
-            all_scores.extend(batch_scores);
-        }
-
-        Ok(all_scores)
+        self.passages.score(query, documents, BATCH_SIZE, |pairs| {
+            self.score_batch(pairs)
+        })
     }
 
     fn model_name(&self) -> &str {
@@ -297,7 +220,7 @@ impl Reranker for FlashRankReranker {
     }
 
     fn max_length(&self) -> usize {
-        self.max_length
+        self.passages.max_length()
     }
 }
 

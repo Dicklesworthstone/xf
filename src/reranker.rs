@@ -3,6 +3,8 @@
 //! Rerankers take a query and candidate documents, returning relevance scores
 //! suitable for re-sorting a top-N candidate set.
 
+pub(crate) mod passages;
+
 use asupersync::Cx;
 use frankensearch_core::{
     RerankDocument, RerankScore, Reranker as FrankensearchReranker, SearchError, SearchFuture,
