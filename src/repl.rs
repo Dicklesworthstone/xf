@@ -382,7 +382,7 @@ pub fn render_repl_help(output: &Output) {
         println!("  refine <filter> - Filter current results (r)");
         println!("  more            - Show next page of results (m)");
         println!("  show <number>   - Show full result details");
-        println!("  context [n]     - Read the DM conversation or tweet thread around a result");
+        println!("  context [n]     - Read a DM conversation, Grok chat, or tweet thread");
         println!("  export [format] - Export results as json/csv (e)");
         println!("  stats           - Show archive statistics");
         return;
@@ -405,7 +405,10 @@ pub fn render_repl_help(output: &Output) {
                 ":mode <mode>",
                 "Switch search mode (hybrid|lexical|semantic|two-tier)",
             ),
-            ("context [n]", "Read a DM conversation or tweet thread"),
+            (
+                "context [n]",
+                "Read a DM conversation, Grok chat, or tweet thread",
+            ),
             (":history", "Show search history"),
             (":status", "Show archive and index status"),
             (":clear", "Clear screen"),
@@ -438,7 +441,10 @@ pub fn render_repl_help(output: &Output) {
                 ":mode <mode>",
                 "Switch search mode (hybrid|lexical|semantic|two-tier)",
             ),
-            ("context [n]", "Read a DM conversation or tweet thread"),
+            (
+                "context [n]",
+                "Read a DM conversation, Grok chat, or tweet thread",
+            ),
             (":history", "Show search history"),
             (":status", "Show archive and index status"),
             (":clear", "Clear screen"),
@@ -2657,6 +2663,43 @@ impl ReplSession {
                 }
                 PromptContext::InConversation(conversation.to_string())
             }
+            crate::SearchResultType::GrokMessage => {
+                let chat = result
+                    .metadata
+                    .get("chat_id")
+                    .and_then(|id| id.as_str())
+                    .context("Grok result has no chat ID")?;
+                let mut messages = Vec::new();
+                self.storage
+                    .visit_grok_conversation_messages(chat, None, |message| {
+                        messages.push(message);
+                        Ok(())
+                    })?;
+                check_generation()?;
+                anyhow::ensure!(
+                    messages
+                        .iter()
+                        .any(|message| message.search_document_id() == result.id),
+                    "Selected Grok message is missing from the archived chat"
+                );
+                writeln!(out, "Grok chat {chat}")?;
+                for message in messages {
+                    let id = message.search_document_id();
+                    let marker = if id == result.id { ">" } else { " " };
+                    write!(
+                        out,
+                        "{marker} {}  {}",
+                        message.created_at.to_rfc3339(),
+                        message.sender
+                    )?;
+                    if let Some(mode) = message.grok_mode.as_deref().filter(|mode| !mode.is_empty())
+                    {
+                        write!(out, " (mode: {mode})")?;
+                    }
+                    writeln!(out, "  [{id}]\n  {}", message.message)?;
+                }
+                PromptContext::WithResults(self.last_results.len())
+            }
             crate::SearchResultType::Tweet => {
                 let thread = self.storage.get_tweet_thread(&result.id)?;
                 check_generation()?;
@@ -2677,7 +2720,7 @@ impl ReplSession {
                 }
                 PromptContext::WithResults(self.last_results.len())
             }
-            _ => anyhow::bail!("Context is available for tweets and direct messages"),
+            _ => anyhow::bail!("Context is available for tweets, direct messages, and Grok chats"),
         };
         self.last_selected = Some(position);
         Ok(())
@@ -3185,7 +3228,9 @@ fn print_help(command: Option<&str>) {
         }
         Some("context") => {
             println!("{}", "context [result-number]".cyan());
-            println!("  Read the archived conversation or tweet thread in chronological order.");
+            println!(
+                "  Read the archived DM conversation, Grok chat, or tweet thread in chronological order."
+            );
             println!("  Without a number, use the last result selected by show or context.");
             println!("  The > marker identifies the selected result.");
         }
@@ -3225,7 +3270,7 @@ fn print_help(command: Option<&str>) {
             println!("  refine <filter> - filter current results (r)");
             println!("  more            - show next page of results (m)");
             println!("  show <number>   - show full result details");
-            println!("  context [n]     - read a DM conversation or tweet thread");
+            println!("  context [n]     - read a DM conversation, Grok chat, or tweet thread");
             println!("  export [format] - export results as json/csv (e)");
             println!("  stats           - show archive statistics");
             println!("  set <n> <val>   - set a named variable");
@@ -4682,6 +4727,226 @@ mod tests {
         assert!(error.to_string().contains("Archive changed"));
         assert!(output.is_empty());
         assert_eq!(session.last_selected, Some(tweet_pos));
+        Ok(())
+    }
+
+    #[test]
+    fn grok_context_preserves_precise_identity_and_the_search_snapshot() -> Result<()> {
+        use crate::model::GrokMessage;
+
+        let chat = "grok_雪_exact";
+        let messages: Vec<_> = [
+            (
+                chat,
+                "user",
+                "2025-01-02T00:00:00Z",
+                "opening question",
+                None,
+            ),
+            (
+                chat,
+                "user",
+                "2025-01-02T00:00:00.100000001Z",
+                "needle selected message",
+                Some("deepsearch"),
+            ),
+            (
+                chat,
+                "assistant",
+                "2025-01-02T00:00:00.100000001Z",
+                "same instant other role",
+                Some("think"),
+            ),
+            (
+                chat,
+                "user",
+                "2025-01-02T00:00:00.100000002Z",
+                "same role next nanosecond",
+                None,
+            ),
+            (
+                chat,
+                "assistant",
+                "2025-01-02T00:00:00.900Z",
+                "closing answer",
+                None,
+            ),
+            (
+                "grok_雪_exact_more",
+                "user",
+                "2025-01-02T00:00:00.100000001Z",
+                "needle neighboring chat",
+                None,
+            ),
+        ]
+        .into_iter()
+        .map(|(chat_id, sender, created_at, message, mode)| {
+            Ok(GrokMessage {
+                chat_id: chat_id.into(),
+                sender: sender.into(),
+                created_at: created_at.parse()?,
+                message: message.into(),
+                grok_mode: mode.map(str::to_owned),
+            })
+        })
+        .collect::<Result<_>>()?;
+        let selected_id = messages[1].search_document_id();
+
+        for with_index in [false, true] {
+            let mut storage = Storage::open_memory()?;
+            storage.store_grok_messages(&messages)?;
+            let search = if with_index {
+                let search = SearchEngine::open_memory()?;
+                let mut writer = search.writer(15_000_000)?;
+                search.index_grok_messages(&mut writer, &messages)?;
+                search.commit_for_storage(&mut writer, &storage)?;
+                drop(writer);
+                Some(search)
+            } else {
+                None
+            };
+            let mut session = make_stats_test_session(storage);
+            session.search = search;
+            session.search_mode = SearchMode::Lexical;
+            session.type_filter = Some(crate::search::DocType::GrokMessage);
+            session.page_size = 1;
+            session.run_search("needle")?;
+            assert_eq!(session.last_results.len(), 2);
+            let position = session
+                .last_results
+                .iter()
+                .position(|row| row.id == selected_id)
+                .unwrap();
+            session.run_more()?;
+            session.run_show(position + 1)?;
+            let snapshot = serde_json::to_value(&session.last_results)?;
+            let query = session.last_query.clone();
+            let generation = session.result_generation.clone();
+            let dates_from_index = session.result_dates_from_index;
+            let page = (
+                session.current_offset,
+                session.next_offset,
+                session.page_size,
+            );
+            let mut exported_before = Vec::new();
+            session.write_export(ExportFormat::Jsonl, &mut exported_before)?;
+
+            let mut output = Vec::new();
+            session.run_context(None, &mut output)?;
+            let transcript = std::str::from_utf8(&output)?;
+            assert!(transcript.starts_with(&format!("Grok chat {chat}\n")));
+            assert!(transcript.contains(&format!(
+                "> 2025-01-02T00:00:00.100000001+00:00  user (mode: deepsearch)  [{selected_id}]"
+            )));
+            assert!(transcript.contains("assistant (mode: think)"));
+            assert_eq!(
+                transcript
+                    .lines()
+                    .filter(|line| line.starts_with("> "))
+                    .count(),
+                1
+            );
+            let chronological = [
+                "opening question",
+                "same instant other role",
+                "needle selected message",
+                "same role next nanosecond",
+                "closing answer",
+            ]
+            .map(|body| transcript.find(body).unwrap());
+            assert!(chronological.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(!transcript.contains("neighboring chat"));
+            assert_eq!(session.last_selected, Some(position));
+            assert!(matches!(
+                session.prompt_context,
+                PromptContext::WithResults(2)
+            ));
+
+            let mut repeated = Vec::new();
+            session.run_context(Some(position + 1), &mut repeated)?;
+            assert_eq!(output, repeated);
+            assert_eq!(serde_json::to_value(&session.last_results)?, snapshot);
+            assert_eq!(session.last_query, query);
+            assert_eq!(session.result_generation, generation);
+            assert_eq!(session.result_dates_from_index, dates_from_index);
+            assert_eq!(
+                (
+                    session.current_offset,
+                    session.next_offset,
+                    session.page_size
+                ),
+                page
+            );
+            let mut exported_after = Vec::new();
+            session.write_export(ExportFormat::Jsonl, &mut exported_after)?;
+            assert_eq!(exported_before, exported_after);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grok_context_rejects_missing_or_stale_messages_without_output_or_state_changes() -> Result<()>
+    {
+        let message = crate::model::GrokMessage {
+            chat_id: "chat".into(),
+            sender: "user".into(),
+            created_at: "2025-01-02T00:00:00.100000001Z".parse()?,
+            message: "needle selected message".into(),
+            grok_mode: None,
+        };
+        let mut storage = Storage::open_memory()?;
+        storage.store_grok_messages(std::slice::from_ref(&message))?;
+        let mut session = make_stats_test_session(storage);
+        session.search_mode = SearchMode::Lexical;
+        session.run_search("needle")?;
+        let original = session.last_results[0].clone();
+
+        for chat in [serde_json::Value::Null, serde_json::json!("missing-chat")] {
+            session.last_results[0].metadata["chat_id"] = chat;
+            let snapshot = serde_json::to_value(&session.last_results)?;
+            let mut output = Vec::new();
+            assert!(session.run_context(Some(1), &mut output).is_err());
+            assert!(output.is_empty());
+            assert!(session.last_selected.is_none());
+            assert!(matches!(
+                session.prompt_context,
+                PromptContext::WithResults(1)
+            ));
+            assert_eq!(serde_json::to_value(&session.last_results)?, snapshot);
+        }
+
+        session.last_results[0] = original.clone();
+        session.last_results[0].id = "message-no-longer-present".into();
+        let missing = serde_json::to_value(&session.last_results)?;
+        let mut output = Vec::new();
+        let error = session.run_context(Some(1), &mut output).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Selected Grok message is missing")
+        );
+        assert!(output.is_empty());
+        assert!(session.last_selected.is_none());
+        assert_eq!(serde_json::to_value(&session.last_results)?, missing);
+
+        session.last_results[0] = original;
+        session.run_context(Some(1), &mut Vec::new())?;
+        let snapshot = serde_json::to_value(&session.last_results)?;
+        let page = (session.current_offset, session.next_offset);
+        let mut changed = message;
+        changed.message = "updated conversation body".into();
+        session.storage.store_grok_messages(&[changed])?;
+        let mut output = Vec::new();
+        let error = session.run_context(None, &mut output).unwrap_err();
+        assert!(error.to_string().contains("Archive changed"));
+        assert!(output.is_empty());
+        assert_eq!(session.last_selected, Some(0));
+        assert!(matches!(
+            session.prompt_context,
+            PromptContext::WithResults(1)
+        ));
+        assert_eq!((session.current_offset, session.next_offset), page);
+        assert_eq!(serde_json::to_value(&session.last_results)?, snapshot);
         Ok(())
     }
 
