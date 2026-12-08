@@ -71,3 +71,28 @@ fn wrapped_legacy_zip_can_be_searched_and_extracted() {
     assert!(String::from_utf8_lossy(&run.stderr).contains("Multiple archive manifests"));
     assert_eq!(std::fs::read_to_string(extracted.join("data/js/tweets/2012_03.js")).unwrap(), MONTH);
 }
+
+#[test]
+fn doctor_distinguishes_a_short_legacy_export_from_a_broken_month() {
+    use xf::doctor::{CheckStatus, validate_archive};
+    let root = tempfile::tempdir().unwrap();
+    let js = root.path().join("data/js");
+    std::fs::create_dir_all(js.join("tweets")).unwrap();
+    for (name, contents) in [
+        ("user_details.js", USER),
+        ("tweet_index.js", INDEX),
+        ("payload_details.js", r#"var payload_details = {"tweets":4};"#),
+        ("tweets/2012_03.js", MONTH),
+    ] {
+        std::fs::write(js.join(name), contents).unwrap();
+    }
+    let checks = validate_archive(root.path()).unwrap();
+    assert!(checks.iter().any(|check| check.name == "Archived tweet total"
+        && check.status == CheckStatus::Warning && check.message.contains("1 of 4")));
+    assert!(!checks.iter().any(|check| check.status == CheckStatus::Error));
+
+    std::fs::write(js.join("tweets/2012_03.js"), "Grailbird.data.tweets_2012_03 = [").unwrap();
+    let checks = validate_archive(root.path()).unwrap();
+    assert!(checks.iter().any(|check| check.name == "Parse: Tweets"
+        && check.status == CheckStatus::Error && check.message.contains("2012_03.js")));
+}

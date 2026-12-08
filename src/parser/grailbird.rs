@@ -14,6 +14,7 @@ pub(super) struct Grailbird {
     pub(super) info: ArchiveInfo,
     // The index can declare an expected raw status count for each month.
     pub(super) months: BTreeMap<PathBuf, Option<u64>>,
+    pub(super) shortfall: Option<(u64, u64)>,
 }
 
 /// Recognize only the JS inputs used by the original Twitter archive viewer.
@@ -77,7 +78,7 @@ impl Grailbird {
         };
         let payload = parser.read_data_file("js/payload_details.js")
             .context("Reading Grailbird payload_details.js")?;
-        let info = ArchiveInfo {
+        let mut info = ArchiveInfo {
             account_id: account.account_id.clone(),
             username: account.username.clone(),
             display_name: account.display_name.clone(),
@@ -125,7 +126,30 @@ impl Grailbird {
         }
         ensure!(!months.is_empty() || payload["tweets"].as_u64().unwrap_or(0) == 0,
             "No monthly tweet files found for nonempty Grailbird archive");
-        Ok(Some(Self { account, profile, info, months }))
+        // payload_details can report more statuses than were included in the
+        // original export. Keep the available posts and report partial coverage.
+        // Monthly counts, unlike this historical account-wide total, describe
+        // specific files and are verified when their records are parsed.
+        let mut shortfall = None;
+        if let Some(reported) = payload["tweets"].as_u64() {
+            let mut available = months.values().flatten().copied().fold(0_u64, u64::saturating_add);
+            for (path, _) in months.iter().filter(|(_, count)| count.is_none()) {
+                if available >= reported {
+                    break;
+                }
+                let file = std::fs::File::open(path)
+                    .with_context(|| format!("Reading {}", path.display()))?;
+                super::read_part_batches(&mut std::io::BufReader::new(file), |_, items| {
+                    available = available.saturating_add(items.len() as u64);
+                    Ok(())
+                }).with_context(|| format!("Counting Grailbird statuses in {}", path.display()))?;
+            }
+            if available < reported {
+                info.is_partial = true;
+                shortfall = Some((reported, available));
+            }
+        }
+        Ok(Some(Self { account, profile, info, months, shortfall }))
     }
 }
 
@@ -184,6 +208,10 @@ mod tests {
         fs::write(dir.path().join("data/js/tweets/2013_03.js"),
             r#"Grailbird.data.tweets_2013_03 = [{"id":9,"text":"extra","created_at":"2013-03-01 00:00:00 +0000"}];"#).unwrap();
         let parser = ArchiveParser::new(dir.path());
+        assert_eq!(parser.list_data_files().unwrap(), [
+            "js/payload_details.js", "js/tweet_index.js", "js/tweets/2013_01.js",
+            "js/tweets/2013_02.js", "js/tweets/2013_03.js", "js/user_details.js"
+        ]);
         let tweets = parser.parse_tweets().unwrap();
         assert_eq!(tweets.len(), 3);
         assert_eq!(tweets[0].id, "9007199254740993");
@@ -215,6 +243,26 @@ mod tests {
             let err = ArchiveParser::new(dir.path()).parse_manifest().unwrap_err().to_string();
             assert!(err.contains("Expected data/js/tweets/YYYY_MM.js"), "{err}");
         }
+    }
+
+    #[test]
+    fn old_payload_totals_flag_partial_coverage_without_discarding_the_months() {
+        let dir = fixture();
+        let js = dir.path().join("data/js");
+        fs::write(js.join("payload_details.js"), r#"var payload_details = {"tweets":3};"#).unwrap();
+        let parser = ArchiveParser::new(dir.path());
+        assert!(parser.parse_manifest().unwrap().is_partial);
+        assert_eq!(parser.grailbird_tweet_shortfall().unwrap(), Some((3, 2)));
+        assert_eq!(parser.parse_tweets().unwrap().len(), 2);
+
+        // A subsequently added month can cover the apparent shortfall even
+        // when its count never made it into the old viewer's index.
+        fs::write(js.join("tweets/2013_03.js"),
+            r#"Grailbird.data.tweets_2013_03 = [{"id":8,"text":"extra","created_at":"2013-03-01 00:00:00 +0000"}];"#).unwrap();
+        let parser = ArchiveParser::new(dir.path());
+        assert!(!parser.parse_manifest().unwrap().is_partial);
+        assert_eq!(parser.grailbird_tweet_shortfall().unwrap(), None);
+        assert_eq!(parser.parse_tweets().unwrap().len(), 3);
     }
 
     #[test]

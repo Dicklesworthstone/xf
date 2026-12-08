@@ -243,6 +243,11 @@ impl ArchiveParser {
         Ok(self.grailbird.get_or_init(|| archive).as_ref())
     }
 
+    /// Difference between the old payload total and the available monthly inventory.
+    pub(crate) fn grailbird_tweet_shortfall(&self) -> Result<Option<(u64, u64)>> {
+        Ok(self.grailbird()?.and_then(|archive| archive.shortfall))
+    }
+
     /// Use one manifest snapshot for account identity and declared input files.
     fn manifest_data(&self) -> Result<&Value> {
         if let Some(data) = self.manifest.get() {
@@ -1208,6 +1213,18 @@ impl ArchiveParser {
     /// Returns an error if the archive directory cannot be read.
     pub fn list_data_files(&self) -> Result<Vec<String>> {
         let data_path = self.archive_path.join("data");
+        if let Some(archive) = self.grailbird()? {
+            let mut files = vec!["js/user_details.js".to_owned(), "js/tweet_index.js".to_owned()];
+            if data_path.join("js/payload_details.js").try_exists()? {
+                files.push("js/payload_details.js".to_owned());
+            }
+            for month in archive.months.keys() {
+                let name = month.file_name().context("Missing Grailbird month filename")?;
+                files.push(format!("js/tweets/{}", name.to_string_lossy()));
+            }
+            files.sort();
+            return Ok(files);
+        }
         let mut files = Vec::new();
 
         for entry in WalkDir::new(&data_path).max_depth(1) {

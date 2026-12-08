@@ -483,6 +483,16 @@ pub fn validate_archive(archive_path: &Path) -> crate::Result<Vec<HealthCheck>> 
         &dm_files,
     ));
 
+    if let Some((reported, available)) = parser.grailbird_tweet_shortfall()? {
+        all_checks.push(HealthCheck {
+            category: CheckCategory::Archive,
+            name: "Archived tweet total".into(),
+            status: CheckStatus::Warning,
+            message: format!("Monthly files account for {available} of {reported} statuses reported by payload_details.js"),
+            suggestion: Some("The original Twitter export can contain fewer posts than its historical account total.".into()),
+        });
+    }
+
     // Keep the per-file diagnostic when a part is corrupt. Attempting to
     // parse that same part again would return early and discard all checks.
     let tweet_parse_failed = all_checks
