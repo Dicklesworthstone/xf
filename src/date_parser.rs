@@ -5,7 +5,7 @@
 
 use anyhow::{Result, anyhow};
 use chrono::{
-    DateTime, Datelike, Duration, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime,
+    DateTime, Datelike, Days, Duration, Local, LocalResult, Months, NaiveDate, NaiveDateTime, NaiveTime,
     TimeZone, Utc,
 };
 use chrono_english::{Dialect, parse_date_string};
@@ -82,7 +82,7 @@ fn parse_human_date_with_base(
 
     if let Some(parsed) = try_parse_relative(&normalized, base) {
         debug!(input = trimmed, "Parsed relative date expression");
-        return Ok(parsed);
+        return parsed;
     }
 
     match parse_date_string(&normalized, base, Dialect::Us) {
@@ -156,7 +156,7 @@ fn is_strict_iso_date(input: &str) -> bool {
 pub fn try_parse_iso(input: &str, prefer_end: bool) -> Option<DateTime<Utc>> {
     let date = NaiveDate::parse_from_str(input.trim(), "%Y-%m-%d").ok()?;
     let time = if prefer_end {
-        NaiveTime::from_hms_opt(23, 59, 59)?
+        NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_999)?
     } else {
         NaiveTime::from_hms_opt(0, 0, 0)?
     };
@@ -173,7 +173,7 @@ fn try_parse_iso_datetime(input: &str) -> Option<DateTime<Utc>> {
         return Some(dt.with_timezone(&Utc));
     }
 
-    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f") {
         return local_naive_datetime_to_utc(naive);
     }
 
@@ -208,15 +208,14 @@ fn has_explicit_time(input: &str) -> bool {
     false
 }
 
-fn try_parse_relative(input: &str, base: DateTime<Local>) -> Option<ParsedDate> {
+fn try_parse_relative(input: &str, base: DateTime<Local>) -> Option<Result<ParsedDate>> {
     let tokens: Vec<&str> = input.split_whitespace().collect();
     let base_date = base.date_naive();
 
-    match tokens.as_slice() {
+    let parsed = match tokens.as_slice() {
         ["today"] => range_for_dates(base_date, base_date),
         ["yesterday"] => {
-            let date = base_date.pred_opt()?;
-            range_for_dates(date, date)
+            base_date.pred_opt().and_then(|date| range_for_dates(date, date))
         }
         ["weekend"] => weekend_range(base_date),
         ["weekday" | "weekdays"] => weekdays_range(base_date),
@@ -225,18 +224,26 @@ fn try_parse_relative(input: &str, base: DateTime<Local>) -> Option<ParsedDate> 
         ["last" | "past", "week"] => rolling_days_range(base_date, 7),
         ["last" | "past", "month"] => previous_month_range(base_date),
         ["last" | "past", "year"] => previous_year_range(base_date),
-        ["last" | "past", count, unit] => {
-            let count = parse_count(count)?;
+        ["last" | "past", count, unit] | [count, unit, "ago"] => {
             let unit = parse_unit(unit)?;
-            parse_last_n(base_date, count, unit)
+            // Leave spelled-out expressions to chrono-english. Once this is a
+            // numeric interval, an out-of-range value must not be retried there.
+            let digits = count.strip_prefix(['+', '-']).unwrap_or(count);
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let count = count.parse::<u64>().ok().filter(|&count| count > 0);
+            count.and_then(|count| {
+                if tokens.last() == Some(&"ago") {
+                    point_for_date(subtract_units(base_date, count, unit)?)
+                } else {
+                    parse_last_n(base_date, count, unit)
+                }
+            })
         }
-        [count, unit, "ago"] => {
-            let count = parse_count(count)?;
-            let unit = parse_unit(unit)?;
-            parse_ago(base_date, count, unit)
-        }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(parsed.ok_or_else(|| anyhow!("Relative date '{input}' is out of range")))
 }
 
 #[derive(Clone, Copy)]
@@ -245,14 +252,6 @@ enum RelativeUnit {
     Week,
     Month,
     Year,
-}
-
-fn parse_count(token: &str) -> Option<i64> {
-    let count = token.parse::<i64>().ok()?;
-    if count <= 0 {
-        return None;
-    }
-    Some(count)
 }
 
 fn parse_unit(token: &str) -> Option<RelativeUnit> {
@@ -265,43 +264,30 @@ fn parse_unit(token: &str) -> Option<RelativeUnit> {
     }
 }
 
-fn parse_last_n(base_date: NaiveDate, count: i64, unit: RelativeUnit) -> Option<ParsedDate> {
+fn subtract_units(date: NaiveDate, count: u64, unit: RelativeUnit) -> Option<NaiveDate> {
+    match unit {
+        RelativeUnit::Day => date.checked_sub_days(Days::new(count)),
+        RelativeUnit::Week => date.checked_sub_days(Days::new(count.checked_mul(7)?)),
+        RelativeUnit::Month => date.checked_sub_months(Months::new(u32::try_from(count).ok()?)),
+        RelativeUnit::Year => {
+            let months = u32::try_from(count.checked_mul(12)?).ok()?;
+            date.checked_sub_months(Months::new(months))
+        }
+    }
+}
+
+fn parse_last_n(base_date: NaiveDate, count: u64, unit: RelativeUnit) -> Option<ParsedDate> {
     match unit {
         RelativeUnit::Day => rolling_days_range(base_date, count),
-        RelativeUnit::Week => rolling_days_range(base_date, count.saturating_mul(7)),
-        RelativeUnit::Month => {
-            let count_i32 = i32::try_from(count).ok()?;
-            let start = shift_months(base_date, -count_i32)?;
-            range_for_dates(start, base_date)
-        }
-        RelativeUnit::Year => {
-            let count_i32 = i32::try_from(count).ok()?;
-            let start = shift_years(base_date, -count_i32)?;
-            range_for_dates(start, base_date)
+        RelativeUnit::Week => rolling_days_range(base_date, count.checked_mul(7)?),
+        RelativeUnit::Month | RelativeUnit::Year => {
+            range_for_dates(subtract_units(base_date, count, unit)?, base_date)
         }
     }
 }
 
-fn parse_ago(base_date: NaiveDate, count: i64, unit: RelativeUnit) -> Option<ParsedDate> {
-    match unit {
-        RelativeUnit::Day => point_for_date(base_date - Duration::days(count)),
-        RelativeUnit::Week => point_for_date(base_date - Duration::days(count.saturating_mul(7))),
-        RelativeUnit::Month => {
-            let count_i32 = i32::try_from(count).ok()?;
-            point_for_date(shift_months(base_date, -count_i32)?)
-        }
-        RelativeUnit::Year => {
-            let count_i32 = i32::try_from(count).ok()?;
-            point_for_date(shift_years(base_date, -count_i32)?)
-        }
-    }
-}
-
-fn rolling_days_range(base_date: NaiveDate, days: i64) -> Option<ParsedDate> {
-    if days <= 0 {
-        return None;
-    }
-    let start = base_date - Duration::days(days - 1);
+fn rolling_days_range(base_date: NaiveDate, days: u64) -> Option<ParsedDate> {
+    let start = base_date.checked_sub_days(Days::new(days.checked_sub(1)?))?;
     range_for_dates(start, base_date)
 }
 
@@ -317,7 +303,7 @@ fn year_to_date_range(base_date: NaiveDate) -> Option<ParsedDate> {
 
 fn previous_month_range(base_date: NaiveDate) -> Option<ParsedDate> {
     let first_current = NaiveDate::from_ymd_opt(base_date.year(), base_date.month(), 1)?;
-    let last_prev = first_current - Duration::days(1);
+    let last_prev = first_current.pred_opt()?;
     let first_prev = NaiveDate::from_ymd_opt(last_prev.year(), last_prev.month(), 1)?;
     range_for_dates(first_prev, last_prev)
 }
@@ -332,18 +318,18 @@ fn previous_year_range(base_date: NaiveDate) -> Option<ParsedDate> {
 fn weekend_range(base_date: NaiveDate) -> Option<ParsedDate> {
     let weekday = i64::from(base_date.weekday().num_days_from_monday());
     let offset = (weekday + 2) % 7;
-    let saturday = base_date - Duration::days(offset);
-    let sunday = saturday + Duration::days(1);
+    let saturday = base_date.checked_sub_signed(Duration::days(offset))?;
+    let sunday = saturday.succ_opt()?;
     range_for_dates(saturday, sunday)
 }
 
 fn weekdays_range(base_date: NaiveDate) -> Option<ParsedDate> {
     let weekday = base_date.weekday().num_days_from_monday();
-    let monday = base_date - Duration::days(i64::from(weekday));
+    let monday = base_date.checked_sub_days(Days::new(u64::from(weekday)))?;
     let end = if weekday <= 4 {
         base_date
     } else {
-        monday + Duration::days(4)
+        monday.checked_add_days(Days::new(4))?
     };
     range_for_dates(monday, end)
 }
@@ -367,7 +353,7 @@ fn local_start_of_day(date: NaiveDate) -> Option<DateTime<Utc>> {
 }
 
 fn local_end_of_day(date: NaiveDate) -> Option<DateTime<Utc>> {
-    let time = NaiveTime::from_hms_opt(23, 59, 59)?;
+    let time = NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_999)?;
     local_datetime_to_utc(date, time)
 }
 
@@ -388,30 +374,14 @@ fn local_naive_datetime_to_utc(naive: NaiveDateTime) -> Option<DateTime<Utc>> {
     }
 }
 
-fn shift_months(date: NaiveDate, delta_months: i32) -> Option<NaiveDate> {
-    let year_months = date.year().checked_mul(12)?;
-    let month_i32 = i32::try_from(date.month()).ok()?;
-    let total_months = year_months + (month_i32 - 1) + delta_months;
-    let new_year = total_months.div_euclid(12);
-    let new_month = total_months.rem_euclid(12) + 1;
-    let new_month_u32 = u32::try_from(new_month).ok()?;
-    let last_day = last_day_of_month(new_year, new_month_u32)?;
-    let day = date.day().min(last_day);
-    NaiveDate::from_ymd_opt(new_year, new_month_u32, day)
-}
-
-fn shift_years(date: NaiveDate, delta_years: i32) -> Option<NaiveDate> {
-    shift_months(date, delta_years * 12)
-}
-
 fn last_day_of_month(year: i32, month: u32) -> Option<u32> {
     let (next_year, next_month) = if month == 12 {
-        (year + 1, 1)
+        (year.checked_add(1)?, 1)
     } else {
         (year, month + 1)
     };
     let first_next = NaiveDate::from_ymd_opt(next_year, next_month, 1)?;
-    let last = first_next - Duration::days(1);
+    let last = first_next.pred_opt()?;
     Some(last.day())
 }
 
@@ -544,21 +514,21 @@ fn parse_month_name(input: &str) -> Option<u32> {
 fn month_range(year: i32, month: u32) -> Option<ParsedDate> {
     let start = Utc.with_ymd_and_hms(year, month, 1, 0, 0, 0).single()?;
     let (next_year, next_month) = if month == 12 {
-        (year + 1, 1)
+        (year.checked_add(1)?, 1)
     } else {
         (year, month + 1)
     };
     let next_start = Utc
         .with_ymd_and_hms(next_year, next_month, 1, 0, 0, 0)
         .single()?;
-    let end = next_start - Duration::seconds(1);
+    let end = next_start - Duration::nanoseconds(1);
     Some(ParsedDate::Range { start, end })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveTime;
+    use chrono::{NaiveTime, Timelike};
 
     fn assert_local_range(parsed: &ParsedDate, start: NaiveDate, end: NaiveDate) {
         match parsed {
@@ -573,7 +543,7 @@ mod tests {
                 assert_eq!(end_local.date_naive(), end);
                 assert_eq!(
                     end_local.time(),
-                    NaiveTime::from_hms_opt(23, 59, 59).unwrap()
+                    NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_999).unwrap()
                 );
             }
             ParsedDate::Point(_) => panic!("Expected range result"),
@@ -604,7 +574,7 @@ mod tests {
             end,
             Utc.with_ymd_and_hms(2024, 1, 15, 23, 59, 59)
                 .single()
-                .unwrap()
+                .unwrap().with_nanosecond(999_999_999).unwrap()
         );
     }
 
@@ -641,7 +611,7 @@ mod tests {
                     end,
                     Utc.with_ymd_and_hms(2024, 2, 29, 23, 59, 59)
                         .single()
-                        .unwrap()
+                        .unwrap().with_nanosecond(999_999_999).unwrap()
                 );
             }
             ParsedDate::Point(_) => panic!("Expected range for month/year"),
@@ -661,7 +631,7 @@ mod tests {
                     end,
                     Utc.with_ymd_and_hms(2023, 1, 31, 23, 59, 59)
                         .single()
-                        .unwrap()
+                        .unwrap().with_nanosecond(999_999_999).unwrap()
                 );
             }
             ParsedDate::Point(_) => panic!("Expected range for month/year"),
@@ -835,7 +805,7 @@ mod tests {
         let expected = Utc
             .with_ymd_and_hms(2023, 1, 31, 23, 59, 59)
             .single()
-            .unwrap();
+            .unwrap().with_nanosecond(999_999_999).unwrap();
         assert_eq!(parsed, expected);
     }
 
@@ -845,8 +815,32 @@ mod tests {
         let local_end = Local
             .with_ymd_and_hms(2024, 1, 15, 23, 59, 59)
             .single()
-            .unwrap();
+            .unwrap().with_nanosecond(999_999_999).unwrap();
         assert_eq!(parsed, local_end.with_timezone(&Utc));
+    }
+
+    #[test]
+    fn inclusive_day_and_exact_timestamp_keep_distinct_precision() {
+        let end = parse_date_flexible("2024-02-29", true).unwrap();
+        let last_message = parse_date_flexible("2024-03-01T00:59:59.999999999+01:00", false).unwrap();
+        assert_eq!(end, last_message);
+        assert!(end < parse_date_flexible("2024-03-01", false).unwrap());
+        for input in ["2024-02-29T23:59:59.123456Z", "2024-02-29 23:59:59.123456"] {
+            let exact = parse_date_flexible(input, false).unwrap();
+            assert_eq!(exact.nanosecond(), 123_456_000);
+            assert_eq!(parse_date_flexible(input, true).unwrap(), exact);
+        }
+    }
+
+    #[test]
+    fn oversized_relative_intervals_return_errors() {
+        for unit in ["days", "weeks", "months", "years"] {
+            for count in ["999999999", "9223372036854775807", "18446744073709551616"] {
+                for input in [format!("last {count} {unit}"), format!("{count} {unit} ago")] {
+                    assert!(parse_date_flexible(&input, true).is_err(), "{input}");
+                }
+            }
+        }
     }
 
     #[test]
