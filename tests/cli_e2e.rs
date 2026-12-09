@@ -4329,6 +4329,214 @@ fn test_index_partial_archives_preserve_existing_search_results() {
 }
 
 #[test]
+fn shared_link_destinations_flow_through_indexing_search_and_raw_exports() {
+    let destination = "https://archive.example/stellarpathmarker";
+    let tweet_body = "Read https://t.co/post";
+    let dm_body = "Sent https://t.co/message";
+    let tweets = serde_json::json!([
+        {"tweet": {
+            "id_str": "701", "created_at": "Wed Jan 08 12:00:00 +0000 2025",
+            "full_text": tweet_body,
+            "entities": {"urls": [{
+                "url": "https://t.co/post", "expanded_url": destination,
+                "display_url": "archive.example/stellarpathmarker"
+            }]}
+        }},
+        {"tweet": {
+            "id_str": "702", "created_at": "Wed Jan 08 12:00:00 +0000 2025",
+            "full_text": "Unrelated retained record"
+        }}
+    ]);
+    let messages = |first_destination: &str| {
+        serde_json::json!([{"dmConversation": {
+            "conversationId": "room",
+            "messages": [
+                {"messageCreate": {
+                    "id": "701", "senderId": "author", "recipientId": "reader",
+                    "createdAt": "2025-01-08T12:00:00Z", "text": dm_body,
+                    "urls": [{"url": "https://t.co/message", "expanded": first_destination}]
+                }},
+                {"messageCreate": {
+                    "id": "703", "senderId": "author", "recipientId": "reader",
+                    "createdAt": "2025-01-08T12:00:01Z", "text": "",
+                    "urls": [{"url": "https://t.co/onlylink", "expanded": destination}]
+                }}
+            ]
+        }}])
+    };
+    let (_archive, archive) = create_test_archive(
+        Some(&format!("window.YTD.tweet.part0 = {tweets};")),
+        None,
+        None,
+        None,
+        Some(&format!(
+            "window.YTD.direct_messages.part0 = {};",
+            messages(destination)
+        )),
+    );
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let fallback = output.path().join("absent-index");
+    let command = || xf_cmd_with_isolated_models(&db, &index);
+    command()
+        .arg("index")
+        .arg(&archive)
+        .args([
+            "--only",
+            "tweet,dm",
+            "--sync-embeddings",
+            "--two-tier",
+            "--fast-model",
+            "hash-fnv1a-384",
+            "--quality-model",
+            "hash-fnv1a-384",
+        ])
+        .assert()
+        .success();
+
+    let storage = Storage::open(&db).unwrap();
+    let embedder = HashEmbedder::default();
+    for slot in ["fast", "quality"] {
+        let vectors = storage.load_all_embeddings_filtered(Some(slot)).unwrap();
+        assert_eq!(vectors.len(), 4, "{slot}: URL-only DMs need embeddings too");
+        for (id, kind, text) in [
+            ("701", "tweet", format!("{tweet_body}\n{destination}")),
+            ("701", "dm", format!("{dm_body}\n{destination}")),
+            ("703", "dm", destination.to_owned()),
+        ] {
+            let vector = &vectors
+                .iter()
+                .find(|(doc_id, doc_type, _)| doc_id == id && doc_type == kind)
+                .unwrap()
+                .2;
+            let expected = embedder.embed(&canonicalize_for_embedding(&text)).unwrap();
+            assert_eq!(vector.len(), expected.len());
+            assert!(
+                vector
+                    .iter()
+                    .zip(expected)
+                    .all(|(actual, expected)| (*actual - expected).abs() < 0.001),
+                "{slot} {kind}/{id}: destination must reach actual embedding input"
+            );
+        }
+    }
+    drop(storage);
+
+    for search_index in [&index, &fallback] {
+        for mode in ["lexical", "semantic", "hybrid", "two-tier"] {
+            let result = xf_cmd_with_isolated_models(&db, search_index)
+                .args([
+                    "search",
+                    "stellarpathmarker",
+                    "--types",
+                    "tweet,dm",
+                    "--mode",
+                    mode,
+                    "--no-daemon",
+                    "--reranker",
+                    "hash-reranker",
+                    "--limit",
+                    "100",
+                    "--format",
+                    "json",
+                ])
+                .output()
+                .unwrap();
+            let rows = parse_search_results(&result);
+            if mode == "lexical" {
+                assert_eq!(rows.len(), 3);
+            }
+            for (id, kind) in [
+                ("701", xf::SearchResultType::Tweet),
+                ("701", xf::SearchResultType::DirectMessage),
+                ("703", xf::SearchResultType::DirectMessage),
+            ] {
+                let row = rows
+                    .iter()
+                    .find(|row| row.id == id && row.result_type == kind)
+                    .unwrap_or_else(|| panic!("missing {kind:?}/{id} in {mode}"));
+                assert!(row.text.contains(destination), "{mode} {id}");
+                assert_eq!(row.metadata["urls"][0]["expanded_url"], destination);
+            }
+        }
+    }
+    for (target, field, expected) in [
+        ("tweets", "full_text", tweet_body),
+        ("dms", "text", dm_body),
+    ] {
+        let exported = command()
+            .args(["export", target, "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            exported.status.success(),
+            "{}",
+            String::from_utf8_lossy(&exported.stderr)
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&exported.stdout).unwrap();
+        let row = rows.iter().find(|row| row["id"] == "701").unwrap();
+        assert_eq!(row[field], expected, "raw {target} body must stay unchanged");
+    }
+
+    // Changing only a shared destination retires the DM's vectors in both tiers,
+    // while retaining the same-ID tweet and the unchanged URL-only message.
+    fs::write(
+        archive.join("data/direct-messages.js"),
+        format!(
+            "window.YTD.direct_messages.part0 = {};",
+            messages("https://archive.example/revisedpathmarker")
+        ),
+    )
+    .unwrap();
+    command()
+        .arg("index")
+        .arg(&archive)
+        .args(["--only", "dm", "--no-embeddings"])
+        .assert()
+        .success();
+    let storage = Storage::open(&db).unwrap();
+    for slot in ["fast", "quality"] {
+        let vectors = storage.load_all_embeddings_filtered(Some(slot)).unwrap();
+        assert_eq!(vectors.len(), 3);
+        assert!(
+            !vectors
+                .iter()
+                .any(|(id, kind, _)| id == "701" && kind == "dm")
+        );
+        assert!(
+            vectors
+                .iter()
+                .any(|(id, kind, _)| id == "701" && kind == "tweet")
+        );
+        assert!(
+            vectors
+                .iter()
+                .any(|(id, kind, _)| id == "703" && kind == "dm")
+        );
+    }
+    for search_index in [&index, &fallback] {
+        let found = xf_cmd_with_isolated_models(&db, search_index)
+            .args([
+                "search",
+                "revisedpathmarker",
+                "--types",
+                "dm",
+                "--mode",
+                "lexical",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        let rows = parse_search_results(&found);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "701");
+    }
+    assert!(!fallback.exists());
+}
+
+#[test]
 fn test_index_content_updates_invalidate_semantic_results_until_rebuilt() {
     let (_original, original_path) = create_minimal_archive();
     let output_dir = TempDir::new().unwrap();

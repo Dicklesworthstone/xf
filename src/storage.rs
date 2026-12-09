@@ -10,7 +10,7 @@ use crate::doctor::{CheckCategory, CheckStatus, HealthCheck, TableStat};
 use crate::model::{
     Account, ArchiveInfo, ArchiveStats, Block, Bookmark, DirectMessage, DmArchive, DmConversation,
     DmConversationSummary, DmGroupDetails, Follower, Following, GrokMessage, Like, Mute, Profile,
-    Tweet, TweetArchive, TweetMedia, tweet_searchable_text,
+    Tweet, TweetArchive, TweetMedia, TweetUrl, dm_searchable_text, tweet_searchable_text,
 };
 use crate::{format_bytes_i64, format_number};
 use anyhow::{Context, Result};
@@ -23,7 +23,7 @@ use std::path::Path;
 use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf};
 use tracing::info;
 
-const SCHEMA_VERSION: i32 = 14;
+const SCHEMA_VERSION: i32 = 15;
 
 /// Input preparation and vector geometry used by newly published embeddings.
 pub const EMBEDDING_PIPELINE_REVISION: &str = "retrieval-v2";
@@ -56,9 +56,28 @@ fn stored_tweet_media(media_json: Option<&str>) -> Vec<TweetMedia> {
         .unwrap_or_default()
 }
 
-fn stored_tweet_searchable_text(body: String, media_json: Option<&str>) -> String {
+fn stored_urls(urls_json: Option<&str>) -> Vec<TweetUrl> {
+    urls_json
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default()
+}
+
+fn stored_tweet_searchable_text(
+    body: String,
+    media_json: Option<&str>,
+    urls_json: Option<&str>,
+) -> String {
     let media = stored_tweet_media(media_json);
-    match tweet_searchable_text(&body, &media) {
+    let urls = stored_urls(urls_json);
+    match tweet_searchable_text(&body, &media, &urls) {
+        std::borrow::Cow::Borrowed(_) => body,
+        std::borrow::Cow::Owned(text) => text,
+    }
+}
+
+fn stored_dm_searchable_text(body: String, urls_json: Option<&str>) -> String {
+    let urls = stored_urls(urls_json);
+    match dm_searchable_text(&body, &urls) {
         std::borrow::Cow::Borrowed(_) => body,
         std::borrow::Cow::Owned(text) => text,
     }
@@ -398,7 +417,7 @@ impl EmbeddingDocuments<'_> {
         const SOURCES: &[(&str, &str)] = &[
             (
                 "tweet",
-                "SELECT rowid, id, full_text, media_json FROM tweets
+                "SELECT rowid, id, full_text, media_json, urls_json FROM tweets
                        WHERE rowid >= ?1 ORDER BY rowid LIMIT ?2",
             ),
             (
@@ -408,8 +427,8 @@ impl EmbeddingDocuments<'_> {
             ),
             (
                 "dm",
-                "SELECT rowid, id, text FROM direct_messages
-                    WHERE rowid >= ?1 AND text != '' ORDER BY rowid LIMIT ?2",
+                "SELECT rowid, id, text, urls_json FROM direct_messages
+                    WHERE rowid >= ?1 ORDER BY rowid LIMIT ?2",
             ),
             (
                 "grok",
@@ -441,6 +460,12 @@ impl EmbeddingDocuments<'_> {
                 }
                 let text = if kind == "tweet" {
                     stored_tweet_searchable_text(
+                        row.get(2)?,
+                        row.get::<_, Option<String>>(3)?.as_deref(),
+                        row.get::<_, Option<String>>(4)?.as_deref(),
+                    )
+                } else if kind == "dm" {
+                    stored_dm_searchable_text(
                         row.get(2)?,
                         row.get::<_, Option<String>>(3)?.as_deref(),
                     )
@@ -710,6 +735,9 @@ impl Storage {
                 self.conn.execute(
                     "ALTER TABLE archive_note_variants ADD COLUMN url_aliases TEXT NOT NULL DEFAULT '[]'", []
                 )?;
+            }
+            if current_version < 15 {
+                self.migrate_v15_shared_urls()?;
             }
             self.set_schema_version(SCHEMA_VERSION)?;
         }
@@ -1418,6 +1446,7 @@ impl Storage {
                 let text = stored_tweet_searchable_text(
                     body.clone(),
                     row.get::<_, Option<String>>(2)?.as_deref(),
+                    None,
                 );
                 if text == body {
                     continue;
@@ -1434,6 +1463,61 @@ impl Storage {
         }
         Self::invalidate_embedding_slots(&self.conn, &invalidated_slots)?;
         Self::invalidate_lexical_generation(&self.conn, changed, true)?;
+        Ok(())
+    }
+
+    /// Shared destinations were previously absent from every search input.
+    /// Retire typed vectors only when effective text changes. Existing Tantivy
+    /// snapshots must also reload the newly exposed URL metadata on unchanged
+    /// bodies, without invalidating their embedding source identity.
+    fn migrate_v15_shared_urls(&self) -> Result<()> {
+        let mut visited = 0;
+        let mut inputs_changed = false;
+        let mut invalidated_slots = HashSet::new();
+        for (kind, source, remove, insert) in [
+            (
+                "tweet",
+                "SELECT id, full_text, media_json, urls_json FROM tweets",
+                "DELETE FROM fts_tweets WHERE tweet_id = ?",
+                "INSERT INTO fts_tweets (tweet_id, full_text) VALUES (?, ?)",
+            ),
+            (
+                "dm",
+                "SELECT id, text, NULL, urls_json FROM direct_messages",
+                "DELETE FROM fts_dms WHERE dm_id = ?",
+                "INSERT INTO fts_dms (dm_id, text) VALUES (?, ?)",
+            ),
+        ] {
+            let mut source = self.conn.prepare(source)?;
+            let mut rows = source.query([])?;
+            let mut remove = self.conn.prepare(remove)?;
+            let mut insert = self.conn.prepare(insert)?;
+            let mut invalidate = self.conn.prepare(
+                "DELETE FROM embeddings WHERE doc_id = ?1 AND doc_type = ?2 RETURNING model_id",
+            )?;
+            while let Some(row) = rows.next()? {
+                visited += 1;
+                let id: String = row.get(0)?;
+                let body: String = row.get(1)?;
+                let media = stored_tweet_media(row.get::<_, Option<String>>(2)?.as_deref());
+                let urls = stored_urls(row.get::<_, Option<String>>(3)?.as_deref());
+                let previous = tweet_searchable_text(&body, &media, &[]);
+                let text = tweet_searchable_text(&body, &media, &urls);
+                if text == previous {
+                    continue;
+                }
+                remove.execute([&id])?;
+                insert.execute(params![id, text.as_ref()])?;
+                Self::invalidate_changed_embeddings(
+                    &mut invalidate,
+                    [id.as_str(), kind],
+                    &mut invalidated_slots,
+                )?;
+                inputs_changed = true;
+            }
+        }
+        Self::invalidate_embedding_slots(&self.conn, &invalidated_slots)?;
+        Self::invalidate_lexical_generation(&self.conn, visited, inputs_changed)?;
         Ok(())
     }
 
@@ -1996,7 +2080,7 @@ impl Storage {
             let mut fts_stmt =
                 tx.prepare("INSERT INTO fts_tweets (tweet_id, full_text) VALUES (?, ?)")?;
             let mut previous =
-                tx.prepare("SELECT full_text, media_json FROM tweets WHERE id = ?")?;
+                tx.prepare("SELECT full_text, media_json, urls_json FROM tweets WHERE id = ?")?;
             let mut invalidate = tx.prepare(
                 "DELETE FROM embeddings WHERE doc_id = ?1 AND doc_type = 'tweet'
                  RETURNING model_id",
@@ -2006,12 +2090,13 @@ impl Storage {
                 let body = restored
                     .get(&index)
                     .map_or(tweet.full_text.as_str(), |(body, _)| body.as_str());
-                let text = tweet_searchable_text(body, &tweet.media);
-                let old: Option<(String, Option<String>)> = previous
-                    .query_row([&tweet.id], |row| Ok((row.get(0)?, row.get(1)?)))
+                let text = tweet_searchable_text(body, &tweet.media, &tweet.urls);
+                let old: Option<(String, Option<String>, Option<String>)> = previous
+                    .query_row([&tweet.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
                     .optional()?;
-                let old_text = old
-                    .map(|(body, media)| stored_tweet_searchable_text(body, media.as_deref()));
+                let old_text = old.map(|(body, media, urls)| {
+                    stored_tweet_searchable_text(body, media.as_deref(), urls.as_deref())
+                });
                 let unchanged = old_text.as_deref() == Some(text.as_ref());
                 inputs_changed |= !unchanged;
                 if !unchanged || text.is_empty() {
@@ -2302,7 +2387,7 @@ impl Storage {
                         .optional()?;
                     let previous_text = previous
                         .as_ref()
-                        .map(|message| message.text.clone())
+                        .map(|message| message.searchable_text().into_owned())
                         .unwrap_or_default();
                     let recovered = previous.and_then(|previous| {
                         // Room moves must refresh both summaries and cannot carry
@@ -2323,9 +2408,10 @@ impl Storage {
                             .then_some(candidate)
                     });
                     let msg = recovered.as_ref().unwrap_or(incoming);
-                    let changed = previous_text != msg.text;
+                    let text = msg.searchable_text();
+                    let changed = previous_text.as_str() != text.as_ref();
                     inputs_changed |= changed;
-                    if changed || msg.text.is_empty() {
+                    if changed || text.is_empty() {
                         Self::invalidate_changed_embeddings(
                             &mut invalidate,
                             [&msg.id],
@@ -2355,14 +2441,23 @@ impl Storage {
             let changed_ids: Vec<_> = changed_ids.into_iter().collect();
             let mut remove_fts =
                 tx.prepare("DELETE FROM fts_dms WHERE dm_id IN (SELECT value FROM json_each(?))")?;
-            let mut replace_fts = tx.prepare(
-                "INSERT INTO fts_dms (dm_id, text)
-                 SELECT id, text FROM direct_messages WHERE id IN (SELECT value FROM json_each(?))",
+            let mut final_rows = tx.prepare(
+                "SELECT id, text, urls_json FROM direct_messages
+                 WHERE id IN (SELECT value FROM json_each(?))",
             )?;
+            let mut replace_fts = tx.prepare("INSERT INTO fts_dms (dm_id, text) VALUES (?, ?)")?;
             for ids in changed_ids.chunks(SQLITE_BATCH_SIZE) {
                 let json_ids = serde_json::to_string(ids)?;
                 remove_fts.execute([&json_ids])?;
-                replace_fts.execute([&json_ids])?;
+                let mut rows = final_rows.query([&json_ids])?;
+                while let Some(row) = rows.next()? {
+                    let id: String = row.get(0)?;
+                    let text = stored_dm_searchable_text(
+                        row.get(1)?,
+                        row.get::<_, Option<String>>(2)?.as_deref(),
+                    );
+                    replace_fts.execute(params![id, text])?;
+                }
             }
 
             // A later archive can contain only part of an existing conversation.
@@ -2819,7 +2914,8 @@ impl Storage {
     }
 
     /// Count the documents the embedding worker will visit, before chunking.
-    /// Tweets are always visited, including edits whose new text is empty.
+    /// Tweets and DMs are always visited: an empty body can still have searchable
+    /// attachment descriptions or shared destinations.
     ///
     /// # Errors
     ///
@@ -2828,7 +2924,7 @@ impl Storage {
         Ok(self.conn.query_row(
             "SELECT (SELECT COUNT(*) FROM tweets)
                   + (SELECT COUNT(*) FROM likes WHERE full_text != '')
-                  + (SELECT COUNT(*) FROM direct_messages WHERE text != '')
+                  + (SELECT COUNT(*) FROM direct_messages)
                   + (SELECT COUNT(*) FROM grok_messages WHERE message != '')
                   + (SELECT COUNT(*) FROM bookmarks WHERE full_text != '')",
             [],
@@ -2881,7 +2977,7 @@ impl Storage {
         tx.execute("DELETE FROM fts_tweets", [])?;
         let mut tweets = 0;
         {
-            let mut source = tx.prepare("SELECT id, full_text, media_json FROM tweets")?;
+            let mut source = tx.prepare("SELECT id, full_text, media_json, urls_json FROM tweets")?;
             let mut rows = source.query([])?;
             let mut insert =
                 tx.prepare("INSERT INTO fts_tweets (tweet_id, full_text) VALUES (?, ?)")?;
@@ -2890,6 +2986,7 @@ impl Storage {
                 let text = stored_tweet_searchable_text(
                     row.get(1)?,
                     row.get::<_, Option<String>>(2)?.as_deref(),
+                    row.get::<_, Option<String>>(3)?.as_deref(),
                 );
                 tweets += insert.execute(params![id, text])?;
             }
@@ -2903,10 +3000,20 @@ impl Storage {
         )?;
 
         tx.execute("DELETE FROM fts_dms", [])?;
-        let dms = tx.execute(
-            "INSERT INTO fts_dms (dm_id, text) SELECT id, text FROM direct_messages",
-            [],
-        )?;
+        let mut dms = 0;
+        {
+            let mut source = tx.prepare("SELECT id, text, urls_json FROM direct_messages")?;
+            let mut rows = source.query([])?;
+            let mut insert = tx.prepare("INSERT INTO fts_dms (dm_id, text) VALUES (?, ?)")?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let text = stored_dm_searchable_text(
+                    row.get(1)?,
+                    row.get::<_, Option<String>>(2)?.as_deref(),
+                );
+                dms += insert.execute(params![id, text])?;
+            }
+        }
 
         tx.execute("DELETE FROM fts_grok", [])?;
         let grok = tx.execute(
@@ -3705,6 +3812,7 @@ impl Storage {
                         "hashtags": tweet.hashtags,
                         "source": tweet.source,
                         "media": tweet.media,
+                        "urls": tweet.urls,
                     }),
                     rerank_score: None,
                 });
@@ -3784,10 +3892,11 @@ impl Storage {
                 }
             };
             for (rank, dm) in dms.into_iter().enumerate() {
+                let text = dm.searchable_text().into_owned();
                 results.push(SearchResult {
                     result_type: SearchResultType::DirectMessage,
                     id: dm.id,
-                    text: dm.text,
+                    text,
                     created_at: dm.created_at,
                     score: 1.0 / (1.0 + rank as f32),
                     highlights: Vec::new(),
@@ -3795,6 +3904,7 @@ impl Storage {
                         "conversation_id": dm.conversation_id,
                         "sender_id": dm.sender_id,
                         "recipient_id": dm.recipient_id,
+                        "urls": dm.urls,
                     }),
                     rerank_score: None,
                 });
@@ -3903,13 +4013,13 @@ impl Storage {
                 json_object('favorite_count', favorite_count, 'retweet_count', retweet_count,
                     'in_reply_to', coalesce(in_reply_to_screen_name, in_reply_to_status_id, in_reply_to_user_id),
                     'in_reply_to_status_id', in_reply_to_status_id, 'in_reply_to_user_id', in_reply_to_user_id,
-                    'hashtags', json(coalesce(hashtags_json, '[]')), 'source', source), media_json
+                    'hashtags', json(coalesce(hashtags_json, '[]')), 'source', source), media_json, urls_json
                 FROM tweets WHERE id IN (SELECT value FROM json_each(?))"),
             (DocType::Like, SearchResultType::Like, "SELECT tweet_id, full_text, NULL,
                 json_object('expanded_url', expanded_url) FROM likes
                 WHERE tweet_id IN (SELECT value FROM json_each(?)) AND full_text <> ''"),
             (DocType::DirectMessage, SearchResultType::DirectMessage, "SELECT id, text, created_at,
-                json_object('conversation_id', conversation_id, 'sender_id', sender_id, 'recipient_id', recipient_id)
+                json_object('conversation_id', conversation_id, 'sender_id', sender_id, 'recipient_id', recipient_id), urls_json
                 FROM direct_messages WHERE id IN (SELECT value FROM json_each(?))"),
             (DocType::Bookmark, SearchResultType::Bookmark, "SELECT 'bm_' || tweet_id, full_text, NULL,
                 json_object('tweet_id', tweet_id) FROM bookmarks
@@ -3951,8 +4061,16 @@ impl Storage {
                     let text = if kind == DocType::Tweet {
                         let body: String = row.get(1)?;
                         let media = stored_tweet_media(row.get::<_, Option<String>>(4)?.as_deref());
-                        let text = tweet_searchable_text(&body, &media).into_owned();
+                        let urls = stored_urls(row.get::<_, Option<String>>(5)?.as_deref());
+                        let text = tweet_searchable_text(&body, &media, &urls).into_owned();
                         metadata["media"] = serde_json::to_value(media)?;
+                        metadata["urls"] = serde_json::to_value(urls)?;
+                        text
+                    } else if kind == DocType::DirectMessage {
+                        let body: String = row.get(1)?;
+                        let urls = stored_urls(row.get::<_, Option<String>>(4)?.as_deref());
+                        let text = dm_searchable_text(&body, &urls).into_owned();
+                        metadata["urls"] = serde_json::to_value(urls)?;
                         text
                     } else {
                         row.get(1)?
@@ -5643,6 +5761,326 @@ mod tests {
         tweet
     }
 
+    fn shared_url(destination: &str) -> TweetUrl {
+        TweetUrl {
+            url: "https://t.co/shared".into(),
+            expanded_url: Some(destination.into()),
+            display_url: Some("displayonlymarker".into()),
+        }
+    }
+
+    #[test]
+    fn shared_urls_reach_fts_hydration_and_embedding_sources() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut tweet = tweet_with_description("post", "原文 https://t.co/shared", "星 altmarker");
+        tweet.urls.push(shared_url("https://research.test/tweetdestination"));
+        let mut dm = create_test_dm("message", "Read https://t.co/shared 🦀");
+        dm.urls.push(shared_url("https://research.test/dmdestination"));
+        let mut link_only = create_test_dm("link-only", "");
+        link_only.urls.push(shared_url("https://research.test/onlydestination"));
+        storage.store_tweets(std::slice::from_ref(&tweet))?;
+        storage.store_dm_archive(&dm_archive_for_test(vec![dm.clone(), link_only.clone()]))?;
+
+        let expected = [
+            ("post", "tweet", "tweetdestination", tweet.searchable_text().into_owned()),
+            ("message", "dm", "dmdestination", dm.searchable_text().into_owned()),
+            ("link-only", "dm", "onlydestination", link_only.searchable_text().into_owned()),
+        ];
+        let mut cursor = storage.embedding_documents();
+        let mut documents = Vec::new();
+        while let Some(batch) = cursor.next_batch()? {
+            documents.extend(batch);
+        }
+        assert_eq!(storage.embeddable_document_count()?, 3);
+        for (id, kind, query, text) in &expected {
+            let hits = storage.search_fts(query, None, 10)?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, *id);
+            assert_eq!(hits[0].text, *text);
+            assert!(hits[0].metadata["urls"][0]["expanded_url"]
+                .as_str().unwrap().contains(*query));
+            let hydrated = storage.get_search_results_by_ids(&[crate::search::DocLookup {
+                id,
+                doc_type: Some(kind),
+            }])?;
+            let hydrated = hydrated[0].as_ref().unwrap();
+            assert_eq!(hydrated.text, *text);
+            assert_eq!(hydrated.metadata, hits[0].metadata);
+            assert!(documents.iter().any(|(key, input, ty)| key.as_str() == *id && input == text && ty == kind));
+        }
+        assert!(storage.search_fts("displayonlymarker", None, 10)?.is_empty());
+        assert_eq!(storage.get_tweet("post")?.unwrap().full_text, tweet.full_text);
+        let stored_dms = storage.get_all_dms(None)?;
+        assert_eq!(stored_dms.iter().find(|message| message.id == dm.id).unwrap().text, dm.text);
+        assert!(stored_dms.iter().find(|message| message.id == "link-only").unwrap().text.is_empty());
+
+        storage.conn.execute_batch("DELETE FROM fts_tweets; DELETE FROM fts_dms;")?;
+        let rebuilt = storage.rebuild_fts_tables()?;
+        assert_eq!(rebuilt.tweets, 1);
+        assert_eq!(rebuilt.dms, 2);
+        for (_, _, query, _) in expected {
+            assert_eq!(storage.search_fts(query, None, 10)?.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_url_edits_invalidate_typed_vectors_and_roll_back_atomically() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut tweet = create_test_tweet("shared", "Tweet https://t.co/shared");
+        tweet.urls = vec![shared_url("https://a.test/originaldestination"), shared_url("https://z.test/other")];
+        tweet.urls[1].url = "https://t.co/other".into();
+        let mut dm = create_test_dm("shared", "Message https://t.co/shared");
+        dm.urls = tweet.urls.clone();
+        storage.store_tweets(&[tweet.clone(), create_test_tweet("unrelated", "other post")])?;
+        storage.store_dm_archive(&dm_archive_for_test(vec![dm.clone()]))?;
+        storage.store_likes(&[create_test_like("shared", Some("independent like"))])?;
+        let slots = ["default", "fast", "quality"];
+        for slot in slots {
+            for kind in ["tweet", "dm"] {
+                storage.store_document_chunks("shared", kind, slot,
+                    &[(0..8, [1; 32]), (7..15, [2; 32])], &[vec![1.0, 0.0], vec![0.0, 1.0]])?;
+            }
+            storage.store_embedding_with_model("shared", "like", &[1.0, 0.0], None, slot)?;
+            storage.store_embedding_with_model("unrelated", "tweet", &[1.0, 0.0], None, slot)?;
+        }
+        let generations: Vec<_> = slots.iter().map(|slot| storage.get_embedding_generation(slot)).collect::<Result<_>>()?;
+        let source = storage.ensure_lexical_generation()?;
+        for urls in [&mut tweet.urls, &mut dm.urls] {
+            urls.reverse();
+            let mut alias = urls[1].clone();
+            alias.url = "https://t.co/alias".into();
+            alias.display_url = Some("changed label".into());
+            urls.push(alias);
+        }
+        storage.store_tweets(std::slice::from_ref(&tweet))?;
+        storage.store_dm_archive(&dm_archive_for_test(vec![dm.clone()]))?;
+        let mut sparse_tweet = tweet.clone();
+        sparse_tweet.urls.clear();
+        let mut tweets = TweetArchive { tweets: vec![sparse_tweet], ..Default::default() };
+        storage.store_tweet_archive(&mut tweets)?;
+        assert_eq!(tweets.tweets[0].searchable_text(), tweet.searchable_text());
+        let mut sparse_dm = dm.clone();
+        sparse_dm.urls.clear();
+        let mut messages = dm_archive_for_test(vec![sparse_dm]);
+        storage.store_dm_archive_for_index(&mut messages)?;
+        assert_eq!(messages.conversations[0].messages[0].searchable_text(), dm.searchable_text());
+        assert_eq!(Storage::embedding_source_id(&storage.ensure_lexical_generation()?), Storage::embedding_source_id(&source));
+        for (slot, generation) in slots.iter().zip(&generations) {
+            assert_eq!(storage.embedding_count_for_model(slot)?, 6);
+            assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+        }
+
+        // An import can update both collections before a later failure.
+        let lexical_generation = storage.lexical_generation()?;
+        let result: Result<()> = storage.with_archive_transaction(|storage| {
+            let mut changed = tweet.clone();
+            changed.urls = vec![shared_url("https://fail.test/uncommitteddestination")];
+            storage.store_tweets(&[changed])?;
+            let mut changed = dm.clone();
+            for url in &mut changed.urls {
+                url.expanded_url = Some("https://fail.test/uncommitteddestination".into());
+            }
+            storage.store_dm_archive(&dm_archive_for_test(vec![changed]))?;
+            anyhow::bail!("rollback shared link import")
+        });
+        assert!(result.is_err());
+        assert_eq!(storage.lexical_generation()?, lexical_generation);
+        assert_eq!(storage.search_fts("originaldestination", None, 10)?.len(), 2);
+        assert!(storage.search_fts("uncommitteddestination", None, 10)?.is_empty());
+        for (slot, generation) in slots.iter().zip(&generations) {
+            assert_eq!(storage.embedding_count_for_model(slot)?, 6);
+            assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+        }
+
+        tweet.urls = vec![shared_url("https://new.test/replacementdestination")];
+        storage.store_tweets(std::slice::from_ref(&tweet))?;
+        for (slot, generation) in slots.iter().zip(&generations) {
+            assert_eq!(storage.embedding_count_for_model(slot)?, 4);
+            assert_ne!(&storage.get_embedding_generation(slot)?, generation);
+            assert_eq!(storage.conn.query_row(
+                "SELECT COUNT(*) FROM embeddings WHERE doc_id='shared' AND doc_type='dm' AND model_id=?",
+                [slot], |row| row.get::<_, i64>(0))?, 2);
+        }
+        for url in &mut dm.urls {
+            url.expanded_url = Some("https://new.test/replacementdestination".into());
+        }
+        storage.store_dm_archive(&dm_archive_for_test(vec![dm]))?;
+        for slot in slots {
+            let remaining = storage.load_all_embeddings_filtered(Some(slot))?;
+            assert_eq!(remaining.len(), 2);
+            assert!(remaining.iter().any(|(id, kind, _)| id == "shared" && kind == "like"));
+            assert!(remaining.iter().any(|(id, kind, _)| id == "unrelated" && kind == "tweet"));
+        }
+        assert!(storage.search_fts("originaldestination", None, 10)?.is_empty());
+        assert_eq!(storage.search_fts("replacementdestination", None, 10)?.len(), 2);
+        assert_eq!(storage.get_tweet("shared")?.unwrap().full_text, tweet.full_text);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_urls_upgrade_v14_fts_and_retire_only_affected_vectors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("archive.db");
+        let mut storage = Storage::open(&path)?;
+        let mut tweet = create_test_tweet("shared", "Tweet https://t.co/shared");
+        tweet.urls.push(shared_url("https://migrate.test/tweetdestination"));
+        let mut dm = create_test_dm("shared", "");
+        dm.urls.push(shared_url("https://migrate.test/dmdestination"));
+        storage.store_tweets(&[tweet.clone(), create_test_tweet("plain", "unchanged post")])?;
+        storage.store_dm_archive(&dm_archive_for_test(vec![dm.clone()]))?;
+        storage.store_likes(&[create_test_like("shared", Some("unchanged like"))])?;
+        storage.conn.execute_batch(
+            "DELETE FROM fts_tweets;
+             INSERT INTO fts_tweets(tweet_id, full_text) SELECT id, full_text FROM tweets;
+             DELETE FROM fts_dms;
+             INSERT INTO fts_dms(dm_id, text) SELECT id, text FROM direct_messages;",
+        )?;
+        let engine = crate::search::SearchEngine::open_memory()?;
+        let mut writer = engine.writer(15_000_000)?;
+        tweet.urls.clear();
+        dm.urls.clear();
+        engine.index_tweets(&mut writer, &[tweet])?;
+        engine.index_stored_dms(&mut writer, &[dm])?;
+        engine.commit_for_storage(&mut writer, &storage)?;
+        assert!(engine.is_current_for_storage(&storage)?);
+        let slots = ["default", "fast", "quality"];
+        for slot in slots {
+            for kind in ["tweet", "dm"] {
+                storage.store_document_chunks("shared", kind, slot,
+                    &[(0..5, [1; 32]), (4..9, [2; 32])], &[vec![1.0, 0.0], vec![0.0, 1.0]])?;
+            }
+            storage.store_embedding_with_model("shared", "like", &[1.0, 0.0], None, slot)?;
+            storage.store_embedding_with_model("plain", "tweet", &[1.0, 0.0], None, slot)?;
+        }
+        let generations: Vec<_> = slots.iter().map(|slot| storage.get_embedding_generation(slot)).collect::<Result<_>>()?;
+        let lexical_generation = storage.lexical_generation()?;
+        storage.set_schema_version(14)?;
+        assert!(storage.search_fts("tweetdestination OR dmdestination", None, 10)?.is_empty());
+        drop(storage);
+
+        let storage = Storage::open(&path)?;
+        assert_eq!(storage.get_schema_version()?, SCHEMA_VERSION);
+        assert_ne!(storage.lexical_generation()?, lexical_generation);
+        assert!(!engine.is_current_for_storage(&storage)?);
+        assert_eq!(storage.search_fts("tweetdestination", None, 10)?[0].text,
+            "Tweet https://t.co/shared\nhttps://migrate.test/tweetdestination");
+        assert_eq!(storage.search_fts("dmdestination", None, 10)?[0].text,
+            "https://migrate.test/dmdestination");
+        assert_eq!(storage.get_tweet("shared")?.unwrap().full_text, "Tweet https://t.co/shared");
+        assert!(storage.get_all_dms(None)?[0].text.is_empty());
+        for (slot, generation) in slots.iter().zip(&generations) {
+            assert_ne!(&storage.get_embedding_generation(slot)?, generation);
+            let remaining = storage.load_all_embeddings_filtered(Some(slot))?;
+            assert_eq!(remaining.len(), 2);
+            assert!(remaining.iter().any(|(id, kind, _)| id == "shared" && kind == "like"));
+            assert!(remaining.iter().any(|(id, kind, _)| id == "plain" && kind == "tweet"));
+        }
+        let migrated_generation = storage.lexical_generation()?;
+        let migrated_vectors: Vec<_> = slots.iter().map(|slot| storage.get_embedding_generation(slot)).collect::<Result<_>>()?;
+        drop(storage);
+        let storage = Storage::open(&path)?;
+        assert_eq!(storage.lexical_generation()?, migrated_generation);
+        for (slot, generation) in slots.iter().zip(&migrated_vectors) {
+            assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_url_metadata_upgrade_preserves_vectors_and_embedding_source() -> Result<()> {
+        for has_urls in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("archive.db");
+            let mut storage = Storage::open(&path)?;
+            let body = "Already shared https://library.example/existingdestination";
+            let mut tweet = create_test_tweet("shared", body);
+            let mut dm = create_test_dm("shared", body);
+            if has_urls {
+                tweet.urls.push(shared_url("https://library.example/existingdestination"));
+                dm.urls = tweet.urls.clone();
+            }
+            storage.store_tweets(std::slice::from_ref(&tweet))?;
+            storage.store_dm_archive(&dm_archive_for_test(vec![dm.clone()]))?;
+            let engine = crate::search::SearchEngine::open_memory()?;
+            let mut writer = engine.writer(15_000_000)?;
+            tweet.urls.clear();
+            dm.urls.clear();
+            engine.index_tweets(&mut writer, &[tweet])?;
+            engine.index_stored_dms(&mut writer, &[dm])?;
+            engine.commit_for_storage(&mut writer, &storage)?;
+            let slots = ["default", "fast", "quality"];
+            for slot in slots {
+                for kind in ["tweet", "dm"] {
+                    storage.store_embedding_with_model("shared", kind, &[1.0, 0.0], None, slot)?;
+                }
+            }
+            let generations: Vec<_> = slots.iter()
+                .map(|slot| storage.get_embedding_generation(slot))
+                .collect::<Result<_>>()?;
+            let lexical_generation = storage.ensure_lexical_generation()?;
+            storage.set_schema_version(14)?;
+            drop(storage);
+
+            let storage = Storage::open(&path)?;
+            let migrated = storage.ensure_lexical_generation()?;
+            assert_ne!(migrated, lexical_generation);
+            assert_eq!(Storage::embedding_source_id(&migrated),
+                Storage::embedding_source_id(&lexical_generation));
+            assert!(!engine.is_current_for_storage(&storage)?);
+            let hits = storage.search_fts("existingdestination", None, 10)?;
+            assert_eq!(hits.len(), 2);
+            for result in hits {
+                assert_eq!(result.text, body);
+                assert_eq!(result.metadata["urls"].as_array().unwrap().len(), usize::from(has_urls));
+            }
+            for (slot, generation) in slots.iter().zip(&generations) {
+                assert_eq!(storage.embedding_count_for_model(slot)?, 2);
+                assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+            }
+            drop(storage);
+            let storage = Storage::open(&path)?;
+            assert_eq!(storage.ensure_lexical_generation()?, migrated);
+            for (slot, generation) in slots.iter().zip(&generations) {
+                assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_url_upgrade_rolls_back_on_failure() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut tweet = create_test_tweet("shared", "Tweet https://t.co/shared");
+        tweet.urls.push(shared_url("https://migrate.test/tweetdestination"));
+        let mut dm = create_test_dm("shared", "Message https://t.co/shared");
+        dm.urls.push(shared_url("https://migrate.test/dmdestination"));
+        storage.store_tweets(&[tweet])?;
+        storage.store_dm_archive(&dm_archive_for_test(vec![dm]))?;
+        for kind in ["tweet", "dm"] {
+            storage.store_embedding("shared", kind, &[1.0, 0.0], None)?;
+        }
+        storage.conn.execute_batch(
+            "DELETE FROM fts_tweets;
+             INSERT INTO fts_tweets(tweet_id, full_text) SELECT id, full_text FROM tweets;
+             DELETE FROM fts_dms;
+             INSERT INTO fts_dms(dm_id, text) SELECT id, text FROM direct_messages;
+             CREATE TRIGGER reject_shared_url_migration BEFORE DELETE ON embeddings
+             WHEN OLD.doc_type='dm' BEGIN SELECT RAISE(ABORT,'test migration rollback'); END;",
+        )?;
+        let generation = storage.get_embedding_generation("default")?;
+        let lexical_generation = storage.lexical_generation()?;
+        storage.set_schema_version(14)?;
+        assert!(storage.migrate().is_err());
+        assert!(storage.conn.is_autocommit());
+        assert_eq!(storage.get_schema_version()?, 14);
+        assert_eq!(storage.lexical_generation()?, lexical_generation);
+        assert_eq!(storage.get_embedding_generation("default")?, generation);
+        assert_eq!(storage.embedding_count_for_model("default")?, 2);
+        assert!(storage.search_fts("tweetdestination OR dmdestination", None, 10)?.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn tweet_descriptions_reach_fts_hydration_and_embedding_sources() -> Result<()> {
         let mut storage = Storage::open_memory()?;
@@ -6810,7 +7248,7 @@ mod tests {
             engine.commit_for_storage(&mut writer, &storage)?;
             let dm_hits = engine.search("dmrecoverneedle", None, 10)?;
             assert_eq!(dm_hits.len(), 1);
-            assert_eq!(dm_hits[0].text, dm.text);
+            assert_eq!(dm_hits[0].text, dm.searchable_text().into_owned());
             assert_eq!(dm_hits[0].metadata["recipient_id"], dm.recipient_id);
             let grok_hits = engine.search("grokrecoverneedle", None, 10)?;
             assert_eq!(grok_hits.len(), 1);

@@ -32,7 +32,7 @@ impl Tweet {
     /// The archived body remains unchanged in `full_text` and exports.
     #[must_use]
     pub fn searchable_text(&self) -> Cow<'_, str> {
-        tweet_searchable_text(&self.full_text, &self.media)
+        tweet_searchable_text(&self.full_text, &self.media, &self.urls)
     }
 
     /// Enrich metadata only when both exports describe the same revision. A
@@ -144,9 +144,13 @@ impl Tweet {
     }
 }
 
-/// Preserve authored descriptions in attachment order without indexing remote
-/// URLs, filenames, or machine-generated playback metadata as prose.
-pub(crate) fn tweet_searchable_text<'a>(body: &'a str, media: &[TweetMedia]) -> Cow<'a, str> {
+/// Preserve authored descriptions in attachment order and shared destinations.
+/// Machine-generated attachment URLs, filenames, and playback metadata stay out.
+pub(crate) fn tweet_searchable_text<'a>(
+    body: &'a str,
+    media: &[TweetMedia],
+    urls: &[TweetUrl],
+) -> Cow<'a, str> {
     let mut text = Cow::Borrowed(body);
     for description in media
         .iter()
@@ -158,6 +162,30 @@ pub(crate) fn tweet_searchable_text<'a>(body: &'a str, media: &[TweetMedia]) -> 
             text.push('\n');
         }
         text.push_str(description);
+    }
+    append_shared_urls(text, urls)
+}
+
+pub(crate) fn dm_searchable_text<'a>(body: &'a str, urls: &[TweetUrl]) -> Cow<'a, str> {
+    append_shared_urls(Cow::Borrowed(body), urls)
+}
+
+/// Archive URL entities contain the original destination hidden by t.co links.
+/// Sort distinct destinations so aliases and metadata ordering do not churn
+/// embedding inputs, and leave the source body byte-for-byte intact.
+fn append_shared_urls<'a>(mut text: Cow<'a, str>, urls: &[TweetUrl]) -> Cow<'a, str> {
+    let destinations: std::collections::BTreeSet<_> = urls
+        .iter()
+        .filter_map(|url| url.expanded_url.as_deref())
+        .map(str::trim)
+        .filter(|destination| !destination.is_empty() && !text.contains(*destination))
+        .collect();
+    for destination in destinations {
+        let text = text.to_mut();
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(destination);
     }
     text
 }
@@ -338,6 +366,13 @@ pub struct DirectMessage {
 }
 
 impl DirectMessage {
+    /// Search shared link destinations while preserving the archived body in
+    /// `text`, conversation transcripts, and exports.
+    #[must_use]
+    pub fn searchable_text(&self) -> Cow<'_, str> {
+        dm_searchable_text(&self.text, &self.urls)
+    }
+
     /// Recover an empty body and optional fields from the same archived message.
     /// Conflicting identities or two different nonempty bodies are never merged.
     pub(crate) fn merge_archived_record(&mut self, other: Self) -> bool {
@@ -751,16 +786,48 @@ mod tests {
             video_variants: Vec::new(),
         };
         let body = "Original\r\n原文 🦀";
-        assert!(matches!(tweet_searchable_text(body, &[]), Cow::Borrowed(_)));
+        assert!(matches!(tweet_searchable_text(body, &[], &[]), Cow::Borrowed(_)));
         assert!(matches!(
-            tweet_searchable_text(body, std::slice::from_ref(&media)),
+            tweet_searchable_text(body, std::slice::from_ref(&media), &[]),
             Cow::Borrowed(_)
         ));
         media.alt_text = Some(" 雲 aurora 🪐 ".into());
         assert_eq!(
-            tweet_searchable_text(body, std::slice::from_ref(&media)),
+            tweet_searchable_text(body, std::slice::from_ref(&media), &[]),
             "Original\r\n原文 🦀\n 雲 aurora 🪐 "
         );
-        assert_eq!(tweet_searchable_text("", &[media]), " 雲 aurora 🪐 ");
+        assert_eq!(tweet_searchable_text("", &[media], &[]), " 雲 aurora 🪐 ");
+    }
+
+    #[test]
+    fn shared_url_destinations_preserve_bodies_and_ignore_non_destination_metadata() {
+        let body = "原文\r\nhttps://t.co/A and https://already.test/report 🦀";
+        let url = |short: &str, expanded: Option<&str>| TweetUrl {
+            url: short.into(),
+            expanded_url: expanded.map(str::to_owned),
+            display_url: Some("unsearchabledisplay.test".into()),
+        };
+        let mut urls = vec![
+            url("https://t.co/Z", Some("https://zebra.test/記事")),
+            url("https://t.co/A", Some(" https://alpha.test/report ")),
+            url("https://t.co/alias", Some("https://alpha.test/report")),
+            url("https://t.co/existing", Some("https://already.test/report")),
+            url("unsearchableshort.test", None),
+            url("https://t.co/blank", Some("\t \n")),
+        ];
+        let expected = format!("{body}\nhttps://alpha.test/report\nhttps://zebra.test/記事");
+        assert_eq!(dm_searchable_text(body, &urls), expected);
+        assert_eq!(tweet_searchable_text(body, &[], &urls), expected);
+        urls.reverse();
+        assert_eq!(dm_searchable_text(body, &urls), expected);
+        assert_eq!(dm_searchable_text("", &urls),
+            "https://alpha.test/report\nhttps://already.test/report\nhttps://zebra.test/記事");
+        for urls in [
+            vec![],
+            vec![url("ignored", None), url("blank", Some(" \n"))],
+            vec![url("existing", Some("https://already.test/report"))],
+        ] {
+            assert!(matches!(dm_searchable_text(body, &urls), Cow::Borrowed(_)));
+        }
     }
 }

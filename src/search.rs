@@ -588,6 +588,7 @@ impl SearchEngine {
                 "hashtags": tweet.hashtags,
                 "source": tweet.source,
                 "media": tweet.media,
+                "urls": tweet.urls,
             });
 
             writer.add_document(doc!(
@@ -701,17 +702,19 @@ impl SearchEngine {
         )?;
         let mut count = 0;
         for (conversation_id, msg) in messages {
-            let prefixes = generate_prefixes(&msg.text);
+            let text = msg.searchable_text();
+            let prefixes = generate_prefixes(&text);
 
             let metadata = serde_json::json!({
                 "conversation_id": conversation_id,
                 "sender_id": msg.sender_id,
                 "recipient_id": msg.recipient_id,
+                "urls": msg.urls,
             });
 
             writer.add_document(doc!(
                 id_field => msg.id.clone(),
-                text_field => msg.text.clone(),
+                text_field => text.into_owned(),
                 prefix_field => prefixes,
                 type_field => DocType::DirectMessage.as_str(),
                 created_at_field => msg.created_at.timestamp(),
@@ -1960,6 +1963,82 @@ mod tests {
         assert!(engine.search("auror", None, 10)?.is_empty());
         assert_eq!(engine.search("nebulamarker", None, 10)?[0].id, "photo");
         assert!(engine.is_current_for_storage(&storage)?);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_urls_match_keyword_prefix_and_sqlite_hydration() -> Result<()> {
+        let engine = SearchEngine::open_memory()?;
+        let mut writer = engine.writer(15_000_000)?;
+        let mut storage = Storage::open_memory()?;
+        let mut tweet = create_test_tweet("shared", "Post https://t.co/post");
+        tweet.urls.push(crate::model::TweetUrl {
+            url: "https://t.co/post".into(),
+            expanded_url: Some("https://library.example/articles/tweetdestination".into()),
+            display_url: Some("displayonlymarker".into()),
+        });
+        let mut message = DirectMessage {
+            id: "shared".into(),
+            conversation_id: "room".into(),
+            sender_id: "alice".into(),
+            recipient_id: "bob".into(),
+            text: String::new(),
+            created_at: tweet.created_at,
+            urls: vec![crate::model::TweetUrl {
+                url: "https://t.co/message".into(),
+                expanded_url: Some("https://library.example/manuals/dmdestination".into()),
+                display_url: Some("displayonlymarker".into()),
+            }],
+            media_urls: vec!["https://cdn.test/mediasonlymarker.jpg".into()],
+        };
+        let conversation = |message: DirectMessage| DmConversation {
+            conversation_id: message.conversation_id.clone(),
+            messages: vec![message],
+        };
+        storage.store_tweets(std::slice::from_ref(&tweet))?;
+        storage.store_dm_conversations(&[conversation(message.clone())])?;
+        engine.index_tweets(&mut writer, std::slice::from_ref(&tweet))?;
+        engine.index_dms(&mut writer, &[conversation(message.clone())])?;
+        engine.commit_for_storage(&mut writer, &storage)?;
+
+        for (kind, query, expected) in [
+            (DocType::Tweet, "tweetdestination", tweet.searchable_text().into_owned()),
+            (DocType::DirectMessage, "dmdestination", message.searchable_text().into_owned()),
+        ] {
+            let hits = engine.search(query, Some(&[kind]), 10)?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].text, expected);
+            assert!(hits[0].highlights.iter().any(|snippet| snippet.contains(query)));
+            let lookups = [DocLookup::with_type("shared", kind.as_str())];
+            let indexed = engine.get_by_ids_with_highlights(&lookups, query)?;
+            let stored = storage.get_search_results_by_ids(&lookups)?;
+            let fallback = storage.search_fts(query, Some(&[kind]), 10)?;
+            for result in [indexed[0].as_ref().unwrap(), stored[0].as_ref().unwrap(), &fallback[0]] {
+                assert_eq!(result.text, expected);
+                assert_eq!(result.metadata, hits[0].metadata);
+            }
+        }
+        for query in ["library.example", "\"https://library.example\""] {
+            assert_eq!(engine.search(query, None, 10)?.len(), 2);
+            assert_eq!(storage.search_fts(query, None, 10)?.len(), 2);
+        }
+        assert_eq!(engine.search("tweetdest", None, 10)?.len(), 1);
+        assert_eq!(engine.search("dmdest", None, 10)?.len(), 1);
+        for query in ["displayonlymarker", "mediasonlymarker"] {
+            assert!(engine.search(query, None, 10)?.is_empty());
+            assert!(storage.search_fts(query, None, 10)?.is_empty());
+        }
+        message.urls[0].expanded_url = Some("https://updated.test/replacementdestination".into());
+        storage.store_dm_conversations(&[conversation(message.clone())])?;
+        assert!(!engine.is_current_for_storage(&storage)?);
+        engine.index_stored_dms(&mut writer, &[message])?;
+        engine.commit_for_storage(&mut writer, &storage)?;
+        assert!(engine.search("dmdestination", None, 10)?.is_empty());
+        assert!(storage.search_fts("dmdestination", None, 10)?.is_empty());
+        assert_eq!(engine.search("replacementdestination", None, 10)?.len(), 1);
+        assert_eq!(engine.search("tweetdestination", None, 10)?.len(), 1);
+        assert_eq!(storage.get_tweet("shared")?.unwrap().full_text, tweet.full_text);
+        assert!(storage.get_all_dms(None)?[0].text.is_empty());
         Ok(())
     }
 

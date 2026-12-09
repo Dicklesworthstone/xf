@@ -974,7 +974,7 @@ Long-form bodies in `note-tweet.js` and `deleted-note-tweet.js`, including numbe
 | `in_reply_to_status_id` | ✅ Term | ✅ | For thread detection |
 | `hashtags` | ❌ | ✅ | Extracted from text |
 | `mentions` | ❌ | ✅ | @usernames mentioned |
-| `urls` | ❌ | ✅ | Expanded URLs |
+| `urls` | ✅ Full-text | ✅ | Archived destination URLs alongside the post text |
 | `media` | ❌ | ✅ | Media attachments |
 
 #### Likes
@@ -995,6 +995,7 @@ Long-form bodies in `note-tweet.js` and `deleted-note-tweet.js`, including numbe
 | `sender_id` | ✅ Term | ✅ | Who sent it |
 | `recipient_id` | ❌ | ✅ | Who received it |
 | `created_at` | ✅ Date | ✅ | Timestamp |
+| `urls` | ✅ Full-text | ✅ | Archived destination URLs alongside the message text |
 
 #### Grok Conversations
 
@@ -1015,16 +1016,23 @@ search use the same body and attachment text; search results include the matchin
 description and attachment metadata. `xf tweet`, record listings, and exports keep
 the original archived body.
 
-Opening an older database upgrades its tweet FTS rows automatically and
-invalidates old vectors only for tweets whose attachment descriptions were
-previously omitted. Run `xf doctor --fix` to rebuild a stale keyword index and
-reindex the archive to regenerate those vectors.
+Tweets and DMs also include the destination URLs recorded in their link metadata.
+You can search for a domain or path term even when the original message contains
+only a shortened `t.co` link. Keyword search, embeddings, and reranking use the
+same expanded destinations, and search results include those URLs. Conversation
+transcripts, record listings, and exports preserve the original archived bodies.
+All link matching uses the local archive.
+
+Opening an older database upgrades the affected tweet and DM FTS rows automatically
+and retires vectors that omitted attachment descriptions or shared destinations.
+Unchanged documents keep their vectors. Run `xf doctor --fix` to rebuild a stale
+keyword index and reindex the archive to regenerate the affected embeddings.
 
 | Type | Text Source | Notes |
 |------|-------------|-------|
-| Tweet | `full_text` and authored attachment descriptions | Full content including long-form tweets and media alt text |
+| Tweet | `full_text`, authored attachment descriptions, and shared destinations | Full content including long-form tweets, media alt text, and expanded links |
 | Like | `full_text` | If available from archive |
-| DM | `text` | Full message text |
+| DM | `text` and shared destinations | Full message text and expanded links, including URL-only records |
 | Grok | `message` | Full response text |
 
 Empty or trivial messages (e.g., "OK", "Thanks") are filtered from embeddings but still searchable via keyword search.
