@@ -120,6 +120,10 @@ pub enum Commands {
         /// Allow a browser application at this exact origin (repeat for multiple origins)
         #[arg(long = "allow-origin", value_name = "ORIGIN", action = clap::ArgAction::Append)]
         allow_origins: Vec<String>,
+
+        /// Concurrent searches, with the same number of additional queued requests (1–16)
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..=16))]
+        workers: u16,
     },
 
     /// Show archive statistics

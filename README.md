@@ -885,6 +885,8 @@ curl --get http://127.0.0.1:8787/v1/search \
 
 `GET /v1/search` returns the CLI's JSON results. It accepts `q` (required), `types`, `mode`, `sort`, `since`, `until`, `limit` (default 20, maximum 1,000), `offset` (maximum 100,000), `conversation`, `sender`, `participant`, and `context`. Use `replies_only=true` or `no_replies=true` to filter tweets before ranking. `rerank=true` enables the configured reranker. `fast_only=true`, `quality_only=true`, or `blend_factor` from 0 to 1 selects how to combine the two semantic tiers. To return selected fields on a page of matches, pass a comma-separated list such as `fields=id,score`. With `--source`, each result or transcript includes its source archive. Sorting and pagination apply across all configured sources. Each request reads the current archive generation. Use `--port 0` to have the OS assign a port. The server prints its address to stderr.
 
+The server runs up to two searches concurrently by default, so a slow model query can leave another worker available for other clients. Use `--workers N` to choose 1–16 workers. The queue holds at most another `N` searches; further requests receive JSON status `503` with `Retry-After: 1` and can retry after capacity becomes available. Authentication failures, invalid request parameters, and browser preflights are handled immediately even while all search workers are occupied.
+
 For a browser application, allow its exact origin when starting the server. Repeat `--allow-origin` for additional applications:
 
 ```bash

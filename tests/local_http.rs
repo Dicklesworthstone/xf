@@ -142,6 +142,86 @@ fn local_search_authenticates_and_reads_new_commits() -> anyhow::Result<()> {
 }
 
 #[test]
+fn concurrent_http_searches_keep_query_fields_and_origins_separate() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("archive.db");
+    Storage::open(&db)?.store_likes(&[
+        Like {
+            tweet_id: "1".into(),
+            full_text: Some("firstneedle".into()),
+            expanded_url: None,
+        },
+        Like {
+            tweet_id: "2".into(),
+            full_text: Some("secondneedle".into()),
+            expanded_url: None,
+        },
+    ])?;
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("xf"));
+    command
+        .arg("--db")
+        .arg(&db)
+        .arg("--index")
+        .arg(dir.path().join("index"))
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("XF_RERANKER", "none")
+        .args([
+            "serve",
+            "--port",
+            "0",
+            "--workers",
+            "2",
+            "--allow-origin",
+            "http://localhost:5173",
+        ]);
+    let (_service, address) = start(&mut command)?;
+    let ready = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let clients: Vec<_> = [
+        ("firstneedle", "id,text", Some("http://localhost:5173")),
+        ("secondneedle", "id,score", None),
+    ]
+    .into_iter()
+    .map(|(query, fields, origin)| {
+        let address = address.clone();
+        let ready = std::sync::Arc::clone(&ready);
+        std::thread::spawn(move || {
+            let mut headers = vec![("Authorization", "Bearer test-archive")];
+            if let Some(origin) = origin {
+                headers.push(("Origin", origin));
+            }
+            ready.wait();
+            request(
+                &address,
+                "GET",
+                &format!("/v1/search?q={query}&types=like&mode=lexical&limit=1&fields={fields}"),
+                &headers,
+            )
+        })
+    })
+    .collect();
+    ready.wait();
+    for (i, client) in clients.into_iter().enumerate() {
+        let reply = client.join().expect("HTTP client panicked")?;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let rows = reply.body.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], (i + 1).to_string());
+        assert_eq!(rows[0].as_object().unwrap().len(), 2);
+        if i == 0 {
+            assert_eq!(rows[0]["text"], "firstneedle");
+            assert_eq!(
+                reply.header("access-control-allow-origin"),
+                Some("http://localhost:5173")
+            );
+        } else {
+            assert!(rows[0]["score"].is_number());
+            assert_eq!(reply.header("access-control-allow-origin"), None);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn browser_search_preflights_and_exposes_authenticated_results_and_errors() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("archive.db");
