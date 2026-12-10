@@ -2,9 +2,56 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Seek};
 use xf::{ArchiveParser, DataType};
+
+/// Validate configured exclusions instead of silently importing a misspelled type.
+pub(super) fn parse_skip_types(values: &[String]) -> Result<Vec<DataType>> {
+    use clap::ValueEnum;
+
+    values
+        .iter()
+        .map(|value| {
+            DataType::from_str(value.trim(), true).map_err(|error| {
+                anyhow::anyhow!("Invalid indexing.skip_types value {value:?}: {error}")
+            })
+        })
+        .collect()
+}
+
+/// Resolve incoming collections before opening an archive or either destination.
+/// Explicit CLI selection replaces configured defaults. An explicit exclusion
+/// always applies, including when `--only` was also supplied.
+pub(super) fn select_data_types(
+    only: Option<&[DataType]>,
+    skip: Option<&[DataType]>,
+    configured_skip: &[String],
+) -> Result<Vec<DataType>> {
+    let configured_skip = if only.is_none() && skip.is_none() {
+        parse_skip_types(configured_skip)?
+    } else {
+        Vec::new()
+    };
+    let skip = skip.unwrap_or(&configured_skip);
+    let mut selected = match only {
+        Some(types) if !types.contains(&DataType::All) => types.to_vec(),
+        _ => DataType::all(),
+    };
+    let skip_all = skip.contains(&DataType::All);
+    let mut seen = HashSet::new();
+    selected.retain(|kind| {
+        !skip_all && !skip.contains(kind) && seen.insert(std::mem::discriminant(kind))
+    });
+    anyhow::ensure!(
+        !selected.is_empty(),
+        "No data types selected: exclusions removed every selected collection. \
+         Adjust --only, --skip, or indexing.skip_types."
+    );
+    // Hydrate bookmarks only after their selected tweet/like sources are stored.
+    selected.sort_by_key(|kind| matches!(kind, DataType::Bookmark));
+    Ok(selected)
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Collection {
@@ -81,6 +128,63 @@ pub(super) fn prepare(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn selections_apply_exclusions_after_expanding_all_and_preserve_source_order() -> Result<()> {
+        use DataType::{All, Bookmark, Dm, Grok, Like, Tweet};
+
+        assert_eq!(
+            select_data_types(Some(&[Tweet, Dm]), Some(&[Dm]), &[])?,
+            [Tweet]
+        );
+        let selected = select_data_types(Some(&[All, Tweet]), Some(&[Dm, Grok]), &[])?;
+        assert_eq!(selected.len(), DataType::all().len() - 2);
+        assert!(!selected.contains(&Dm));
+        assert!(!selected.contains(&Grok));
+        assert_eq!(selected.last(), Some(&Bookmark));
+        assert_eq!(
+            select_data_types(Some(&[Bookmark, Like, Tweet, Like]), None, &[])?,
+            [Like, Tweet, Bookmark]
+        );
+        for (only, skip) in [
+            (vec![Tweet], vec![Tweet]),
+            (vec![All, Tweet], vec![All, Dm]),
+            (vec![], vec![]),
+        ] {
+            assert!(
+                select_data_types(Some(&only), Some(&skip), &[])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("No data types selected")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn configured_exclusions_are_validated_only_when_cli_defaults_are_used() -> Result<()> {
+        use DataType::{Dm, Tweet};
+
+        let selected = select_data_types(None, None, &[" DM ".into(), "grok".into()])?;
+        assert!(!selected.contains(&Dm));
+        assert!(!selected.contains(&DataType::Grok));
+        assert!(select_data_types(None, None, &["all".into()]).is_err());
+        for invalid in ["dmm", "", "tweet,dm"] {
+            let configured = [invalid.to_owned()];
+            let error = select_data_types(None, None, &configured).unwrap_err();
+            assert!(error.to_string().contains("indexing.skip_types"));
+            assert_eq!(
+                select_data_types(Some(&[Tweet, Dm]), None, &configured)?,
+                [Tweet, Dm]
+            );
+            assert!(!select_data_types(None, Some(&[Dm]), &configured)?.contains(&Dm));
+        }
+        assert_eq!(
+            select_data_types(Some(&[Tweet, Dm]), None, &["dm".into()])?,
+            [Tweet, Dm]
+        );
+        Ok(())
+    }
 
     #[test]
     fn ingestion_uses_the_validated_records_after_source_files_change() -> Result<()> {

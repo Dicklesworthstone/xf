@@ -4892,6 +4892,192 @@ fn test_structured_logging_writes_to_xf_log_file() {
 }
 
 #[test]
+fn index_combined_selection_excludes_private_records_from_directory_and_zip() {
+    use std::io::Write;
+
+    let (_archive, archive_path) = create_minimal_archive();
+    // Excluded collections must not even be parsed. These would fail an import
+    // if --only caused the explicit --skip to be ignored.
+    for filename in ["direct-messages.js", "grok-chat-item.js"] {
+        fs::write(archive_path.join("data").join(filename), "[invalid private data").unwrap();
+    }
+    let destination = TempDir::new().unwrap();
+    let zip_path = destination.path().join("archive.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored);
+    for filename in [
+        "manifest.js",
+        "tweets.js",
+        "like.js",
+        "direct-messages.js",
+        "grok-chat-item.js",
+    ] {
+        zip.start_file(format!("wrapped/data/{filename}"), options).unwrap();
+        zip.write_all(&fs::read(archive_path.join("data").join(filename)).unwrap()).unwrap();
+    }
+    zip.finish().unwrap();
+
+    for (source_name, source) in [("directory", &archive_path), ("zip", &zip_path)] {
+        for (only, expected_likes) in [("all", 2), ("tweet,dm,grok", 0)] {
+            let db = destination.path().join(format!("{source_name}-{only}.db"));
+            let index = db.with_extension("index");
+            xf_cmd_with_isolated_models(&db, &index)
+                .arg("index")
+                .arg(source)
+                .args(["--only", only, "--skip", "dm,grok", "--no-embeddings"])
+                .assert()
+                .success();
+            let storage = Storage::open_existing(&db).unwrap();
+            let counts = storage.get_all_counts().unwrap();
+            assert_eq!(counts.tweets_count, 3);
+            assert_eq!(counts.likes_count, expected_likes);
+            assert_eq!(counts.dms_count, 0);
+            assert_eq!(counts.grok_messages_count, 0);
+            assert_eq!(
+                SearchEngine::open_existing(&index).unwrap().doc_count(),
+                u64::try_from(3 + expected_likes).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn index_combined_selection_preserves_previously_archived_excluded_messages() {
+    let (_archive, archive_path) = create_minimal_archive();
+    let source = archive_path.join("data/direct-messages.js");
+    let dms = serde_json::json!([{"dmConversation": {
+        "conversationId": "100-200",
+        "messages": [{"messageCreate": {
+            "id": "message-1", "senderId": "100", "recipientId": "200",
+            "createdAt": "2026-01-09T15:12:21Z", "text": "previous private message"
+        }}]
+    }}]);
+    fs::write(&source, format!("window.YTD.direct_message.part0 = {dms};")).unwrap();
+    let destination = TempDir::new().unwrap();
+    let db = destination.path().join("archive.db");
+    let index = destination.path().join("index");
+    let run = |args: &[&str]| {
+        xf_cmd_with_isolated_models(&db, &index)
+            .arg("index")
+            .arg(&archive_path)
+            .arg("--no-embeddings")
+            .args(args)
+            .assert()
+    };
+    run(&["--only", "dm"]).success();
+    fs::write(&source, "[malformed incoming messages").unwrap();
+    run(&["--only", "all", "--skip", "dm,grok"]).success();
+    let storage = Storage::open_existing(&db).unwrap();
+    let messages = storage.get_all_dms(None).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].text, "previous private message");
+    assert_eq!(storage.get_all_counts().unwrap().tweets_count, 3);
+    assert_eq!(
+        SearchEngine::open_existing(&index)
+            .unwrap()
+            .search("private", Some(&[DocType::DirectMessage]), 10)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn index_empty_combined_selection_precedes_creation_and_force_rebuild() {
+    let (_archive, archive_path) = create_minimal_archive();
+    let destination = TempDir::new().unwrap();
+    let db_dir = destination.path().join("database");
+    let db = db_dir.join("archive.db");
+    let index = destination.path().join("index");
+    let run = |args: &[&str]| {
+        xf_cmd_with_isolated_models(&db, &index)
+            .arg("index")
+            .arg(&archive_path)
+            .arg("--no-embeddings")
+            .args(args)
+            .assert()
+    };
+    for (only, skip) in [("tweet", "tweet"), ("all,tweet", "all,dm")] {
+        run(&["--force", "--only", only, "--skip", skip])
+            .failure()
+            .stderr(predicate::str::contains("No data types selected"));
+        assert!(!db_dir.exists());
+        assert!(!index.exists());
+    }
+    run(&[]).success();
+    let database = fs::read(&db).unwrap();
+    let lexical = fs::read(index.join("meta.json")).unwrap();
+    run(&["--force", "--only", "tweet", "--skip", "tweet"])
+        .failure()
+        .stderr(predicate::str::contains("No data types selected"));
+    assert_eq!(fs::read(&db).unwrap(), database);
+    assert_eq!(fs::read(index.join("meta.json")).unwrap(), lexical);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn index_validates_effective_configured_exclusions_and_config_writes() {
+    let (_archive, archive_path) = create_minimal_archive();
+    let destination = TempDir::new().unwrap();
+    let db = destination.path().join("database/archive.db");
+    let index = destination.path().join("index");
+    let config_dir = destination.path().join("configuration/xf");
+    fs::create_dir_all(&config_dir).unwrap();
+    let config_path = config_dir.join("config.toml");
+    let mut config = xf::config::Config::default();
+    let run = |args: &[&str]| {
+        xf_cmd_with_isolated_models(&db, &index)
+            .env("XDG_CONFIG_HOME", config_dir.parent().unwrap())
+            .arg("index")
+            .arg(&archive_path)
+            .arg("--no-embeddings")
+            .args(args)
+            .assert()
+    };
+    for (skip, message) in [("all", "No data types selected"), ("dmm", "indexing.skip_types")] {
+        config.indexing.skip_types = vec![skip.to_owned()];
+        fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        run(&["--force"])
+            .failure()
+            .stderr(predicate::str::contains(message));
+        assert!(!db.parent().unwrap().exists());
+        assert!(!index.exists());
+    }
+
+    // An explicit CLI selection replaces an unused invalid configured default.
+    run(&["--only", "tweet"]).success();
+    run(&["--skip", "dm,grok"]).success();
+    let counts = Storage::open_existing(&db).unwrap().get_all_counts().unwrap();
+    assert_eq!((counts.tweets_count, counts.likes_count), (3, 2));
+    let database = fs::read(&db).unwrap();
+    let lexical = fs::read(index.join("meta.json")).unwrap();
+    config.indexing.skip_types = vec!["all".into()];
+    fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+    run(&["--force"])
+        .failure()
+        .stderr(predicate::str::contains("No data types selected"));
+    assert_eq!(fs::read(&db).unwrap(), database);
+    assert_eq!(fs::read(index.join("meta.json")).unwrap(), lexical);
+
+    let original_config = fs::read(&config_path).unwrap();
+    xf_cmd_with_isolated_models(&db, &index)
+        .env("XDG_CONFIG_HOME", config_dir.parent().unwrap())
+        .args(["config", "--set", "indexing.skip_types=dmm"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("indexing.skip_types"));
+    assert_eq!(fs::read(&config_path).unwrap(), original_config);
+    xf_cmd_with_isolated_models(&db, &index)
+        .env("XDG_CONFIG_HOME", config_dir.parent().unwrap())
+        .args(["config", "--set", "indexing.skip_types=DM,grok"])
+        .assert()
+        .success();
+    let saved = xf::config::Config::load_from_file(&config_path).unwrap();
+    assert_eq!(saved.indexing.skip_types, ["DM", "grok"]);
+}
+
+#[test]
 fn test_index_preflights_later_parts_before_updating_existing_data() {
     let (_archive, archive_path) = create_minimal_archive();
     let output = TempDir::new().unwrap();

@@ -199,11 +199,11 @@ pub struct IndexArgs {
     #[arg(long, short = 'F')]
     pub force: bool,
 
-    /// Only index specific data types
+    /// Only index these data types; --skip still excludes types from this selection
     #[arg(long, value_delimiter = ',')]
     pub only: Option<Vec<DataType>>,
 
-    /// Skip specific data types
+    /// Exclude these incoming data types, including types selected by --only
     #[arg(long, value_delimiter = ',')]
     pub skip: Option<Vec<DataType>>,
 

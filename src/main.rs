@@ -1361,6 +1361,11 @@ fn index_archive(
 ) -> Result<IndexReport> {
     // Use provided path or fall back to config/default
     let config = Config::load();
+    let data_types = index_input::select_data_types(
+        args.only.as_deref(),
+        args.skip.as_deref(),
+        &config.indexing.skip_types,
+    )?;
     // Resolve both passes before archive extraction, database writes, or downloads.
     let embedding_config = if args.no_embeddings {
         None
@@ -1409,11 +1414,7 @@ fn index_archive(
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
     {
-        let index_tweet_media = args.only.as_deref().is_none_or(|types| {
-            types
-                .iter()
-                .any(|kind| matches!(kind, DataType::Tweet | DataType::All))
-        });
+        let index_tweet_media = data_types.contains(&DataType::Tweet);
         let (dir, files) = unpack_index_data(raw_archive_path, index_tweet_media)?;
         (Some(dir), Some(files))
     } else {
@@ -1463,69 +1464,6 @@ fn index_archive(
     let db_path = get_db_path(cli);
     let index_path = get_index_path(cli);
 
-    // Determine what to index
-    let mut data_types = args.only.as_ref().map_or_else(
-        || {
-            args.skip.as_ref().map_or_else(
-                || {
-                    if config.indexing.skip_types.is_empty() {
-                        DataType::all()
-                    } else {
-                        use clap::ValueEnum;
-                        let skip_set: Vec<DataType> = config
-                            .indexing
-                            .skip_types
-                            .iter()
-                            .filter_map(|s| DataType::from_str(s.trim(), true).ok())
-                            .collect();
-                        DataType::all()
-                            .into_iter()
-                            .filter(|t| !skip_set.contains(t))
-                            .collect()
-                    }
-                },
-                |skip| {
-                    DataType::all()
-                        .into_iter()
-                        .filter(|t| !skip.contains(t))
-                        .collect()
-                },
-            )
-        },
-        Clone::clone,
-    );
-
-    if let Some(only) = &args.only {
-        if only.iter().any(|t| matches!(t, DataType::All)) {
-            data_types = DataType::all();
-        }
-    }
-
-    if let Some(skip) = &args.skip {
-        if skip.iter().any(|t| matches!(t, DataType::All)) {
-            data_types.clear();
-        }
-    }
-
-    if data_types.is_empty() {
-        anyhow::bail!(
-            "{}",
-            format_error(
-                "No data types selected",
-                "Your filters excluded all data types.",
-                &[
-                    "Remove --skip all",
-                    "Use --only tweet,like,dm,grok,follower,following,block,mute",
-                    "Run 'xf index <archive_path>' to index everything",
-                ],
-            )
-        );
-    }
-
-    // Store source texts before hydrating bookmarks, even for --only bookmark,tweet.
-    let mut seen = HashSet::new();
-    data_types.retain(|kind| seen.insert(std::mem::discriminant(kind)));
-    data_types.sort_by_key(|kind| matches!(kind, DataType::Bookmark));
     let inputs = index_input::prepare(&parser, &data_types)?;
 
     // Create data directory
@@ -5112,7 +5050,9 @@ fn apply_config_set(config: &mut Config, raw: &str) -> Result<()> {
             config.indexing.threads = parse_usize(value, key)?;
         }
         "indexing.skip_types" => {
-            config.indexing.skip_types = parse_csv_list(value);
+            let skip_types = parse_csv_list(value);
+            index_input::parse_skip_types(&skip_types)?;
+            config.indexing.skip_types = skip_types;
         }
         "output.format" => {
             if value.is_empty() {

@@ -511,6 +511,14 @@ When an existing database is paired with a missing or empty search index, `xf`
 restores every retained searchable record. `--only` and `--skip` still apply to
 the incoming archive records; previously indexed types remain searchable.
 
+`--skip` always excludes types from the incoming selection, even when combined
+with `--only`. For example, `--only all --skip dm,grok` imports all other types.
+Either CLI selection flag overrides `indexing.skip_types` defaults. Without
+those flags, every configured type name is validated; misspellings and an empty
+final selection (including `skip_types = ["all"]`) fail before changing the
+database or search index. `xf config --set indexing.skip_types=dm,grok` also
+validates names before saving them.
+
 Incremental imports also preserve a like's previously archived text and URL
 when a later export contains only its ID or empty fields. A new nonempty body
 or URL replaces that field. This keeps recovered likes and dependent bookmarks
