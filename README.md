@@ -761,6 +761,14 @@ search async | refine "rust | async" --types tweet | export jsonl
 
 Quoted text can contain spaces and literal pipes. A failed refinement leaves the cached results and selection intact. New searches refresh the keyword index before retrieving or hydrating results. If the index is missing or unreadable, the shell searches SQLite and picks up the repaired index on a later query, including configured typo tolerance.
 
+Store reusable query text with `set topic rust async` or `set $topic rust async`.
+Assignments expand variables in their values, so `set $topic $topic programming`
+extends the existing value. Use `search "$topic"` to search that value as a
+phrase. Single quotes or a backslash before `$` keep a dollar expression literal:
+`refine '$price'` and `refine \$100` search the cached text without looking up a
+variable or numbered result. Variable values expand once and cannot add new
+commands to a pipeline.
+
 The shell honors `semantic.rerank`, `semantic.reranker`, and `semantic.rerank_top`. Reranking applies to the final results after the score cutoff. It uses the session’s daemon policy and keeps loaded local reranker weights warm across queries.
 
 The shell retains the complete final ranking, including matches beyond the first page. `more`, `refine`, `export`, and numbered references use that snapshot; background quality work cannot reorder it after the search returns.

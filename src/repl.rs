@@ -1342,6 +1342,17 @@ impl ReplSession {
                     continue;
                 }
 
+                // An assignment names its target; it must not read the old
+                // value of that target before parsing `set $name value`.
+                if segment.split_whitespace().next() == Some("set") {
+                    let Command::Set { name, value } = parse_command(segment)? else {
+                        unreachable!("set commands parse as assignments")
+                    };
+                    let value = self.substitute_vars(&value);
+                    self.run_set(&name, &value);
+                    continue;
+                }
+
                 // Substitute variables in the segment
                 let substituted = self.substitute_vars(segment);
                 debug!(original = %segment, substituted = %substituted, "Variable substitution");
@@ -1529,13 +1540,37 @@ impl ReplSession {
     /// - `$_` = last selected result ID
     /// - `$*` = all result IDs (space-separated)
     /// - `$name` = named variable value
+    ///
+    /// Single-quoted spans and escaped dollars are literal. Other quotes and
+    /// escapes stay intact for search queries and refinement tokenization.
     fn substitute_vars(&self, input: &str) -> String {
         let mut result = String::with_capacity(input.len());
         let chars: Vec<char> = input.chars().collect();
         let mut i = 0;
+        let mut quote = None;
 
         while i < chars.len() {
-            if chars[i] == '$' && i + 1 < chars.len() {
+            let ch = chars[i];
+            if ch == '\\' && quote != Some('\'') && i + 1 < chars.len() {
+                // Consume this pair once: an escaped quote cannot open a
+                // quoted span, and an escaped dollar cannot start expansion.
+                if chars[i + 1] != '$' {
+                    result.push(ch);
+                }
+                result.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if quote == Some(ch) {
+                quote = None;
+            } else if quote.is_none()
+                && (ch == '"'
+                    || (ch == '\''
+                        && (i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == '=')))
+            {
+                quote = Some(ch);
+            }
+            if ch == '$' && quote != Some('\'') && i + 1 < chars.len() {
                 let start = i + 1;
 
                 // Check for special cases first
@@ -1594,7 +1629,7 @@ impl ReplSession {
                 }
             }
 
-            result.push(chars[i]);
+            result.push(ch);
             i += 1;
         }
 
@@ -3283,6 +3318,8 @@ fn print_help(command: Option<&str>) {
             println!("  Set a named variable for later use");
             println!("  Example: set myquery rust programming");
             println!("  Use: search $myquery");
+            println!("  Reassign: set $myquery $myquery async");
+            println!(r"  Literal dollars: refine '$price' or refine \$100");
         }
         Some("quit" | "exit" | "q") => {
             println!("{}", "quit".cyan());
@@ -4065,6 +4102,123 @@ mod tests {
         );
     }
 
+    #[test]
+    fn repl_assignments_preserve_targets_and_expand_values_before_search() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        storage.store_tweets(&[
+            sample_stats_tweet(
+                "phrase",
+                "2025-01-01T00:00:00Z",
+                "rust async programming",
+                0,
+                0,
+                &[],
+                &[],
+            ),
+            sample_stats_tweet(
+                "reversed",
+                "2025-01-01T00:00:00Z",
+                "async rust programming",
+                0,
+                0,
+                &[],
+                &[],
+            ),
+        ])?;
+        let mut session = make_stats_test_session(storage);
+        session.search_mode = SearchMode::Lexical;
+
+        session.execute("set $topic rust async")?;
+        session.execute("set $topic $topic programming")?;
+        assert_eq!(session.named_vars["topic"], "rust async programming");
+        assert!(!session.named_vars.contains_key("rust"));
+        session.execute(r#"set $query "$topic" | search $query | set $selected $1"#)?;
+        assert_eq!(
+            session.last_query.as_deref(),
+            Some("\"rust async programming\"")
+        );
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(session.last_results[0].id, "phrase");
+        assert_eq!(session.named_vars["selected"], "phrase");
+        assert!(!session.in_pipeline);
+
+        let before = session.named_vars.clone();
+        for command in [
+            "set $1 invalid",
+            "set $topic$bad invalid",
+            "set $topic",
+            "set",
+        ] {
+            assert!(session.execute(command).is_err(), "{command}");
+            assert_eq!(session.named_vars, before, "{command}");
+            assert!(!session.in_pipeline);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repl_refinement_distinguishes_literal_dollars_from_variable_values() -> Result<()> {
+        let mut session = make_stats_test_session(Storage::open_memory()?);
+        let (mut rows, _, _) = create_test_session_vars();
+        rows[0].text = "Archived $price is $100".into();
+        rows[1].text = "Expanded replacement value".into();
+        session.named_vars.insert("price".into(), "replacement".into());
+
+        for command in [
+            "refine '$price'",
+            r"refine \$price",
+            r#"refine "\$price""#,
+            r"refine \$100",
+        ] {
+            session.last_results.clone_from(&rows);
+            session.execute(command)?;
+            assert_eq!(session.last_results.len(), 1, "{command}");
+            assert_eq!(session.last_results[0].id, "tweet_001", "{command}");
+        }
+        session.last_results = rows;
+        session.execute(r#"refine "$price""#)?;
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(session.last_results[0].id, "tweet_002");
+        Ok(())
+    }
+
+    #[test]
+    fn repl_expansion_preserves_downstream_query_quotes_and_escapes() -> Result<()> {
+        let mut session = make_stats_test_session(Storage::open_memory()?);
+        session.named_vars.insert("topic".into(), "rust async".into());
+        for (input, expected) in [
+            (r#"search "$topic""#, r#"search "rust async""#),
+            ("search '$topic'", "search '$topic'"),
+            (r"search \$topic", "search $topic"),
+            (r"search \\$topic", r"search \\rust async"),
+            (r#"search \" $topic"#, r#"search \" rust async"#),
+            ("search don't $topic", "search don't rust async"),
+            (r"search rust\|async $topic", r"search rust\|async rust async"),
+            (
+                r#"refine --conversation='$topic' "$topic""#,
+                r#"refine --conversation='$topic' "rust async""#,
+            ),
+        ] {
+            assert_eq!(session.substitute_vars(input), expected, "{input}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repl_expanded_values_cannot_add_pipeline_stages_or_expand_recursively() -> Result<()> {
+        let mut session = make_stats_test_session(Storage::open_memory()?);
+        let value = "$topic | set injected yes";
+        session.named_vars.insert("literal".into(), value.into());
+        session.named_vars.insert("topic".into(), "replacement".into());
+
+        session.execute("set $copy $literal | set $_private complete")?;
+        assert_eq!(session.named_vars["copy"], value);
+        assert_eq!(session.named_vars["_private"], "complete");
+        assert!(!session.named_vars.contains_key("injected"));
+        assert!(!session.in_pipeline);
+        Ok(())
+    }
+
     // ======================== Variable Substitution Tests ========================
 
     /// Helper to create a minimal test session state for variable substitution tests.
@@ -4113,78 +4267,18 @@ mod tests {
         (results, named_vars, Some(1)) // last_selected = index 1 (second result)
     }
 
-    /// Helper to test variable substitution without full `ReplSession`.
+    /// Exercise the production expansion logic with a real session.
     fn substitute_vars_test(
         input: &str,
         results: &[SearchResult],
         named_vars: &HashMap<String, String>,
         last_selected: Option<usize>,
     ) -> String {
-        // Replicate the substitution logic for testing
-        let mut result = String::with_capacity(input.len());
-        let chars: Vec<char> = input.chars().collect();
-        let mut i = 0;
-
-        while i < chars.len() {
-            if chars[i] == '$' && i + 1 < chars.len() {
-                let start = i + 1;
-
-                if chars[start] == '_' {
-                    // Check if this is $_ alone (not $_abc which would be variable _abc)
-                    let next_idx = start + 1;
-                    let is_standalone = next_idx >= chars.len()
-                        || (!chars[next_idx].is_alphanumeric() && chars[next_idx] != '_');
-
-                    if is_standalone {
-                        if let Some(idx) = last_selected {
-                            if let Some(r) = results.get(idx) {
-                                result.push_str(&r.id);
-                            }
-                        }
-                        i += 2;
-                        continue;
-                    }
-                    // Fall through to named variable handling for $_abc
-                }
-                if chars[start] == '*' {
-                    let ids: Vec<&str> = results.iter().map(|r| r.id.as_str()).collect();
-                    result.push_str(&ids.join(" "));
-                    i += 2;
-                    continue;
-                } else if chars[start].is_ascii_digit() {
-                    let mut end = start;
-                    while end < chars.len() && chars[end].is_ascii_digit() {
-                        end += 1;
-                    }
-                    let num_str: String = chars[start..end].iter().collect();
-                    if let Ok(n) = num_str.parse::<usize>() {
-                        if n > 0 {
-                            if let Some(r) = results.get(n - 1) {
-                                result.push_str(&r.id);
-                            }
-                        }
-                    }
-                    i = end;
-                    continue;
-                } else if chars[start].is_alphabetic() || chars[start] == '_' {
-                    let mut end = start;
-                    while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
-                        end += 1;
-                    }
-                    let name: String = chars[start..end].iter().collect();
-                    if let Some(val) = named_vars.get(&name) {
-                        result.push_str(val);
-                    }
-                    i = end;
-                    continue;
-                }
-            }
-
-            result.push(chars[i]);
-            i += 1;
-        }
-
-        result
+        let mut session = make_stats_test_session(Storage::open_memory().unwrap());
+        session.last_results = results.to_vec();
+        session.named_vars.clone_from(named_vars);
+        session.last_selected = last_selected;
+        session.substitute_vars(input)
     }
 
     #[test]
