@@ -377,6 +377,149 @@ fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Re
 }
 
 #[test]
+fn viewer_retweet_changes_preserve_note_bodies_reply_targets_and_media() -> anyhow::Result<()> {
+    let id = "9007199254740993123";
+    let preview = "An archived astronomy report…";
+    let body = "An archived astronomy report with a discovery about kilonova spectroscopy.";
+    for viewer_retweeted in [false, true] {
+        let complete = TempDir::new()?;
+        let partial = TempDir::new()?;
+        let complete_data = complete.path().join("data");
+        let partial_data = partial.path().join("data");
+        let post = |retweeted| serde_json::json!({"tweet":{
+            "id_str":id, "created_at":"Fri Jan 09 15:12:21 +0000 2026",
+            "full_text":preview, "retweeted":retweeted
+        }});
+        let mut original = post(viewer_retweeted);
+        original["tweet"]["in_reply_to_status_id_str"] = serde_json::json!("parent");
+        original["tweet"]["in_reply_to_user_id_str"] = serde_json::json!("parent-user");
+        original["tweet"]["in_reply_to_screen_name"] = serde_json::json!("astronomer");
+        original["tweet"]["extended_entities"] = serde_json::json!({"media":[{
+            "id_str":"attachment", "type":"photo",
+            "media_url_https":"https://example.org/photo.jpg",
+            "ext_alt_text":"An axolotl next to a telescope."
+        }]});
+        for (data, record) in [
+            (&complete_data, original),
+            (&partial_data, post(!viewer_retweeted)),
+        ] {
+            std::fs::create_dir(data)?;
+            std::fs::write(data.join("tweets.js"), format!(
+                "window.YTD.tweets.part0 = {};", serde_json::json!([record])
+            ))?;
+        }
+        std::fs::write(complete_data.join("note-tweet.js"), format!(
+            "window.YTD.note_tweet.part0 = {};", serde_json::json!([{"noteTweet":{
+                "noteTweetId":"separate-note", "createdAt":"2026-01-09T15:12:21.123Z",
+                "core":{"text":body}
+            }}])
+        ))?;
+
+        let mut original = ArchiveParser::new(complete.path()).parse_tweet_archive()?;
+        assert_eq!(original.tweets[0].full_text, body);
+        assert!(!original.tweets[0].is_retweet);
+        let mut storage = Storage::open_memory()?;
+        storage.store_tweet_archive(&mut original)?;
+        let search = SearchEngine::open_memory()?;
+        let mut writer = search.writer(15_000_000)?;
+        search.index_tweets(&mut writer, &original.tweets)?;
+        writer.commit()?;
+
+        let mut sparse = ArchiveParser::new(partial.path()).parse_tweet_archive()?;
+        assert_eq!(sparse.tweets[0].full_text, preview);
+        assert!(!sparse.tweets[0].is_retweet);
+        assert!(sparse.tweets[0].media.is_empty());
+        storage.store_tweet_archive(&mut sparse)?;
+        assert_eq!(sparse.tweets[0].full_text, body);
+        assert_eq!(
+            serde_json::to_value(&sparse.tweets[0].media)?,
+            serde_json::to_value(&original.tweets[0].media)?
+        );
+        search.index_tweets(&mut writer, &sparse.tweets)?;
+        writer.commit()?;
+        search.reload()?;
+
+        let stored = storage.get_tweet(id)?.unwrap();
+        assert!(!stored.is_retweet);
+        assert_eq!(stored.full_text, body);
+        assert_eq!(stored.in_reply_to_status_id.as_deref(), Some("parent"));
+        assert_eq!(stored.in_reply_to_user_id.as_deref(), Some("parent-user"));
+        assert_eq!(stored.in_reply_to_screen_name.as_deref(), Some("astronomer"));
+        assert_eq!(storage.get_tweet_replies("parent")?[0].id, id);
+        for query in ["spectroscopy", "axolotl"] {
+            let fts = storage.search_tweets(query, 10)?;
+            assert_eq!(fts.len(), 1, "{query}, viewer_retweeted={viewer_retweeted}");
+            assert_eq!(fts[0].id, id);
+            let hits = search.search(query, None, 10)?;
+            assert_eq!(hits.len(), 1, "{query}, viewer_retweeted={viewer_retweeted}");
+            assert_eq!(hits[0].id, id);
+            assert!(hits[0].text.contains(body));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn corrected_retweet_identity_recovers_metadata_from_historical_imports() -> anyhow::Result<()> {
+    for viewer_retweeted in [false, true] {
+        let dir = TempDir::new()?;
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data)?;
+        std::fs::write(data.join("tweets.js"), format!(
+            "window.YTD.tweets.part0 = {};", serde_json::json!([{"tweet":{
+                "id_str":"original", "created_at":"Fri Jan 09 15:12:21 +0000 2026",
+                "full_text":"An original report about orbital spectroscopy.",
+                "retweeted":viewer_retweeted
+            }}])
+        ))?;
+        let mut sparse = ArchiveParser::new(dir.path()).parse_tweet_archive()?;
+        assert!(!sparse.tweets[0].is_retweet);
+        assert!(sparse.tweets[0].in_reply_to_status_id.is_none());
+        assert!(sparse.tweets[0].media.is_empty());
+
+        // Simulate a row saved by an older parser before this corrected import.
+        let mut historical = sparse.tweets[0].clone();
+        historical.is_retweet = true;
+        historical.in_reply_to_status_id = Some("parent".into());
+        historical.in_reply_to_user_id = Some("parent-user".into());
+        historical.in_reply_to_screen_name = Some("astronomer".into());
+        historical.media.push(TweetMedia {
+            id: "attachment".into(),
+            media_type: "photo".into(),
+            url: "https://example.org/photo.jpg".into(),
+            local_path: None,
+            alt_text: Some("An axolotl next to a telescope.".into()),
+            video_variants: Vec::new(),
+        });
+        let mut storage = Storage::open_memory()?;
+        storage.store_tweets(std::slice::from_ref(&historical))?;
+        assert!(storage.get_tweet("original")?.unwrap().is_retweet);
+        storage.store_tweet_archive(&mut sparse)?;
+
+        let corrected = storage.get_tweet("original")?.unwrap();
+        assert!(!corrected.is_retweet);
+        assert_eq!(corrected.full_text, historical.full_text);
+        assert_eq!(corrected.in_reply_to_status_id, historical.in_reply_to_status_id);
+        assert_eq!(corrected.in_reply_to_user_id, historical.in_reply_to_user_id);
+        assert_eq!(corrected.in_reply_to_screen_name, historical.in_reply_to_screen_name);
+        assert_eq!(
+            serde_json::to_value(&corrected.media)?,
+            serde_json::to_value(&historical.media)?
+        );
+        assert!(!sparse.tweets[0].is_retweet);
+        assert_eq!(
+            serde_json::to_value(&sparse.tweets[0])?,
+            serde_json::to_value(&corrected)?
+        );
+        assert_eq!(storage.get_tweet_replies("parent")?[0].id, "original");
+        let hits = storage.search_tweets("axolotl", 10)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "original");
+    }
+    Ok(())
+}
+
+#[test]
 fn partial_import_keeps_note_tails_searchable_across_index_rebuilds() -> anyhow::Result<()> {
     use std::process::Command;
 

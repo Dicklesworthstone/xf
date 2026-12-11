@@ -678,10 +678,11 @@ impl ArchiveParser {
                 Self::parse_x_date(timestamp)
             }.context("Invalid X timestamp in 'created_at'")?;
             let text_field = if legacy && tweet.get("full_text").is_none() { "text" } else { "full_text" };
+            let full_text = Self::required_string(tweet, text_field)?;
             Ok(Tweet {
                 id,
                 created_at,
-                full_text: Self::required_string(tweet, text_field)?.to_string(),
+                full_text: full_text.to_string(),
                 source: tweet["source"].as_str().map(|s| {
                     // Extract text from HTML anchor tag
                     s.split('>')
@@ -706,14 +707,36 @@ impl ArchiveParser {
                 in_reply_to_screen_name: tweet["in_reply_to_screen_name"]
                     .as_str()
                     .map(String::from),
-                is_retweet: tweet["retweeted"].as_bool().unwrap_or(false)
-                    || (legacy && tweet["retweeted_status"].is_object()),
+                is_retweet: Self::is_archived_retweet(tweet, full_text),
                 hashtags: Self::parse_hashtags(&tweet["entities"]["hashtags"]),
                 user_mentions: Self::parse_user_mentions(&tweet["entities"]["user_mentions"]),
                 urls: Self::parse_status_urls(tweet),
                 media: Self::parse_tweet_media(tweet),
             })
         })
+    }
+
+    fn is_archived_retweet(tweet: &Value, text: &str) -> bool {
+        // `retweeted` is the viewing account's action, not the status type.
+        // Prefer structural status objects; modern exports may instead flatten
+        // a retweet to "RT @handle: ...". Null/scalar fields are not status objects.
+        if tweet["retweeted_status"].is_object() {
+            return true;
+        }
+        if tweet["quoted_status"].is_object() {
+            return false;
+        }
+        let Some((handle, body)) = text
+            .strip_prefix("RT @")
+            .and_then(|rest| rest.split_once(": "))
+        else {
+            return false;
+        };
+        (1..=15).contains(&handle.len())
+            && handle
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && !body.trim().is_empty()
     }
 
     // Prefer the exported string ID. Some records carry only the unsuffixed
@@ -1992,6 +2015,7 @@ mod tests {
             &serde_json::json!([{"tweet": {
                 "id_str":"9007199254740993123", "created_at":"Fri Jan 09 15:12:21 +0000 2026",
                 "full_text":format!("{prefix}… https://t.co/preview"),
+                "retweeted":true,
                 "favorite_count":"9007199254740993", "retweet_count":"42", "lang":"en",
                 "in_reply_to_status_id_str":"9007199254740993000",
                 "entities":{"hashtags":[{"text":"Rust"}],"urls":[{
@@ -2009,6 +2033,8 @@ mod tests {
         );
         let parser = ArchiveParser::new(dir.path());
         let mut expected = parser.parse_tweets().unwrap();
+        // Reposting one's own original must not hide its separately archived Note.
+        assert!(!expected[0].is_retweet);
         let full_text = format!("{prefix}, followed by all of the text beyond the preview.");
         let live = serde_json::json!([{"noteTweet":{
             "noteTweetId":"different-note-id", "createdAt":"2026-01-09T10:12:21.321-05:00",
@@ -4097,6 +4123,80 @@ mod tests {
 
         assert_eq!(tweets.len(), 1);
         assert!(tweets[0].is_retweet);
+    }
+
+    #[test]
+    fn retweet_identity_uses_status_evidence_in_modern_and_legacy_archives() {
+        let cases = [
+            ("original-true", "An original post", serde_json::json!({"retweeted":true}), false),
+            ("original-false", "An original post", serde_json::json!({"retweeted":false}), false),
+            ("flattened-false", "RT @Account_42: Original content 🦀", serde_json::json!({"retweeted":false}), true),
+            ("flattened-absent", "RT @Abc_01234567890: Original content", serde_json::json!({}), true),
+            ("structural", "An unprefixed archived retweet", serde_json::json!({
+                "retweeted":false, "retweeted_status":{"id_str":"original","text":"Original content"}
+            }), true),
+            ("empty-retweet", "An unavailable original", serde_json::json!({"retweeted_status":{}}), true),
+            ("null-retweet", "An original post", serde_json::json!({"retweeted_status":null}), false),
+            ("boolean-retweet", "An original post", serde_json::json!({"retweeted_status":false}), false),
+            ("string-retweet", "An original post", serde_json::json!({"retweeted_status":"original"}), false),
+            ("flattened-null", "RT @someone: An unavailable original", serde_json::json!({"retweeted_status":null}), true),
+            ("quote", "My own commentary", serde_json::json!({
+                "retweeted":true, "quoted_status":{"id_str":"quoted","text":"RT @someone: Quoted content"}
+            }), false),
+            ("quote-with-rt-commentary", "RT @someone: My own quoted commentary", serde_json::json!({
+                "quoted_status":{"id_str":"quoted","text":"Original content"}
+            }), false),
+            ("empty-quote", "RT @someone: My own quoted commentary", serde_json::json!({"quoted_status":{}}), false),
+            ("retweet-of-quote", "An archived retweet of a quote", serde_json::json!({
+                "retweeted_status":{"id_str":"original"}, "quoted_status":{"id_str":"quoted"}
+            }), true),
+            ("prose", "RT @someone means a repost", serde_json::json!({}), false),
+            ("no-handle", "RT @: Original content", serde_json::json!({}), false),
+            ("long-handle", "RT @abcdefghijklmnop: Original content", serde_json::json!({}), false),
+            ("punctuation", "RT @some-one: Original content", serde_json::json!({}), false),
+            ("unicode-handle", "RT @someóne: Original content", serde_json::json!({}), false),
+            ("no-separator", "RT @someone:Original content", serde_json::json!({}), false),
+            ("no-body", "RT @someone: ", serde_json::json!({}), false),
+            ("blank-body", "RT @someone: \n\t", serde_json::json!({}), false),
+            ("lowercase", "rt @someone: Original content", serde_json::json!({}), false),
+            ("leading-space", " RT @someone: Original content", serde_json::json!({}), false),
+        ];
+        for legacy in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let data = dir.path().join("data");
+            std::fs::create_dir(&data).unwrap();
+            let records: Vec<_> = cases
+                .iter()
+                .map(|(id, text, metadata, _)| {
+                    let mut tweet = metadata.clone();
+                    tweet["id_str"] = serde_json::json!(id);
+                    tweet["created_at"] = serde_json::json!("Fri Jan 10 12:00:00 +0000 2025");
+                    tweet[if legacy { "text" } else { "full_text" }] = serde_json::json!(text);
+                    if legacy { tweet } else { serde_json::json!({"tweet":tweet}) }
+                })
+                .collect();
+            if legacy {
+                let js = data.join("js");
+                std::fs::create_dir_all(js.join("tweets")).unwrap();
+                std::fs::write(js.join("user_details.js"),
+                    r#"var user_details = {"id_str":"1","screen_name":"archivist"};"#).unwrap();
+                std::fs::write(js.join("tweet_index.js"), format!("var tweet_index = {};",
+                    serde_json::json!([{"file_name":"data/js/tweets/2025_01.js","tweet_count":records.len()}])
+                )).unwrap();
+                std::fs::write(js.join("tweets/2025_01.js"), format!("Grailbird.data.tweets_2025_01 = {};",
+                    serde_json::json!(records)
+                )).unwrap();
+            } else {
+                write_part(&data, "tweets.js", &serde_json::json!(records));
+            }
+            let tweets = ArchiveParser::new(dir.path()).parse_tweets().unwrap();
+            assert_eq!(tweets.len(), cases.len());
+            for (tweet, (id, text, _, expected)) in tweets.iter().zip(&cases) {
+                assert_eq!(tweet.id, *id);
+                assert_eq!(tweet.full_text, *text);
+                assert_eq!(tweet.is_retweet, *expected, "{id}, legacy={legacy}");
+            }
+        }
     }
 
     #[test]

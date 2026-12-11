@@ -532,6 +532,13 @@ reply filters, and exports keep those relationships. Explicit conflicting
 reply targets remain authoritative, and metadata is only recovered for
 matching tweet revisions.
 
+Retweet identity follows archived status objects or the flattened
+`RT @handle: ...` form, rather than the viewer's `retweeted` action flag. An
+original post that you reposted can therefore still recover its separately
+archived full Note body. Reimporting an archive corrects earlier classifications
+and preserves missing reply and media metadata when the status ID, timestamp,
+and body or saved preview still match.
+
 ```bash
 xf index ~/Downloads/x-archive
 

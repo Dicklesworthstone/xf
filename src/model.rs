@@ -43,9 +43,13 @@ impl Tweet {
         preview: Option<&str>,
         other_preview: Option<&str>,
     ) -> bool {
+        // Older imports used the viewer's `retweeted` bit as status identity.
+        // A corrected original can recover metadata from that same revision
+        // without inheriting its stale flag. A newly identified retweet still
+        // must not borrow metadata from a record classified as an original.
         if self.id != other.id
             || self.created_at != other.created_at
-            || self.is_retweet != other.is_retweet
+            || (self.is_retweet && !other.is_retweet)
             || (self.full_text != other.full_text
                 && preview.unwrap_or(&self.full_text) != other_preview.unwrap_or(&other.full_text))
         {
@@ -744,6 +748,49 @@ mod tests {
                 _ => incoming.is_retweet = true,
             }
             assert!(!incoming.merge_archived_metadata(original.clone(), None, None));
+            assert!(incoming.in_reply_to_status_id.is_none());
+            assert!(incoming.in_reply_to_user_id.is_none());
+            assert!(incoming.in_reply_to_screen_name.is_none());
+        }
+    }
+
+    #[test]
+    fn archived_reply_metadata_survives_a_corrected_viewer_retweet_flag() {
+        let mut historical = archived_reply();
+        historical.full_text = "An archived reply…".into();
+        historical.is_retweet = true;
+        for restored in [false, true] {
+            let mut incoming = historical.clone();
+            incoming.is_retweet = false;
+            incoming.in_reply_to_status_id = None;
+            incoming.in_reply_to_user_id = None;
+            incoming.in_reply_to_screen_name = None;
+            let preview = if restored {
+                incoming.full_text = "An archived reply with its complete Note body".into();
+                Some(historical.full_text.as_str())
+            } else {
+                None
+            };
+            let body = incoming.full_text.clone();
+            assert!(incoming.merge_archived_metadata(historical.clone(), preview, None));
+            assert!(!incoming.is_retweet);
+            assert_eq!(incoming.full_text, body);
+            assert_eq!(incoming.in_reply_to_status_id, historical.in_reply_to_status_id);
+            assert_eq!(incoming.in_reply_to_user_id, historical.in_reply_to_user_id);
+            assert_eq!(incoming.in_reply_to_screen_name, historical.in_reply_to_screen_name);
+        }
+        for revision in 0..3 {
+            let mut incoming = historical.clone();
+            incoming.is_retweet = false;
+            incoming.in_reply_to_status_id = None;
+            incoming.in_reply_to_user_id = None;
+            incoming.in_reply_to_screen_name = None;
+            match revision {
+                0 => incoming.id = "different-status".into(),
+                1 => incoming.created_at += chrono::Duration::seconds(1),
+                _ => incoming.full_text = "A different revision".into(),
+            }
+            assert!(!incoming.merge_archived_metadata(historical.clone(), None, None));
             assert!(incoming.in_reply_to_status_id.is_none());
             assert!(incoming.in_reply_to_user_id.is_none());
             assert!(incoming.in_reply_to_screen_name.is_none());
