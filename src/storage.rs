@@ -221,12 +221,14 @@ fn prepare_fts_query(
                             >= 2,
                     "Phrase prefixes require at least two text terms"
                 );
-                // Bare `rust*` is a literal in Tantivy's grammar; quoted
-                // phrase prefixes use the separate `prefix` flag.
+                // Bare `rust*` is a literal in the shared grammar. Both search
+                // backends interpret its trailing star as a full-text prefix;
+                // quoted phrase prefixes use the separate `prefix` flag.
                 let (phrase, prefix) = if literal.delimiter == Delimiter::None {
                     literal
                         .phrase
                         .strip_suffix('*')
+                        .filter(|phrase| !phrase.ends_with('\\'))
                         .map_or((literal.phrase.as_str(), literal.prefix), |phrase| {
                             (phrase, true)
                         })
@@ -236,10 +238,6 @@ fn prepare_fts_query(
                 anyhow::ensure!(
                     literal.delimiter != Delimiter::None || !phrase.contains('*'),
                     "Only trailing text prefixes are supported by SQLite fallback"
-                );
-                anyhow::ensure!(
-                    literal.field_name.is_none() || !prefix || literal.prefix,
-                    "Bare prefixes on 'text:' require a Tantivy index"
                 );
                 Ok(FtsQuery::Text {
                     expression: format!(
@@ -11508,6 +11506,7 @@ mod tests {
             (r"Rust\'s", 5),
             (r#""guide to \"quoted\" text""#, 5),
             ("rusta*", 5),
+            ("text:rusta*", 5),
             ("\"async run\"*", 5),
             ("text:\"async run\"*", 5),
             ("* NOT rust", 15),
@@ -11572,8 +11571,8 @@ mod tests {
             "rust^2",
             "\"rust python\"~3",
             "ru*st",
+            r"text:rusta\*",
             "* OR unknown:rust",
-            "text:rusta*",
             "\"rusta\"*",
             "text:\"rusta\"*",
             "rust AND \"\"",

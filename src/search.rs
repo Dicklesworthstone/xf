@@ -19,14 +19,16 @@ use std::time::Instant;
 use tantivy::collector::TopDocs;
 use tantivy::collector::sort_key::{SortBySimilarityScore, SortByStaticFastValue};
 use tantivy::query::{
-    AllQuery, BooleanQuery, ConstScoreQuery, EmptyQuery, Occur, Query, QueryParser, RangeQuery,
-    TermQuery, TermSetQuery,
+    AllQuery, BooleanQuery, ConstScoreQuery, EmptyQuery, Occur, Query, QueryParser,
+    QueryParserError, RangeQuery, TermQuery, TermSetQuery,
 };
+use tantivy::query_grammar::{Delimiter, UserInputAst, UserInputLeaf};
 use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing,
     TextOptions, Value,
 };
 use tantivy::snippet::SnippetGenerator;
+use tantivy::tokenizer::TextAnalyzer;
 use tantivy::{DocSet, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
 use tracing::info;
 
@@ -52,6 +54,66 @@ const FIELD_METADATA: &str = "metadata";
 
 const LARGE_INDEX_BYTES: u64 = 500 * 1024 * 1024;
 const MAX_DOC_TYPES: usize = 4;
+
+/// Bare trailing stars are ordinary literals in Tantivy's grammar. Resolve them
+/// against the complete text term dictionary, not the bounded autocomplete field.
+/// Keep the native AST so grouping, occurrences, boosts, and field scopes retain
+/// their normal meaning. Only internally generated, escaped regexes are enabled.
+fn rewrite_text_prefixes(ast: &mut UserInputAst, analyzer: &mut TextAnalyzer) -> Result<bool> {
+    match ast {
+        UserInputAst::Clause(children) => {
+            let mut rewritten = false;
+            for (_, child) in children {
+                rewritten |= rewrite_text_prefixes(child, analyzer)?;
+            }
+            Ok(rewritten)
+        }
+        UserInputAst::Boost(child, _) => rewrite_text_prefixes(child, analyzer),
+        UserInputAst::Leaf(leaf) => {
+            anyhow::ensure!(
+                !matches!(leaf.as_ref(), UserInputLeaf::Regex { .. }),
+                "Invalid search query: Regular expression queries are not allowed"
+            );
+            let UserInputLeaf::Literal(literal) = leaf.as_mut() else {
+                return Ok(false);
+            };
+            if literal.delimiter != Delimiter::None
+                || !matches!(literal.field_name.as_deref(), None | Some(FIELD_TEXT))
+            {
+                return Ok(false);
+            }
+            let Some(phrase) = literal
+                .phrase
+                .strip_suffix('*')
+                .filter(|phrase| !phrase.contains('*') && !phrase.ends_with('\\'))
+            else {
+                return Ok(false);
+            };
+            let (first, multiple) = {
+                let mut stream = analyzer.token_stream(phrase);
+                if !stream.advance() {
+                    return Ok(false);
+                }
+                (stream.token().text.clone(), stream.advance())
+            };
+            if multiple {
+                // Punctuation can yield several tokens. Keep their positions
+                // and the native phrase-prefix expansion limit.
+                literal.phrase = phrase.to_owned();
+                literal.field_name = Some(FIELD_TEXT.to_owned());
+                literal.prefix = true;
+            } else {
+                // An FST automaton visits matching terms without allocating an
+                // expanded Boolean clause per term or changing the index schema.
+                **leaf = UserInputLeaf::Regex {
+                    field: Some(FIELD_TEXT.to_owned()),
+                    pattern: format!("{}.*", regex::escape(&first)),
+                };
+            }
+            Ok(true)
+        }
+    }
+}
 
 const fn epoch_utc() -> DateTime<Utc> {
     DateTime::<Utc>::from_timestamp(0, 0).unwrap()
@@ -1110,9 +1172,22 @@ impl SearchEngine {
             if self.fuzzy && !has_phrase {
                 parser.set_field_fuzzy(text_field, false, 1, true);
             }
-            parser
-                .parse_query(trimmed)
-                .map_err(|error| anyhow::anyhow!("Invalid search query: {error}"))?
+            let parsed = if trimmed.contains('*') {
+                let mut ast = tantivy::query_grammar::parse_query(trimmed).map_err(|_| {
+                    anyhow::anyhow!(
+                        "Invalid search query: {}",
+                        QueryParserError::SyntaxError(trimmed.to_owned())
+                    )
+                })?;
+                let mut analyzer = self.index.tokenizer_for_field(text_field)?;
+                if rewrite_text_prefixes(&mut ast, &mut analyzer)? {
+                    parser.allow_regexes();
+                }
+                parser.build_query_from_user_input_ast(ast)
+            } else {
+                parser.parse_query(trimmed)
+            };
+            parsed.map_err(|error| anyhow::anyhow!("Invalid search query: {error}"))?
         };
         // Collection and ID restrictions affect membership, never query scores.
         let query: Box<dyn Query> = if let Some(types) = doc_types {
@@ -2302,6 +2377,138 @@ mod tests {
 
         let results = engine.search("xq", None, 10).unwrap();
         assert!(results.is_empty());
+    }
+
+    fn explicit_prefix_corpus() -> Result<(Storage, SearchEngine)> {
+        let text = format!(
+            "{} anchor phrase astronomy internationalization Überraschungen 東京タワー見学 state of the artifact",
+            "background ".repeat(120)
+        );
+        let mut storage = Storage::open_memory()?;
+        let engine = SearchEngine::open_memory()?;
+        let mut writer = engine.writer(15_000_000)?;
+        let tweets = [
+            create_test_tweet("CaseSensitiveID", &text),
+            create_test_tweet("unrelated", "anchor phrase ordinary ending"),
+        ];
+        let likes = [create_test_like("prefix-like", Some(&text))];
+        let conversations = [DmConversation {
+            conversation_id: "alice-bob".into(),
+            messages: vec![DirectMessage {
+                id: "prefix-dm".into(),
+                conversation_id: "alice-bob".into(),
+                sender_id: "alice".into(),
+                recipient_id: "bob".into(),
+                text: text.clone(),
+                created_at: Utc::now(),
+                urls: Vec::new(),
+                media_urls: Vec::new(),
+            }],
+        }];
+        let grok = [create_test_grok_message("prefix-chat", &text)];
+        let bookmarks = [Bookmark {
+            tweet_id: "prefix-bookmark".into(),
+            full_text: Some(text),
+        }];
+        storage.store_tweets(&tweets)?;
+        storage.store_likes(&likes)?;
+        storage.store_dm_conversations(&conversations)?;
+        storage.store_grok_messages(&grok)?;
+        storage.store_bookmarks(&bookmarks)?;
+        engine.index_tweets(&mut writer, &tweets)?;
+        engine.index_likes(&mut writer, &likes)?;
+        engine.index_dms(&mut writer, &conversations)?;
+        engine.index_grok_messages(&mut writer, &grok)?;
+        engine.index_bookmarks(&mut writer, &bookmarks)?;
+        engine.commit_for_storage(&mut writer, &storage)?;
+        Ok((storage, engine))
+    }
+
+    #[test]
+    fn explicit_prefixes_search_complete_text_in_all_collections() -> Result<()> {
+        let (storage, engine) = explicit_prefix_corpus()?;
+        let keys = |rows: Vec<SearchResult>| -> std::collections::BTreeSet<_> {
+            rows.into_iter()
+                .map(|row| (row.result_type.to_string(), row.id))
+                .collect()
+        };
+        for (query, count) in [
+            ("astro*", 5),
+            ("text:ASTRO*", 5),
+            ("INTERNATIONALIZATIO*", 5),
+            ("ÜBERRASCH*", 5),
+            ("東京タワー*", 5),
+            ("state-of-the-ar*", 5),
+            ("\"anchor phrase\" AND astro*", 5),
+            ("text:(astro* OR absent*)", 5),
+            ("(type:tweet OR type:grok) AND astro*", 2),
+            ("astro* NOT type:like", 4),
+            ("astro* NOT (type:tweet OR type:bookmark)", 3),
+            ("* NOT astro*", 1),
+            ("type:TWEET AND astro*", 0),
+            ("type:twee* AND astro*", 0),
+            ("\"astro*\"", 0),
+        ] {
+            let indexed = engine.search(query, None, 100)?;
+            assert_eq!(indexed.len(), count, "{query}");
+            assert_eq!(
+                keys(indexed),
+                keys(storage.search_fts(query, None, 100)?),
+                "{query}"
+            );
+            // The complete lexical ranking is also used by hybrid search and
+            // cached REPL refinements, before page selection or hydration.
+            assert_eq!(
+                engine.search_ranked_in_ids(query, None, None)?.len(),
+                count,
+                "{query}"
+            );
+            assert_eq!(
+                storage.search_fts_ranked(query, None, None)?.len(),
+                count,
+                "{query}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_prefixes_preserve_query_controls_and_literal_fields() -> Result<()> {
+        let (_, mut engine) = explicit_prefix_corpus()?;
+        for (query, count) in [
+            ("id:CaseSensitiveID AND astro*", 1),
+            ("id:casesensitiveid AND astro*", 0),
+            ("id:Case* AND astro*", 0),
+            ("type:tweet AND astro*^2", 1),
+            (r"text:astro\*", 0),
+            ("astro* OR (-type:tweet)", 5),
+        ] {
+            assert_eq!(engine.search(query, None, 100)?.len(), count, "{query}");
+        }
+        for query in ["-astro*", "astro* AND (", "text:/astro.*/ OR astro*"] {
+            assert!(engine.search(query, None, 100).is_err(), "{query}");
+        }
+        let ids = HashSet::from(["CaseSensitiveID".to_owned()]);
+        let scoped = engine.search_date_range_in_ids(
+            "ASTRO*",
+            Some(&[DocType::Tweet]),
+            1,
+            Some(tantivy::Order::Desc),
+            Some(epoch_utc()),
+            None,
+            Some(&ids),
+        )?;
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].id, "CaseSensitiveID");
+        assert!(
+            engine
+                .search_date_range_in_ids("astro*", None, 1, None, None, Some(epoch_utc()), None)?
+                .is_empty()
+        );
+        engine.set_fuzzy(true);
+        assert_eq!(engine.search("astro*", None, 100)?.len(), 5);
+        assert!(engine.search("atsro*", None, 100)?.is_empty());
+        Ok(())
     }
 
     #[test]

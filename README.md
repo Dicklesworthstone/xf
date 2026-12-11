@@ -607,6 +607,15 @@ nonzero, describes the error on stderr, and emits no success report.
 
 Search the indexed archive.
 
+An explicit trailing `*` searches word prefixes throughout the complete archived
+text, including the tail of a restored long-form Note or Grok message. For example,
+`xf search "astro*" --mode lexical` finds `astronomy`, and
+`xf search 'text:ASTRO* AND "space research"' --mode lexical` combines a prefix
+with an exact phrase. Prefixes use the index's text normalization and also work
+with SQLite fallback, collection filters, date bounds, and pagination. Existing
+indexes work immediately; no rebuild is required. Quoted text and exact `id:` or
+`type:` fields keep their usual meanings.
+
 ```bash
 # Basic search (hybrid mode by default)
 xf search "your query"
@@ -1261,7 +1270,8 @@ This permanently deletes all indexed content. The original archive is unaffected
 **Stage 3: Keyword Indexing**
 - Feeds content to Tantivy search engine
 - Creates inverted index with BM25 scoring
-- Supports prefix queries via edge n-grams
+- Resolves explicit trailing-star prefixes against the full text term dictionary
+- Uses bounded edge n-grams for plain autocomplete suggestions
 
 **Stage 4: Embedding Generation**
 - Canonicalizes text (strips markdown, normalizes whitespace, filters noise)
