@@ -697,6 +697,11 @@ xf tweet 1234567890 --replies
 xf tweet 1234567890 --thread
 ```
 
+You can pass the `thread_id` from a tweet-context search directly to
+`xf tweet <thread_id> --thread`, including when that parent post is absent from
+the archive. The command returns the archived replies, branches, and descendants
+in chronological order; it does not invent a record for the missing parent.
+
 ### `xf list <target>`
 
 Browse indexed records (`tweets`, `likes`, `dms`, `conversations`, `bookmarks`, `grok`, `account`, `followers`, `following`, `blocks`, `mutes`, `files`, `types`).

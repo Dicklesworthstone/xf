@@ -4150,6 +4150,8 @@ impl Storage {
     }
 
     /// Get a tweet thread rooted at the earliest ancestor, including all replies.
+    /// The requested ID may be an unarchived parent linking stored replies,
+    /// such as the `thread_id` returned by a tweet context search.
     ///
     /// Uses recursive CTEs to fetch the entire thread in a single query,
     /// eliminating N+1 query patterns.
@@ -4158,14 +4160,17 @@ impl Storage {
     ///
     /// Returns an error if the database query fails.
     pub fn get_tweet_thread(&self, id: &str) -> Result<Vec<Tweet>> {
+        if id.trim().is_empty() {
+            return Ok(Vec::new());
+        }
         // Follow known reply IDs in both directions, including an absent parent
-        // as a link between its archived replies. Hydrate only stored tweets.
+        // as an entry point or a link between its archived replies. Hydrate only
+        // stored tweets; a missing ID without children still returns no records.
         // UNION visits each ID once, terminating self-replies and cycles.
         let mut stmt = self.conn.prepare(
             r"
             WITH RECURSIVE thread_ids(id) AS (
-                    SELECT id
-                    FROM tweets WHERE id = ?1
+                    SELECT ?1
                     UNION
                     SELECT tweet.in_reply_to_status_id
                     FROM thread_ids ti JOIN tweets tweet ON tweet.id = ti.id
@@ -6706,7 +6711,7 @@ mod tests {
 
         // Every entry point reaches the same complete archived context. Ties
         // sort by the exact string ID, independent of insertion order.
-        for anchor in [left, right, followup] {
+        for anchor in [external_parent, left, right, followup] {
             let thread = storage.get_tweet_thread(anchor)?;
             let ids: Vec<_> = thread.iter().map(|tweet| tweet.id.as_str()).collect();
             assert_eq!(ids, [left, right, followup]);
@@ -6721,10 +6726,11 @@ mod tests {
             assert_eq!(thread.len(), 1);
             assert_eq!(thread[0].id, anchor);
         }
-        // An absent parent is a traversal link, never a fabricated tweet or a
-        // new valid seed for the existing public lookup contract.
-        assert!(storage.get_tweet_thread(external_parent)?.is_empty());
-        assert!(storage.get_tweet_thread("unknown")?.is_empty());
+        // Missing roots can identify a thread without fabricating a tweet.
+        // Blank IDs must not connect unrelated roots whose parent field is empty.
+        for anchor in ["unknown", "", " ", "\t\n"] {
+            assert!(storage.get_tweet_thread(anchor)?.is_empty());
+        }
         Ok(())
     }
 

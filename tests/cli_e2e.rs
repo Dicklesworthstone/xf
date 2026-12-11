@@ -3588,6 +3588,129 @@ fn tweet_replies_only_includes_immediate_children_even_when_parent_is_missing() 
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn tweet_context_thread_ids_reopen_threads_with_unarchived_parents() {
+    let external_parent = "9007199254740993";
+    let left = "9007199254740994";
+    let right = "9007199254740995";
+    let child = "9007199254740996";
+    let deepest = "9007199254740997";
+    let entries: Vec<_> = [
+        (deepest, Some(child), "12:02:00", "threadneedle deepest reply"),
+        (right, Some(external_parent), "12:00:00", "second archived branch"),
+        (child, Some(right), "12:01:00", "middle reply"),
+        (left, Some(external_parent), "12:00:00", "threadneedle first branch"),
+        (
+            "unrelated",
+            Some("9007199254740992"),
+            "12:00:00",
+            "a different conversation",
+        ),
+        ("root-null", None, "12:00:00", "standalone post"),
+        ("root-empty", Some(""), "12:00:00", "another standalone post"),
+    ]
+    .into_iter()
+    .map(|(id, parent, time, body)| {
+        serde_json::json!({"tweet": {
+            "id_str": id, "full_text": body,
+            "created_at": format!("Wed Jan 08 {time} +0000 2025"),
+            "in_reply_to_status_id_str": parent
+        }})
+    })
+    .collect();
+    let tweets = format!("window.YTD.tweets.part0 = {}", serde_json::json!(entries));
+    let (_archive, path) = create_test_archive(Some(&tweets), None, None, None, None);
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let fallback = output.path().join("missing-index");
+    xf_cmd_with_isolated_models(&db, &index)
+        .args(["index", "--only", "tweet", "--no-embeddings"])
+        .arg(path)
+        .assert()
+        .success();
+
+    // A paginated context from either search engine exposes the same reusable
+    // thread identifier, even though its root is outside the account's archive.
+    for search_index in [&index, &fallback] {
+        let found = xf_cmd_with_isolated_models(&db, search_index)
+            .args([
+                "search",
+                "threadneedle",
+                "--types",
+                "tweet",
+                "--context",
+                "--mode",
+                "lexical",
+                "--sort",
+                "date-desc",
+                "--limit",
+                "1",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            found.status.success(),
+            "{}",
+            String::from_utf8_lossy(&found.stderr)
+        );
+        let contexts: Vec<Value> = serde_json::from_slice(&found.stdout).unwrap();
+        assert_eq!(contexts.len(), 1);
+        let thread_id = contexts[0]["thread_id"].as_str().unwrap();
+        assert_eq!(thread_id, external_parent);
+        let messages = contexts[0]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        for (position, (message, id)) in messages
+            .iter()
+            .zip([left, right, child, deepest])
+            .enumerate()
+        {
+            assert_eq!(message["id"], id);
+            assert_eq!(message["is_match"], position == 3);
+        }
+        let reopened = xf_cmd_with_isolated_models(&db, search_index)
+            .args(["tweet", thread_id, "--thread", "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            reopened.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reopened.stderr)
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&reopened.stdout).unwrap();
+        let expected: Vec<_> = messages
+            .iter()
+            .map(|message| message["tweet"].clone())
+            .collect();
+        assert_eq!(rows, expected);
+        assert!(rows.iter().all(|tweet| tweet["id"] != external_parent));
+    }
+
+    // Direct replies remain a narrower view, and an unknown ID has no thread.
+    for (id, flag, expected) in [
+        (external_parent, "--replies", vec![left, right]),
+        ("unknown", "--thread", vec![]),
+    ] {
+        let result = xf_cmd_with_isolated_models(&db, &index)
+            .args(["tweet", id, flag, "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let rows: Vec<xf::model::Tweet> = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(
+            rows.iter().map(|tweet| tweet.id.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn indexing_bookmarks_before_text_sources_resolves_both_tweets_and_likes() {
     let (_archive, archive_path) = create_minimal_archive();
     // The only text for the liked bookmark is in a later part of this export.
