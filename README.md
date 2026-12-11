@@ -776,6 +776,13 @@ Switch to `:mode two-tier` to preview fast results while the quality tier refine
 
 Refine the cached results by text, type, inclusive date bounds, or reply status. These filters use the same date and reply rules as `xf search`; undated likes and bookmarks are excluded when a date bound is supplied. The shell checks archived timestamps when a boundary falls within an indexed second. If the archive changed before that check, rerun the search to refresh its results.
 
+Tweet refinement also accepts `--lang`, `--hashtag`, `--media`, `--retweets-only`, and `--no-retweets`, with the same values and tweet-only scope as one-shot search. It preserves the cached ranking and scores, resets pagination to the beginning, and checks the archive generation before using saved metadata. Invalid filters or a changed archive leave the cached results and selection intact. These refinements do not change the scope of later searches.
+
+```text
+search release | refine --lang en,es --hashtag rust --no-retweets
+refine --media video
+```
+
 ```text
 :mode two-tier
 search rust
@@ -931,6 +938,15 @@ curl --get http://127.0.0.1:8787/v1/search \
 ```
 
 `GET /v1/search` returns the CLI's JSON results. It accepts `q` (required), `types`, `mode`, `sort`, `since`, `until`, `limit` (default 20, maximum 1,000), `offset` (maximum 100,000), `conversation`, `sender`, `participant`, and `context`. Use `replies_only=true` or `no_replies=true` to filter tweets before ranking. `rerank=true` enables the configured reranker. `fast_only=true`, `quality_only=true`, or `blend_factor` from 0 to 1 selects how to combine the two semantic tiers. To return selected fields on a page of matches, pass a comma-separated list such as `fields=id,score`. With `--source`, each result or transcript includes its source archive. Sorting and pagination apply across all configured sources. Each request reads the current archive generation. Use `--port 0` to have the OS assign a port. The server prints its address to stderr.
+
+Use `lang=en,es`, `hashtag=rust,release`, `media=any|photo|video|gif|none`, `retweets_only=true`, or `no_retweets=true` for the same tweet filters as the CLI. Languages and tags accept comma-separated alternatives; different categories combine. These parameters imply tweet-only search and reject incompatible types or message scopes. URL-encode a leading `#` in a hashtag so it is sent as query data rather than a URL fragment:
+
+```bash
+curl --get http://127.0.0.1:8787/v1/search \
+  --header "Authorization: Bearer $XF_SERVE_TOKEN" \
+  --data-urlencode "q=release" --data "lang=en,es" \
+  --data-urlencode "hashtag=#Rust" --data "no_retweets=true" --data "media=video"
+```
 
 The server runs up to two searches concurrently by default, so a slow model query can leave another worker available for other clients. Use `--workers N` to choose 1–16 workers. The queue holds at most another `N` searches; further requests receive JSON status `503` with `Retry-After: 1` and can retry after capacity becomes available. Authentication failures, invalid request parameters, and browser preflights are handled immediately even while all search workers are occupied.
 

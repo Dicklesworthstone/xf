@@ -142,6 +142,184 @@ fn local_search_authenticates_and_reads_new_commits() -> anyhow::Result<()> {
 }
 
 #[test]
+fn http_tweet_filters_match_cli_pages_and_refresh_after_archive_changes() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    let mut storage = Storage::open(&db)?;
+    let tweets: Vec<_> = [
+        ("photo-older", Some("en"), "Rust", Some("photo"), false),
+        ("photo-newer", Some("es"), "Rust", Some("photo"), false),
+        ("retweet", Some("en"), "Rust", Some("animated_gif"), true),
+        ("video", Some("en"), "Other", Some("video"), false),
+        ("plain", Some("en"), "Rust", None, false),
+        ("unknown", None, "Rust", None, false),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(
+        |(position, (id, lang, hashtag, media, is_retweet))| xf::Tweet {
+            id: id.into(),
+            created_at: chrono::DateTime::from_timestamp(
+                1_700_000_000 + i64::try_from(position).unwrap(),
+                0,
+            )
+            .unwrap(),
+            full_text: "needle".into(),
+            source: None,
+            favorite_count: 0,
+            retweet_count: 0,
+            lang: lang.map(str::to_owned),
+            in_reply_to_status_id: None,
+            in_reply_to_user_id: None,
+            in_reply_to_screen_name: None,
+            is_retweet,
+            hashtags: vec![hashtag.into()],
+            user_mentions: Vec::new(),
+            urls: Vec::new(),
+            media: media
+                .map(|media_type| xf::model::TweetMedia {
+                    id: format!("{id}-attachment"),
+                    media_type: media_type.into(),
+                    url: format!("https://media.example/{id}"),
+                    local_path: None,
+                    alt_text: None,
+                    video_variants: Vec::new(),
+                })
+                .into_iter()
+                .collect(),
+        },
+    )
+    .collect();
+    let likes = [Like {
+        tweet_id: "photo-newer".into(),
+        full_text: Some("needle".into()),
+        expanded_url: None,
+    }];
+    storage.store_tweets(&tweets)?;
+    storage.store_likes(&likes)?;
+    let engine = xf::SearchEngine::open(&index)?;
+    let mut writer = engine.writer(15_000_000)?;
+    engine.index_tweets(&mut writer, &tweets)?;
+    engine.index_likes(&mut writer, &likes)?;
+    engine.commit_for_storage(&mut writer, &storage)?;
+    drop(writer);
+    drop(engine);
+
+    let archive_command = || {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("xf"));
+        cmd.arg("--db")
+            .arg(&db)
+            .arg("--index")
+            .arg(&index)
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("XF_RERANKER", "none");
+        cmd
+    };
+    let (_service, address) = start(archive_command().args(["serve", "--port", "0"]))?;
+    let filtered = "/v1/search?q=needle&mode=lexical&sort=date-desc&lang=EN,es&hashtag=%23RUST&media=photo&no_retweets=true&fields=id,result_type";
+    let (status, rows) = get(
+        &address,
+        &format!("{filtered}&limit=1&offset=1"),
+        "test-archive",
+    )?;
+    assert_eq!(status, 200, "{rows}");
+    assert_eq!(
+        rows,
+        serde_json::json!([{"id":"photo-older", "result_type":"tweet"}])
+    );
+    let expected = archive_command()
+        .args([
+            "search",
+            "needle",
+            "--mode",
+            "lexical",
+            "--sort",
+            "date-desc",
+            "--lang",
+            "EN,es",
+            "--hashtag",
+            "#RUST",
+            "--media",
+            "photo",
+            "--no-retweets",
+            "--limit",
+            "1",
+            "--offset",
+            "1",
+            "--fields",
+            "id,result_type",
+            "--format",
+            "json",
+        ])
+        .output()?;
+    anyhow::ensure!(
+        expected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&expected.stderr)
+    );
+    assert_eq!(rows, serde_json::from_slice::<Value>(&expected.stdout)?);
+
+    for (query, expected) in [
+        (
+            "retweets_only=true&media=gif",
+            serde_json::json!([{"id":"retweet"}]),
+        ),
+        (
+            "media=none",
+            serde_json::json!([{"id":"unknown"}, {"id":"plain"}]),
+        ),
+    ] {
+        assert_eq!(
+            get(
+                &address,
+                &format!("/v1/search?q=needle&mode=lexical&sort=date-desc&fields=id&{query}"),
+                "test-archive"
+            )?,
+            (200, expected)
+        );
+    }
+    for (query, expected_status) in [
+        ("media=audio", 400),
+        ("retweets_only=true&no_retweets=true", 400),
+        ("lang=", 400),
+        ("hashtag=%23", 400),
+        ("lang=en&types=like", 422),
+        ("lang=en&sender=alice", 422),
+    ] {
+        let (status, body) = get(
+            &address,
+            &format!("/v1/search?q=needle&mode=lexical&{query}"),
+            "test-archive",
+        )?;
+        assert_eq!(status, expected_status, "{query}: {body}");
+        assert!(body["error"].is_string());
+    }
+
+    // The next request reads updated language even though the Tantivy index is
+    // now stale, and pagination counts only tweets that remain eligible.
+    let mut changed = tweets[0].clone();
+    changed.lang = Some("fr".into());
+    storage.store_tweets(&[changed])?;
+    assert_eq!(
+        get(
+            &address,
+            &format!("{filtered}&limit=1&offset=1"),
+            "test-archive"
+        )?,
+        (200, serde_json::json!([]))
+    );
+    assert_eq!(
+        get(&address, &format!("{filtered}&limit=1"), "test-archive")?,
+        (
+            200,
+            serde_json::json!([{"id":"photo-newer", "result_type":"tweet"}])
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn concurrent_http_searches_keep_query_fields_and_origins_separate() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("archive.db");

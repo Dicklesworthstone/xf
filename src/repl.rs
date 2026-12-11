@@ -681,6 +681,8 @@ struct RefineArgs {
     replies_only: bool,
     #[arg(long, conflicts_with = "replies_only")]
     no_replies: bool,
+    #[command(flatten)]
+    tweet_filters: crate::tweet_filters::TweetFilters,
 }
 
 impl RefineArgs {
@@ -713,7 +715,13 @@ impl RefineArgs {
         since: Option<DateTime<Utc>>,
         until: Option<DateTime<Utc>>,
         participant_rooms: Option<&HashSet<String>>,
+        tweet_ids: Option<&HashSet<String>>,
     ) {
+        if let Some(ids) = tweet_ids {
+            results.retain(|row| {
+                row.result_type == crate::SearchResultType::Tweet && ids.contains(&row.id)
+            });
+        }
         if self.has_message_filter() {
             let (kind, room_key, sender_key) =
                 if self.types.as_deref() == Some(&[crate::SearchType::Grok][..]) {
@@ -2524,6 +2532,8 @@ impl ReplSession {
 
         let args = RefineArgs::try_parse_from(refine_tokens(filter)?)?;
         let (since, until) = args.date_bounds()?;
+        args.tweet_filters
+            .validate_scope(args.types.as_deref(), args.has_message_filter())?;
         anyhow::ensure!(
             args.participant.is_none()
                 || args.types.as_deref().is_none_or(|types| types == [crate::SearchType::Dm]),
@@ -2543,7 +2553,16 @@ impl ReplSession {
         }
 
         let original_count = self.last_results.len();
-        // Sender and conversation are part of each cached hit. Only participant
+        // Older index metadata omits language and retweet status. Resolve tweet
+        // eligibility against the same archive generation as the cached ranking.
+        if args.tweet_filters.is_active() {
+            anyhow::ensure!(
+                self.storage.lexical_generation()? == self.result_generation,
+                "Archive changed since the cached search; run the search again before refining"
+            );
+        }
+        let tweet_scope = args.tweet_filters.resolve(&self.storage)?;
+        // Sender and conversation are part of each cached hit. Participant
         // membership (including join events) and precise dates need the archive.
         let participant_rooms = args
             .participant
@@ -2565,7 +2584,7 @@ impl ReplSession {
         } else {
             Vec::new()
         };
-        if participant_rooms.is_some() || !corrections.is_empty() {
+        if tweet_scope.is_some() || participant_rooms.is_some() || !corrections.is_empty() {
             anyhow::ensure!(
                 self.storage.lexical_generation()? == self.result_generation,
                 "Archive changed since the cached search; run the search again before refining"
@@ -2574,7 +2593,13 @@ impl ReplSession {
         for (position, timestamp) in corrections {
             self.last_results[position].created_at = timestamp;
         }
-        args.apply(&mut self.last_results, since, until, participant_rooms.as_ref());
+        args.apply(
+            &mut self.last_results,
+            since,
+            until,
+            participant_rooms.as_ref(),
+            tweet_scope.as_ref().map(|scope| scope.ids.as_ref()),
+        );
         let count = self.last_results.len();
         debug!(original = original_count, filtered = count, filter = %filter, "Refined results");
         self.current_offset = 0;
@@ -3258,12 +3283,17 @@ fn print_help(command: Option<&str>) {
             );
             println!("  Filter cached results by text, type, inclusive dates, or reply status");
             println!("  Reply filters: --replies-only or --no-replies");
+            println!(
+                "  Tweet filters: --lang CODE, --hashtag TAG, --media any|photo|video|gif|none"
+            );
+            println!("  Retweet filters: --retweets-only or --no-retweets (tweets only)");
             println!("  Message filters: --conversation ID and --sender ID (DMs by default; --types grok for Grok)");
             println!("  DM participant filter: --participant ID");
             println!("  Example: refine --participant 123 --sender 456");
             println!("  Aliases: r");
             println!("  Example: refine hello");
             println!("  Example: refine --types tweet --since \"last month\" --no-replies");
+            println!("  Example: refine --lang en --hashtag rust --media video --no-retweets");
         }
         Some("more" | "m") => {
             println!("{}", "more".cyan());
@@ -6293,6 +6323,162 @@ mod tests {
         }
     }
 
+    fn tweet_filter_test_session(indexed: bool) -> Result<ReplSession> {
+        let mut session = make_stats_test_session(Storage::open_memory()?);
+        let tweets: Vec<_> = [
+            ("photo", Some("en"), "Rust", Some("photo"), false),
+            ("video", Some("es"), "Rust", Some("video"), false),
+            ("gif", Some("en"), "Rust", Some("animated_gif"), true),
+            ("plain", Some("de"), "Other", None, false),
+            ("unknown", None, "Other", None, false),
+        ]
+        .into_iter()
+        .map(|(id, lang, tag, media, retweet)| {
+            let mut tweet =
+                sample_stats_tweet(id, "2025-01-01T00:00:00Z", "needle", 0, 0, &[tag], &[]);
+            tweet.lang = lang.map(str::to_owned);
+            tweet.is_retweet = retweet;
+            if let Some(media_type) = media {
+                tweet.media.push(crate::model::TweetMedia {
+                    id: format!("{id}-attachment"),
+                    media_type: media_type.into(),
+                    url: format!("https://media.example/{id}"),
+                    local_path: None,
+                    alt_text: None,
+                    video_variants: Vec::new(),
+                });
+            }
+            tweet
+        })
+        .collect();
+        let likes = [crate::model::Like {
+            tweet_id: "photo".into(),
+            full_text: Some("needle".into()),
+            expanded_url: None,
+        }];
+        session.storage.store_tweets(&tweets)?;
+        session.storage.store_likes(&likes)?;
+        if indexed {
+            let engine = SearchEngine::open_memory()?;
+            let mut writer = engine.writer(15_000_000)?;
+            engine.index_tweets(&mut writer, &tweets)?;
+            engine.index_likes(&mut writer, &likes)?;
+            engine.commit_for_storage(&mut writer, &session.storage)?;
+            drop(writer);
+            session.search = Some(engine);
+        }
+        session.search_mode = SearchMode::Lexical;
+        session.page_size = 1;
+        session.run_search("needle")?;
+        Ok(session)
+    }
+
+    #[test]
+    fn shell_tweet_refinement_uses_archive_fields_and_preserves_cached_ranking() -> Result<()> {
+        for indexed in [false, true] {
+            let mut session = tweet_filter_test_session(indexed)?;
+            assert_eq!(session.last_results.len(), 6);
+            // A valid older index can lack language/retweet metadata entirely.
+            // Resolve every tweet predicate from SQLite, without rewriting hits.
+            for row in &mut session.last_results {
+                row.metadata = serde_json::Value::Null;
+            }
+            let original = session.last_results.clone();
+            for (filter, ids) in [
+                (
+                    "--lang EN,es --hashtag '#RUST' --media any --no-retweets",
+                    vec!["photo", "video"],
+                ),
+                ("--retweets-only --media gif", vec!["gif"]),
+                ("--lang es --media video", vec!["video"]),
+                ("--media none", vec!["plain", "unknown"]),
+                ("--lang fr", Vec::new()),
+            ] {
+                session.last_results = original.clone();
+                session.current_offset = 3;
+                session.next_offset = 4;
+                session.last_selected = Some(3);
+                let expected: Vec<_> = original
+                    .iter()
+                    .filter(|row| {
+                        row.result_type == crate::SearchResultType::Tweet
+                            && ids.contains(&row.id.as_str())
+                    })
+                    .collect();
+                session.run_refine(filter)?;
+                assert_eq!(
+                    serde_json::to_value(&session.last_results)?,
+                    serde_json::to_value(expected)?,
+                    "{filter}, indexed={indexed}"
+                );
+                assert_eq!(session.current_offset, 0);
+                assert_eq!(session.next_offset, session.last_results.len().min(1));
+                assert_eq!(session.last_selected, None);
+                assert_eq!(session.history_entries.len(), 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shell_tweet_filter_pipelines_do_not_persist_and_reject_changed_archives() -> Result<()> {
+        let mut session = tweet_filter_test_session(true)?;
+        session.execute(
+            "search needle | refine --lang en --hashtag rust | refine --no-retweets | show 1",
+        )?;
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(session.last_results[0].id, "photo");
+        assert_eq!(session.last_selected, Some(0));
+        assert!(!session.in_pipeline);
+
+        // Failed stages preserve the last completed stage and restore pipeline
+        // mode. A subsequent search still searches the original broad scope.
+        assert!(
+            session
+                .execute("search needle | refine --lang es --media video | refine --media audio")
+                .is_err()
+        );
+        assert_eq!(session.last_results.len(), 1);
+        assert_eq!(session.last_results[0].id, "video");
+        assert!(!session.in_pipeline);
+        session.run_search("needle")?;
+        assert_eq!(session.last_results.len(), 6);
+        session.run_more()?;
+        session.run_show(2)?;
+        let snapshot = serde_json::to_value(&session.last_results)?;
+        let paging = (
+            session.current_offset,
+            session.next_offset,
+            session.last_selected,
+        );
+        let history_count = session.history_entries.len();
+
+        let mut changed = session.storage.get_tweet("video")?.unwrap();
+        changed.lang = Some("en".into());
+        session.storage.store_tweets(&[changed])?;
+        let error = session.run_refine("--lang en").unwrap_err();
+        assert!(error.to_string().contains("Archive changed"));
+        assert_eq!(serde_json::to_value(&session.last_results)?, snapshot);
+        assert_eq!(
+            (
+                session.current_offset,
+                session.next_offset,
+                session.last_selected
+            ),
+            paging
+        );
+        assert_eq!(session.history_entries.len(), history_count);
+
+        session.execute("search needle | refine --lang en")?;
+        assert_eq!(session.last_results.len(), 3);
+        assert!(session.last_results.iter().all(|row| {
+            row.result_type == crate::SearchResultType::Tweet
+                && matches!(row.id.as_str(), "photo" | "video" | "gif")
+        }));
+        assert!(!session.in_pipeline);
+        Ok(())
+    }
+
     #[test]
     fn shell_refines_same_second_messages_at_archive_precision() -> Result<()> {
         use crate::model::{DirectMessage, DmConversation};
@@ -6521,6 +6707,13 @@ mod tests {
             "--since invalid-date",
             "--since 2025-02 --until 2025-01",
             "--replies-only --no-replies",
+            "--lang en --types like",
+            "--lang en --types all",
+            "--hashtag rust --sender author",
+            "--lang ''",
+            "--hashtag '#'",
+            "--media audio",
+            "--retweets-only --no-retweets",
             "--since",
             "--until \"unfinished",
             "--unknown-flag",

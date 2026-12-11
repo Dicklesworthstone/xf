@@ -27,6 +27,9 @@ struct Query {
     conversation: Option<String>,
     sender: Option<String>,
     participant: Option<String>,
+    lang: Option<String>,
+    hashtag: Option<String>,
+    media: Option<String>,
     fields: Option<String>,
     blend_factor: Option<String>,
     #[serde(default)]
@@ -35,6 +38,10 @@ struct Query {
     replies_only: bool,
     #[serde(default)]
     no_replies: bool,
+    #[serde(default)]
+    retweets_only: bool,
+    #[serde(default)]
+    no_retweets: bool,
     #[serde(default)]
     rerank: bool,
     #[serde(default)]
@@ -55,19 +62,33 @@ impl Query {
             format!("--limit={limit}"), format!("--offset={offset}"),
         ];
         for (name, value) in [
-            ("types", self.types), ("since", self.since), ("until", self.until),
-            ("mode", self.mode), ("sort", self.sort), ("conversation", self.conversation),
-            ("sender", self.sender), ("participant", self.participant),
-            ("fields", self.fields), ("blend-factor", self.blend_factor),
+            ("types", self.types),
+            ("since", self.since),
+            ("until", self.until),
+            ("mode", self.mode),
+            ("sort", self.sort),
+            ("conversation", self.conversation),
+            ("sender", self.sender),
+            ("participant", self.participant),
+            ("lang", self.lang),
+            ("hashtag", self.hashtag),
+            ("media", self.media),
+            ("fields", self.fields),
+            ("blend-factor", self.blend_factor),
         ] {
             if let Some(value) = value {
                 args.push(format!("--{name}={value}"));
             }
         }
         for (name, enabled) in [
-            ("context", self.context), ("replies-only", self.replies_only),
-            ("no-replies", self.no_replies), ("rerank", self.rerank),
-            ("fast-only", self.fast_only), ("quality-only", self.quality_only),
+            ("context", self.context),
+            ("replies-only", self.replies_only),
+            ("no-replies", self.no_replies),
+            ("rerank", self.rerank),
+            ("retweets-only", self.retweets_only),
+            ("no-retweets", self.no_retweets),
+            ("fast-only", self.fast_only),
+            ("quality-only", self.quality_only),
         ] {
             if enabled {
                 args.push(format!("--{name}"));
@@ -814,6 +835,40 @@ mod tests {
         assert!(parse("q=needle&fast_only=true&quality_only=true").is_err());
         assert!(parse("q=needle&quality_only=true&blend_factor=0.7").is_err());
         assert!(parse("q=needle&blend_factor=2").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn http_tweet_filters_forward_values_and_reject_invalid_arguments() -> Result<()> {
+        let parse = |query| serde_urlencoded::from_str::<Query>(query)?.cli();
+        let cli = parse("q=needle&lang=en,es&hashtag=rust,cli&media=video&no_retweets=true")?;
+        let Some(Commands::Search(args)) = cli.command else {
+            unreachable!()
+        };
+        assert_eq!(args.tweet_filters.lang, ["en", "es"]);
+        assert_eq!(args.tweet_filters.hashtag, ["rust", "cli"]);
+        assert_eq!(
+            args.tweet_filters.media,
+            Some(xf::tweet_filters::TweetMediaFilter::Video)
+        );
+        assert!(args.tweet_filters.no_retweets);
+        assert!(!args.tweet_filters.retweets_only);
+
+        let cli = parse("q=needle&retweets_only=true")?;
+        let Some(Commands::Search(args)) = cli.command else {
+            unreachable!()
+        };
+        assert!(args.tweet_filters.retweets_only);
+        assert!(!args.tweet_filters.no_retweets);
+        for query in [
+            "q=needle&media=audio",
+            "q=needle&retweets_only=true&no_retweets=true",
+            "q=needle&retweets_only=perhaps",
+            "q=needle&lang=",
+            "q=needle&hashtag=%23",
+        ] {
+            assert!(parse(query).is_err(), "accepted {query}");
+        }
         Ok(())
     }
 
