@@ -474,6 +474,14 @@ pub struct ExportArgs {
     #[arg(long, value_name = "ID")]
     pub conversation: Option<String>,
 
+    /// Include tweets or messages on or after this date (inclusive; natural language accepted)
+    #[arg(long, value_name = "DATE")]
+    pub since: Option<String>,
+
+    /// Include tweets or messages on or before this date (inclusive; date-only values include the full day)
+    #[arg(long, value_name = "DATE")]
+    pub until: Option<String>,
+
     /// Output file path (stdout if not specified)
     #[arg(long, short = 'o')]
     pub output: Option<PathBuf>,

@@ -7,12 +7,26 @@ use crate::model::{
 };
 use crate::search::{DocType, RankedDocument};
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use rusqlite::Row;
+
+const DM_TRANSCRIPT_QUERY: &str = "SELECT id, conversation_id, sender_id, recipient_id, text,
+    created_at, urls_json, media_urls_json FROM direct_messages
+    WHERE conversation_id = ? ORDER BY created_at ASC, id ASC LIMIT ?";
+const GROK_TRANSCRIPT_QUERY: &str = "SELECT chat_id, message, sender, created_at, grok_mode
+    FROM grok_messages WHERE chat_id = ?
+    ORDER BY created_at ASC, sender ASC, id ASC LIMIT ?";
 
 /// A record that can be scanned in the same order as its archive listing.
 pub trait ArchiveRecord: Sized {
     /// Ordered listing query with one LIMIT parameter.
     const LIST_QUERY: &'static str;
+
+    /// Column containing the record's own archived timestamp, when it has one.
+    const TIMESTAMP_COLUMN: Option<usize> = None;
+
+    /// Ordered transcript query with conversation and LIMIT parameters.
+    const TRANSCRIPT_QUERY: Option<&'static str> = None;
 
     /// Decode one result from the listing query.
     fn read(row: &Row<'_>) -> rusqlite::Result<Self>;
@@ -232,6 +246,60 @@ impl Storage {
         self.visit_query(R::LIST_QUERY, [limit], visit)
     }
 
+    /// Stream dated records, applying inclusive bounds before the matched-row limit.
+    /// Conversation scans keep transcript order. Other scans keep listing order.
+    /// Timestamps are decoded with the same precision and legacy fallback as record readers.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported selections, reversed bounds, or failed reads or visits.
+    pub fn visit_records_in_range<R: ArchiveRecord>(
+        &self,
+        limit: Option<usize>,
+        conversation: Option<&str>,
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+        mut visit: impl FnMut(R) -> Result<()>,
+    ) -> Result<()> {
+        let column = R::TIMESTAMP_COLUMN.context("This collection has no record timestamp")?;
+        anyhow::ensure!(
+            since.zip(until).is_none_or(|(start, end)| start <= end),
+            "The --since date must not be later than --until"
+        );
+        let query = if conversation.is_some() {
+            R::TRANSCRIPT_QUERY
+                .context("This collection does not support conversation selection")?
+        } else {
+            R::LIST_QUERY
+        };
+        if limit == Some(0) {
+            return Ok(());
+        }
+        let mut statement = self.conn.prepare_cached(query)?;
+        let mut rows = if let Some(id) = conversation {
+            statement.query(rusqlite::params![id, -1])?
+        } else {
+            statement.query([-1])?
+        };
+        let mut remaining = limit;
+        while let Some(row) = rows.next()? {
+            let created_at = parse_rfc3339_or_epoch(row.get::<_, Option<String>>(column)?);
+            if since.is_some_and(|start| created_at < start)
+                || until.is_some_and(|end| created_at > end)
+            {
+                continue;
+            }
+            // Do not decode bodies outside the range, or scan past a completed page.
+            visit(R::read(row)?)?;
+            if let Some(left) = remaining.as_mut() {
+                *left -= 1;
+                if *left == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Visit one DM conversation in transcript order, oldest messages first.
     pub fn visit_conversation_messages(
         &self,
@@ -239,11 +307,12 @@ impl Storage {
         limit: Option<usize>,
         visit: impl FnMut(DirectMessage) -> Result<()>,
     ) -> Result<()> {
-        const QUERY: &str = "SELECT id, conversation_id, sender_id, recipient_id, text,
-            created_at, urls_json, media_urls_json FROM direct_messages
-            WHERE conversation_id = ? ORDER BY created_at ASC, id ASC LIMIT ?";
         let limit = limit.map_or(-1, super::limit_to_i64);
-        self.visit_query(QUERY, rusqlite::params![conversation_id, limit], visit)
+        self.visit_query(
+            DM_TRANSCRIPT_QUERY,
+            rusqlite::params![conversation_id, limit],
+            visit,
+        )
     }
 
     /// Visit one Grok chat in transcript order, retaining full timestamp precision.
@@ -256,11 +325,12 @@ impl Storage {
     ) -> Result<()> {
         // Stored timestamps are normalized UTC RFC3339 strings. Their lexical
         // order preserves the subsecond precision that SQLite date functions lose.
-        const QUERY: &str = "SELECT chat_id, message, sender, created_at, grok_mode
-            FROM grok_messages WHERE chat_id = ?
-            ORDER BY created_at ASC, sender ASC, id ASC LIMIT ?";
         let limit = limit.map_or(-1, super::limit_to_i64);
-        self.visit_query(QUERY, rusqlite::params![chat_id, limit], visit)
+        self.visit_query(
+            GROK_TRANSCRIPT_QUERY,
+            rusqlite::params![chat_id, limit],
+            visit,
+        )
     }
 
     fn visit_query<R: ArchiveRecord>(
@@ -310,6 +380,8 @@ fn read_array<T: serde::de::DeserializeOwned>(
 }
 
 impl ArchiveRecord for Tweet {
+    const TIMESTAMP_COLUMN: Option<usize> = Some(1);
+
     const LIST_QUERY: &'static str = r"SELECT id, created_at, full_text, source, favorite_count, retweet_count,
                    lang, in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
                    is_retweet, hashtags_json, mentions_json, urls_json, media_json
@@ -349,6 +421,9 @@ impl ArchiveRecord for Like {
 }
 
 impl ArchiveRecord for DirectMessage {
+    const TIMESTAMP_COLUMN: Option<usize> = Some(5);
+    const TRANSCRIPT_QUERY: Option<&'static str> = Some(DM_TRANSCRIPT_QUERY);
+
     const LIST_QUERY: &'static str = r"SELECT id, conversation_id, sender_id, recipient_id, text,
                    created_at, urls_json, media_urls_json
                 FROM direct_messages ORDER BY created_at DESC LIMIT ?";
@@ -412,6 +487,9 @@ impl ArchiveRecord for DmConversationSummary {
 }
 
 impl ArchiveRecord for GrokMessage {
+    const TIMESTAMP_COLUMN: Option<usize> = Some(3);
+    const TRANSCRIPT_QUERY: Option<&'static str> = Some(GROK_TRANSCRIPT_QUERY);
+
     const LIST_QUERY: &'static str = r"SELECT chat_id, message, sender, created_at, grok_mode
                 FROM grok_messages ORDER BY created_at DESC LIMIT ?";
 
@@ -632,6 +710,117 @@ mod tests {
             .visit_grok_conversation_messages("chat", None, |_| anyhow::bail!("consumer stopped"))
             .unwrap_err();
         assert!(error.to_string().contains("consumer stopped"));
+        Ok(())
+    }
+
+    #[test]
+    fn date_bounded_visits_filter_before_limit_with_exact_nanoseconds() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let chat = "chat_%'雪";
+        storage.store_grok_messages(&[
+            grok_message(chat, "before", "user", 0),
+            grok_message(chat, "first", "user", 1),
+            grok_message(chat, "second", "assistant", 2),
+            grok_message(chat, "after", "user", 3),
+            grok_message("chat_A'雪", "unrelated", "user", 1),
+        ])?;
+        // An excluded row must not have its body decoded.
+        storage.connection().execute(
+            "UPDATE grok_messages SET message = x'ff' WHERE message IN ('before', 'after')",
+            [],
+        )?;
+        let start = grok_message(chat, "", "", 1).created_at;
+        let end = grok_message(chat, "", "", 2).created_at;
+        let mut rows = Vec::new();
+        storage.visit_records_in_range::<GrokMessage>(
+            None,
+            Some(chat),
+            Some(start),
+            Some(end),
+            |record| {
+                rows.push(record.message);
+                Ok(())
+            },
+        )?;
+        assert_eq!(rows, ["first", "second"]);
+
+        // A completed page must not read the next matching row's corrupt body.
+        storage.connection().execute(
+            "UPDATE grok_messages SET message = x'ff' WHERE message = 'second'",
+            [],
+        )?;
+        rows.clear();
+        storage.visit_records_in_range::<GrokMessage>(
+            Some(1),
+            Some(chat),
+            Some(start),
+            Some(end),
+            |record| {
+                rows.push(record.message);
+                Ok(())
+            },
+        )?;
+        assert_eq!(rows, ["first"]);
+        assert!(
+            storage
+                .visit_records_in_range::<GrokMessage>(
+                    None,
+                    Some(chat),
+                    Some(start),
+                    Some(end),
+                    |_| Ok(()),
+                )
+                .is_err()
+        );
+        storage.visit_records_in_range::<GrokMessage>(
+            Some(0),
+            Some(chat),
+            Some(start),
+            Some(end),
+            |_| anyhow::bail!("zero limit visited"),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn date_bounded_visits_validate_selection_and_keep_legacy_timestamp_fallback() -> Result<()> {
+        let storage = Storage::open_memory()?;
+        storage.connection().execute_batch(
+            "INSERT INTO tweets(id, full_text, created_at) VALUES ('legacy', 'body', 'invalid')",
+        )?;
+        let epoch = DateTime::from_timestamp(0, 0).unwrap();
+        let later = DateTime::from_timestamp(1, 0).unwrap();
+        let mut rows = Vec::new();
+        storage.visit_records_in_range::<Tweet>(
+            None,
+            None,
+            Some(epoch),
+            Some(epoch),
+            |record| {
+                rows.push(record);
+                Ok(())
+            },
+        )?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].created_at, epoch);
+        storage.visit_records_in_range::<Tweet>(None, None, Some(later), None, |_| {
+            anyhow::bail!("legacy date matched modern range")
+        })?;
+        assert!(
+            storage
+                .visit_records_in_range::<Tweet>(None, None, Some(later), Some(epoch), |_| Ok(()),)
+                .is_err()
+        );
+        assert!(
+            storage
+                .visit_records_in_range::<Like>(None, None, Some(epoch), None, |_| Ok(()),)
+                .is_err()
+        );
+        assert!(
+            storage
+                .visit_records_in_range::<Tweet>(None, Some("room"), Some(epoch), None, |_| Ok(()),)
+                .is_err()
+        );
         Ok(())
     }
 }

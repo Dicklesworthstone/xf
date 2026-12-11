@@ -97,6 +97,23 @@ pub(super) fn write(export: &Export<'_>, out: &mut impl Write, format: ReportFor
             ReportFormat::Markdown => writeln!(out, "Conversation {}\n", markdown(id))?,
         }
     }
+    if export.has_date_filter() {
+        let boundary = |date: Option<chrono::DateTime<chrono::Utc>>| {
+            date.map_or_else(
+                || "unbounded".to_string(),
+                |date| date.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            )
+        };
+        let range = format!(
+            "Inclusive UTC date range: {} through {}",
+            boundary(export.since),
+            boundary(export.until)
+        );
+        match format {
+            ReportFormat::Html => writeln!(out, "<p>{}</p>", html(&range))?,
+            ReportFormat::Markdown => writeln!(out, "{}\n", markdown(&range))?,
+        }
+    }
     for (target, _, _) in SECTIONS {
         if export.target != &ExportTarget::All && export.target != target {
             continue;
@@ -112,9 +129,14 @@ pub(super) fn write(export: &Export<'_>, out: &mut impl Write, format: ReportFor
             record(out, format, &row)
         })?;
         if empty {
+            let message = if export.has_date_filter() && !Export::supports_dates(target) {
+                "Omitted: date filters apply only to tweets and individual messages."
+            } else {
+                "No records."
+            };
             match format {
-                ReportFormat::Html => writeln!(out, "<p>No records.</p>")?,
-                ReportFormat::Markdown => writeln!(out, "No records.\n")?,
+                ReportFormat::Html => writeln!(out, "<p>{message}</p>")?,
+                ReportFormat::Markdown => writeln!(out, "{message}\n")?,
             }
         }
         if format == ReportFormat::Html {

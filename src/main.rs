@@ -4723,6 +4723,17 @@ fn truncate_text(text: &str, max_len: usize) -> String {
 }
 
 fn cmd_export(cli: &Cli, args: &cli::ExportArgs, output: &Output) -> Result<()> {
+    let date_base = chrono::Local::now();
+    let since = args
+        .since
+        .as_deref()
+        .map(|date| parse_date_arg("since", date, false, cli.verbose, date_base))
+        .transpose()?;
+    let until = args
+        .until
+        .as_deref()
+        .map(|date| parse_date_arg("until", date, true, cli.verbose, date_base))
+        .transpose()?;
     let db_path = get_db_path(cli);
 
     if !db_path.exists() {
@@ -4742,8 +4753,12 @@ fn cmd_export(cli: &Cli, args: &cli::ExportArgs, output: &Output) -> Result<()> 
         &args.what,
         args.limit,
         args.conversation.as_deref(),
-    )?;
-    let format = args.report.map_or_else(|| ExportFormat::from_output(&cli.format), ExportFormat::Report);
+    )?
+    .with_dates(since, until)?;
+    let format = args.report.map_or_else(
+        || ExportFormat::from_output(&cli.format),
+        ExportFormat::Report,
+    );
 
     if let Some(path) = &args.output {
         export.to_file(path, &db_path, &format)?;

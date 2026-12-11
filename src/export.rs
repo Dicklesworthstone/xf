@@ -2,6 +2,7 @@
 mod report;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::fs;
@@ -59,6 +60,8 @@ pub(super) struct Export<'a> {
     target: &'a ExportTarget,
     limit: Option<usize>,
     conversation: Option<&'a str>,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
 }
 
 impl<'a> Export<'a> {
@@ -77,7 +80,53 @@ impl<'a> Export<'a> {
             target,
             limit,
             conversation,
+            since: None,
+            until: None,
         })
+    }
+
+    pub(super) fn with_dates(
+        mut self,
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            since.zip(until).is_none_or(|(start, end)| start <= end),
+            "The --since date must not be later than --until"
+        );
+        anyhow::ensure!(
+            (since.is_none() && until.is_none())
+                || Self::supports_dates(self.target)
+                || self.target == &ExportTarget::All,
+            "Date filters support export tweets, dms, grok, or all; other collections have no individual record timestamp"
+        );
+        self.since = since;
+        self.until = until;
+        Ok(self)
+    }
+
+    fn has_date_filter(&self) -> bool {
+        self.since.is_some() || self.until.is_some()
+    }
+
+    fn supports_dates(target: &ExportTarget) -> bool {
+        matches!(
+            target,
+            ExportTarget::Tweets | ExportTarget::Dms | ExportTarget::Grok
+        )
+    }
+
+    fn dated_rows<R: ArchiveRecord + Serialize>(
+        &self,
+        mut consume: impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
+        self.storage.visit_records_in_range::<R>(
+            self.limit,
+            self.conversation,
+            self.since,
+            self.until,
+            |record| consume(serde_json::to_value(record)?),
+        )
     }
 
     fn rows(
@@ -85,6 +134,16 @@ impl<'a> Export<'a> {
         target: &ExportTarget,
         mut consume: impl FnMut(Value) -> Result<()>,
     ) -> Result<()> {
+        if self.has_date_filter() {
+            return match target {
+                ExportTarget::Tweets => self.dated_rows::<Tweet>(consume),
+                ExportTarget::Dms => self.dated_rows::<DirectMessage>(consume),
+                ExportTarget::Grok => self.dated_rows::<GrokMessage>(consume),
+                // Combined exports retain their shape without attributing a date
+                // to undated records or exporting whole-conversation summaries.
+                _ => Ok(()),
+            };
+        }
         match target {
             ExportTarget::Tweets => visit::<Tweet>(self.storage, self.limit, consume),
             ExportTarget::Likes => visit::<Like>(self.storage, self.limit, consume),
@@ -587,6 +646,262 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn seed_dated_records(store: &Storage) -> Result<()> {
+        store.connection().execute_batch(
+            "INSERT INTO dm_conversations(conversation_id, participant_ids, message_count)
+             VALUES ('room_1', 'a,b', 4), ('roomA1', 'a,c', 1);
+             INSERT INTO likes(tweet_id, full_text) VALUES ('undated', 'undatedbody');
+             INSERT INTO bookmarks(tweet_id, full_text) VALUES ('undated', 'undatedbody');
+             INSERT INTO followers(account_id) VALUES ('undated');
+             INSERT INTO following(account_id) VALUES ('undated');
+             INSERT INTO blocks(account_id) VALUES ('undated');
+             INSERT INTO mutes(account_id) VALUES ('undated');",
+        )?;
+        for (id, body, date) in [
+            ("before", "outsidebefore", "2025-01-01T00:00:00.000000000Z"),
+            ("first", "firstbody", "2025-01-02T12:00:00.000000001Z"),
+            ("second", "secondbody", "2025-01-02T12:00:00.000000002Z"),
+            ("after", "outsideafter", "2025-01-03T00:00:00.000000000Z"),
+        ] {
+            store.connection().execute(
+                "INSERT INTO tweets(id, full_text, created_at) VALUES (?1, ?2, ?3)",
+                [id, body, date],
+            )?;
+            store.connection().execute(
+                "INSERT INTO direct_messages(id, conversation_id, sender_id, recipient_id, text, created_at)
+                 VALUES (?1, 'room_1', 'a', 'b', ?2, ?3)", [id, body, date],
+            )?;
+            store.connection().execute(
+                "INSERT INTO grok_messages(chat_id, message, sender, created_at)
+                 VALUES ('room_1', ?1, 'user', ?2)",
+                [body, date],
+            )?;
+        }
+        store.connection().execute_batch(
+            "INSERT INTO direct_messages(id, conversation_id, sender_id, recipient_id, text, created_at)
+             VALUES ('unrelated', 'roomA1', 'a', 'c', 'unrelatedbody', '2025-01-02T11:00:00.000000000Z');
+             INSERT INTO grok_messages(chat_id, message, sender, created_at)
+             VALUES ('roomA1', 'unrelatedbody', 'user', '2025-01-02T11:00:00.000000000Z');",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn date_bounded_exports_filter_before_limit_in_every_format() -> Result<()> {
+        let store = Storage::open_memory()?;
+        seed_dated_records(&store)?;
+        let start = "2025-01-02T00:00:00Z".parse()?;
+        let end = "2025-01-02T23:59:59.999999999Z".parse()?;
+        for (target, conversation, included, omitted) in [
+            (ExportTarget::Tweets, None, "secondbody", "firstbody"),
+            (ExportTarget::Dms, Some("room_1"), "firstbody", "secondbody"),
+            (
+                ExportTarget::Grok,
+                Some("room_1"),
+                "firstbody",
+                "secondbody",
+            ),
+        ] {
+            let export = Export::new(&store, &target, Some(1), conversation)?
+                .with_dates(Some(start), Some(end))?;
+            for format in [
+                ExportFormat::Json,
+                ExportFormat::Jsonl,
+                ExportFormat::Csv,
+                ExportFormat::Toon,
+                ExportFormat::Report(xf::ReportFormat::Html),
+                ExportFormat::Report(xf::ReportFormat::Markdown),
+            ] {
+                let mut bytes = Vec::new();
+                export.write_data(&mut bytes, &format)?;
+                let text = std::str::from_utf8(&bytes)?;
+                assert!(text.contains(included), "{target:?} {format:?}: {text}");
+                for excluded in [omitted, "outsidebefore", "outsideafter", "unrelatedbody"] {
+                    assert!(!text.contains(excluded), "{target:?} {format:?}: {text}");
+                }
+                if matches!(format, ExportFormat::Report(_)) {
+                    assert!(text.contains("Inclusive UTC date range"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn combined_date_bounded_exports_preserve_shape_without_undated_records() -> Result<()> {
+        let store = Storage::open_memory()?;
+        seed_dated_records(&store)?;
+        let start = "2025-01-02T12:00:00.000000001Z".parse()?;
+        let end = "2025-01-02T12:00:00.000000002Z".parse()?;
+        let export = Export::new(&store, &ExportTarget::All, None, None)?
+            .with_dates(Some(start), Some(end))?;
+        let mut bytes = Vec::new();
+        export.write_data(&mut bytes, &ExportFormat::Json)?;
+        let value: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(value.as_object().unwrap().len(), SECTIONS.len());
+        for (target, key, _) in SECTIONS {
+            assert_eq!(
+                value[key].as_array().unwrap().len(),
+                if Export::supports_dates(target) { 2 } else { 0 }
+            );
+        }
+        for format in [
+            ExportFormat::Jsonl,
+            ExportFormat::Toon,
+            ExportFormat::Report(xf::ReportFormat::Html),
+            ExportFormat::Report(xf::ReportFormat::Markdown),
+        ] {
+            bytes.clear();
+            export.write_data(&mut bytes, &format)?;
+            let text = std::str::from_utf8(&bytes)?;
+            assert!(text.contains("firstbody") && text.contains("secondbody"));
+            for excluded in [
+                "outsidebefore",
+                "outsideafter",
+                "unrelatedbody",
+                "undatedbody",
+            ] {
+                assert!(!text.contains(excluded));
+            }
+            if matches!(format, ExportFormat::Jsonl) {
+                let rows: Vec<Value> = serde_json::Deserializer::from_slice(&bytes)
+                    .into_iter()
+                    .collect::<serde_json::Result<_>>()?;
+                assert_eq!(rows.len(), 6);
+                assert!(
+                    rows.iter()
+                        .all(|row| matches!(row["type"].as_str(), Some("tweet" | "dm" | "grok")))
+                );
+            }
+            if matches!(format, ExportFormat::Report(_)) {
+                assert_eq!(
+                    text.matches("Omitted: date filters").count(),
+                    SECTIONS.len() - 3
+                );
+                assert!(!text.contains("message count"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn date_bounded_exports_include_exact_instants_and_validate_bounds() -> Result<()> {
+        let store = Storage::open_memory()?;
+        seed_dated_records(&store)?;
+        let instant = "2025-01-02T13:00:00.000000001+01:00".parse()?;
+        for target in [ExportTarget::Tweets, ExportTarget::Dms, ExportTarget::Grok] {
+            let mut bytes = Vec::new();
+            Export::new(&store, &target, None, None)?
+                .with_dates(Some(instant), Some(instant))?
+                .write_data(&mut bytes, &ExportFormat::Json)?;
+            let rows: Vec<Value> = serde_json::from_slice(&bytes)?;
+            assert_eq!(rows.len(), 1);
+            assert!(std::str::from_utf8(&bytes)?.contains("firstbody"));
+            bytes.clear();
+            Export::new(&store, &target, Some(0), None)?
+                .with_dates(Some(instant), None)?
+                .write_data(&mut bytes, &ExportFormat::Json)?;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes)?,
+                serde_json::json!([])
+            );
+        }
+        for (target, _, _) in SECTIONS
+            .iter()
+            .filter(|(target, _, _)| !Export::supports_dates(target))
+        {
+            assert!(
+                Export::new(&store, target, None, None)?
+                    .with_dates(Some(instant), None)
+                    .is_err()
+            );
+        }
+        assert!(
+            Export::new(&store, &ExportTarget::Tweets, None, None)?
+                .with_dates(
+                    Some(instant),
+                    Some(instant - chrono::Duration::nanoseconds(1))
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn date_bounded_export_keeps_snapshot_across_collections() -> Result<()> {
+        struct ConcurrentWriter {
+            peer: Storage,
+            bytes: Vec<u8>,
+        }
+        impl Write for ConcurrentWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.bytes.is_empty() && !buf.is_empty() {
+                    self.peer
+                        .connection()
+                        .execute(
+                            "INSERT INTO grok_messages(chat_id, message, sender, created_at)
+                         VALUES ('room_1', 'newarrival', 'assistant', '2025-01-02T12:00:00.000000001Z')",
+                            [],
+                        )
+                        .map_err(io::Error::other)?;
+                }
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let db = temp.path().join("archive.db");
+        let store = Storage::open(&db)?;
+        seed_dated_records(&store)?;
+        let instant = "2025-01-02T12:00:00.000000001Z".parse()?;
+        let export = Export::new(&store, &ExportTarget::All, None, None)?
+            .with_dates(Some(instant), Some(instant))?;
+        let mut sink = ConcurrentWriter {
+            peer: Storage::open(&db)?,
+            bytes: Vec::new(),
+        };
+        export.write_data(&mut sink, &ExportFormat::Jsonl)?;
+        assert!(!std::str::from_utf8(&sink.bytes)?.contains("newarrival"));
+        let mut next = Vec::new();
+        export.write_data(&mut next, &ExportFormat::Json)?;
+        let next: Value = serde_json::from_slice(&next)?;
+        assert_eq!(next["grok"].as_array().unwrap().len(), 2);
+        assert!(
+            next["grok"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["message"] == "newarrival")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_date_bounded_export_preserves_existing_destination() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = temp.path().join("archive.db");
+        let dest = temp.path().join("tweets.jsonl");
+        let store = Storage::open(&db)?;
+        seed_dated_records(&store)?;
+        store
+            .connection()
+            .execute("UPDATE tweets SET full_text = x'ff' WHERE id = 'first'", [])?;
+        let start = "2025-01-02T00:00:00Z".parse()?;
+        let end = "2025-01-02T23:59:59.999999999Z".parse()?;
+        fs::write(&dest, b"previous export")?;
+        assert!(
+            Export::new(&store, &ExportTarget::Tweets, None, None)?
+                .with_dates(Some(start), Some(end))?
+                .to_file(&dest, &db, &ExportFormat::Jsonl)
+                .is_err()
+        );
+        assert_eq!(fs::read(&dest)?, b"previous export");
         Ok(())
     }
 

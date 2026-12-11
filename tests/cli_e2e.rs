@@ -915,6 +915,89 @@ fn two_tier_search_runs_only_the_requested_vector_pass() {
 }
 
 #[test]
+fn explicit_prefixes_reach_long_note_tails_before_filtering_and_pagination() {
+    let prefix = "Archive research & results from https://example.org/report";
+    let full_text = format!(
+        "{prefix}. {} anchor phrase astronomy internationalization Überraschungen",
+        "Background discussion of archive preservation. ".repeat(120)
+    );
+    let posts: Vec<_> = [("9007199254740993123", "Fri Jan 09"), ("9007199254740993124", "Sat Jan 10")]
+        .into_iter()
+        .map(|(id, day)| serde_json::json!({"tweet":{
+            "id_str":id, "created_at":format!("{day} 15:12:21 +0000 2026"),
+            "full_text":"Archive research &amp; results from https://t.co/archive…",
+            "entities":{"urls":[{"url":"https://t.co/archive","expanded_url":"https://example.org/report"}]}
+        }}))
+        .collect();
+    let tweets = format!("window.YTD.tweets.part0 = {};", serde_json::json!(posts));
+    let (_archive, path) = create_test_archive(Some(&tweets), None, None, None, None);
+    let notes: Vec<_> = [9, 10]
+        .into_iter()
+        .map(|day| {
+            serde_json::json!({"noteTweet":{
+                "noteTweetId":format!("separate-note-{day}"),
+                "createdAt":format!("2026-01-{day:02}T15:12:21.123Z"),
+                "core":{"text":full_text}
+            }})
+        })
+        .collect();
+    fs::write(
+        path.join("data/note-tweet.js"),
+        format!(
+            "window.YTD.note_tweet.part0 = {};",
+            serde_json::json!(notes)
+        ),
+    )
+    .unwrap();
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    let fallback = dir.path().join("absent-index");
+    xf_cmd_with_isolated_models(&db, &index)
+        .args(["index", "--only", "tweet", "--no-embeddings"])
+        .arg(path)
+        .assert()
+        .success();
+    for search_index in [&index, &fallback] {
+        for query in [
+            "astro*",
+            "text:ASTRO*",
+            "INTERNATIONALIZATIO*",
+            "ÜBERRASCH*",
+            "\"anchor phrase\" AND astro*",
+        ] {
+            let output = xf_cmd_with_isolated_models(&db, search_index)
+                .args([
+                    "search",
+                    query,
+                    "--types",
+                    "tweet",
+                    "--mode",
+                    "lexical",
+                    "--sort",
+                    "date-desc",
+                    "--offset",
+                    "1",
+                    "--limit",
+                    "1",
+                    "--since",
+                    "2026-01-09",
+                    "--until",
+                    "2026-01-10",
+                    "--format",
+                    "json",
+                ])
+                .output()
+                .unwrap();
+            let rows = parse_search_results(&output);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].id, "9007199254740993123", "{query}");
+            assert_eq!(rows[0].text, full_text, "{query}");
+        }
+    }
+}
+
+#[test]
 fn hybrid_and_two_tier_pages_match_a_complete_ranking_in_both_lexical_engines() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("archive.db");
@@ -6229,6 +6312,157 @@ fn grok_transcript_export_follows_search_to_one_chronological_chat() {
     let html = fs::read_to_string(report).unwrap();
     assert!(html.contains("firstbody") && html.contains("responsebody"));
     assert!(html.contains("lastbody") && !html.contains("unrelatedbody"));
+}
+
+#[test]
+fn date_bounded_export_accepts_full_days_and_natural_language() {
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let storage = Storage::open(&db).unwrap();
+    storage
+        .connection()
+        .execute_batch(
+            "INSERT INTO tweets(id, full_text, created_at) VALUES
+         ('before', 'outsidebefore', '2025-01-01T23:59:59.999999999Z'),
+         ('first', 'firstbody', '2025-01-02T00:00:00.000000000Z'),
+         ('last', 'lastbody', '2025-01-02T23:59:59.999999999Z'),
+         ('after', 'outsideafter', '2025-01-03T00:00:00.000000000Z');",
+        )
+        .unwrap();
+    drop(storage);
+    for date in ["2025-01-02", "January 2, 2025"] {
+        let exported = xf_cmd_with_isolated_models(&db, &index)
+            .env("TZ", "UTC")
+            .args([
+                "export", "tweets", "--since", date, "--until", date, "--limit", "1", "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            exported.status.success(),
+            "{}",
+            String::from_utf8_lossy(&exported.stderr)
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&exported.stdout).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "last");
+        assert_eq!(rows[0]["full_text"], "lastbody");
+    }
+    let report = output.path().join("day.html");
+    xf_cmd_with_isolated_models(&db, &index)
+        .args([
+            "export",
+            "tweets",
+            "--since",
+            "2025-01-02",
+            "--until",
+            "2025-01-02",
+            "--report",
+            "html",
+            "--output",
+        ])
+        .arg(&report)
+        .assert()
+        .success();
+    let html = fs::read_to_string(report).unwrap();
+    assert!(html.contains("firstbody") && html.contains("lastbody"));
+    assert!(!html.contains("outsidebefore") && !html.contains("outsideafter"));
+    assert!(html.contains(
+        "Inclusive UTC date range: 2025-01-02T00:00:00Z through 2025-01-02T23:59:59.999999999Z"
+    ));
+}
+
+#[test]
+fn date_bounded_conversation_export_preserves_exact_instants() {
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let storage = Storage::open(&db).unwrap();
+    storage.connection().execute_batch(
+        "INSERT INTO dm_conversations(conversation_id) VALUES ('room_1'), ('roomA1');
+         INSERT INTO direct_messages(id, conversation_id, sender_id, recipient_id, text, created_at) VALUES
+         ('before', 'room_1', 'a', 'b', 'beforebody', '2025-01-02T12:00:00.000000000Z'),
+         ('first', 'room_1', 'a', 'b', 'firstbody', '2025-01-02T12:00:00.000000001Z'),
+         ('second', 'room_1', 'b', 'a', 'secondbody', '2025-01-02T12:00:00.000000002Z'),
+         ('other', 'roomA1', 'a', 'c', 'unrelatedbody', '2025-01-02T12:00:00.000000001Z');
+         INSERT INTO grok_messages(chat_id, message, sender, created_at)
+         SELECT conversation_id, text, sender_id, created_at FROM direct_messages;",
+    ).unwrap();
+    drop(storage);
+    for target in ["dms", "grok"] {
+        let exported = xf_cmd_with_isolated_models(&db, &index)
+            .args([
+                "export",
+                target,
+                "--conversation",
+                "room_1",
+                "--since",
+                "2025-01-02T13:00:00.000000001+01:00",
+                "--until",
+                "2025-01-02T12:00:00.000000001Z",
+                "--limit",
+                "1",
+                "--format",
+                "jsonl",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            exported.status.success(),
+            "{}",
+            String::from_utf8_lossy(&exported.stderr)
+        );
+        let row: Value = serde_json::from_slice(&exported.stdout).unwrap();
+        assert_eq!(row["created_at"], "2025-01-02T12:00:00.000000001Z");
+        let text = String::from_utf8(exported.stdout).unwrap();
+        assert!(text.contains("firstbody"));
+        assert!(
+            !text.contains("beforebody")
+                && !text.contains("secondbody")
+                && !text.contains("unrelatedbody")
+        );
+    }
+}
+
+#[test]
+fn date_bounded_export_rejects_invalid_selection_before_touching_output() {
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    drop(Storage::open(&db).unwrap());
+    let existing = output.path().join("previous.json");
+    let absent = output.path().join("absent.json");
+    fs::write(&existing, b"previous export").unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["tweets", "--since", "definitely-not-a-date"],
+            "could not be parsed",
+        ),
+        (
+            &["tweets", "--since", "2025-01-03", "--until", "2025-01-02"],
+            "must not be later",
+        ),
+        (
+            &["likes", "--since", "2025-01-02"],
+            "no individual record timestamp",
+        ),
+    ];
+    for (args, message) in cases {
+        for destination in [&existing, &absent] {
+            xf_cmd_with_isolated_models(&db, &index)
+                .arg("export")
+                .args(*args)
+                .arg("--output")
+                .arg(destination)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(*message));
+            assert_eq!(fs::read(&existing).unwrap(), b"previous export");
+            assert!(!absent.exists());
+        }
+    }
 }
 
 #[test]

@@ -772,7 +772,29 @@ xf export grok --conversation chat-123 --format jsonl -o grok-transcript.jsonl
 xf export likes --format csv -o likes.csv
 ```
 
+Use `--since` and `--until` to export tweets, DMs, or Grok messages in an inclusive
+date range. Both accept the same natural-language dates as search; a date-only
+`--until` includes the full day, and explicit timestamps retain nanosecond
+precision. The range is applied before `--limit`. A selected conversation stays
+in oldest-first transcript order; other exports retain their normal listing order.
+
+```bash
+xf export tweets --since "2025-01-01" --until "2025-01-31" --format jsonl -o january.jsonl
+xf export dms --conversation 123-456 --since "last week" --limit 100 --report html -o recent-chat.html
+xf export all --since "2025-01-01" --format json -o dated-archive.json
+```
+
+Date-bounded `all` exports include matching tweets and individual DM and Grok
+messages. Undated collections and conversation summaries are empty, preserving
+the combined output's section names without assigning dates to undated records.
+Applying a date range directly to likes, bookmarks, followers, following, blocks,
+mutes, or conversation summaries reports an error. Invalid or reversed bounds
+leave any existing destination file intact.
+
 Use `--report html` for a self-contained report you can open offline, or `--report markdown` for a readable text copy. Reports support the same collections, limits, and chronological DM and Grok transcripts as data exports.
+
+Date-bounded reports display the inclusive UTC range and explain omitted undated
+sections. JSON, JSONL, CSV, TOON, HTML, and Markdown all apply the same selection.
 
 ```bash
 xf export all --report html -o archive.html
