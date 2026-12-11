@@ -29,6 +29,8 @@ struct Query {
     participant: Option<String>,
     lang: Option<String>,
     hashtag: Option<String>,
+    reply_to: Option<String>,
+    mention: Option<String>,
     media: Option<String>,
     fields: Option<String>,
     blend_factor: Option<String>,
@@ -72,6 +74,8 @@ impl Query {
             ("participant", self.participant),
             ("lang", self.lang),
             ("hashtag", self.hashtag),
+            ("reply-to", self.reply_to),
+            ("mention", self.mention),
             ("media", self.media),
             ("fields", self.fields),
             ("blend-factor", self.blend_factor),
@@ -841,12 +845,19 @@ mod tests {
     #[test]
     fn http_tweet_filters_forward_values_and_reject_invalid_arguments() -> Result<()> {
         let parse = |query| serde_urlencoded::from_str::<Query>(query)?.cli();
-        let cli = parse("q=needle&lang=en,es&hashtag=rust,cli&media=video&no_retweets=true")?;
+        let cli = parse(
+            "q=needle&lang=en,es&hashtag=rust,cli&media=video&no_retweets=true&reply_to=%40Alice,id:9007199254740993&mention=BOB,id:000123",
+        )?;
         let Some(Commands::Search(args)) = cli.command else {
             unreachable!()
         };
         assert_eq!(args.tweet_filters.lang, ["en", "es"]);
         assert_eq!(args.tweet_filters.hashtag, ["rust", "cli"]);
+        assert_eq!(
+            args.tweet_filters.reply_to,
+            ["alice", "id:9007199254740993"]
+        );
+        assert_eq!(args.tweet_filters.mention, ["bob", "id:000123"]);
         assert_eq!(
             args.tweet_filters.media,
             Some(xf::tweet_filters::TweetMediaFilter::Video)
@@ -866,6 +877,9 @@ mod tests {
             "q=needle&retweets_only=perhaps",
             "q=needle&lang=",
             "q=needle&hashtag=%23",
+            "q=needle&reply_to=%40",
+            "q=needle&mention=id:1.5",
+            "q=needle&reply_to=",
         ] {
             assert!(parse(query).is_err(), "accepted {query}");
         }

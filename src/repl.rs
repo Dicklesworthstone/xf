@@ -6338,6 +6338,17 @@ mod tests {
                 sample_stats_tweet(id, "2025-01-01T00:00:00Z", "needle", 0, 0, &[tag], &[]);
             tweet.lang = lang.map(str::to_owned);
             tweet.is_retweet = retweet;
+            if matches!(id, "photo" | "video") {
+                tweet.in_reply_to_user_id = Some("9007199254740993".into());
+                tweet.in_reply_to_screen_name =
+                    Some(if id == "photo" { "Alice" } else { "renamed" }.into());
+                tweet.user_mentions.push(crate::UserMention {
+                    id: "000123".into(),
+                    screen_name: "Bob".into(),
+                    name: None,
+                    indices: None,
+                });
+            }
             if let Some(media_type) = media {
                 tweet.media.push(crate::model::TweetMedia {
                     id: format!("{id}-attachment"),
@@ -6392,6 +6403,12 @@ mod tests {
                 ("--retweets-only --media gif", vec!["gif"]),
                 ("--lang es --media video", vec!["video"]),
                 ("--media none", vec!["plain", "unknown"]),
+                ("--reply-to @ALICE --mention id:000123", vec!["photo"]),
+                (
+                    "--reply-to id:9007199254740993 --mention bob",
+                    vec!["photo", "video"],
+                ),
+                ("--reply-to absent", Vec::new()),
                 ("--lang fr", Vec::new()),
             ] {
                 session.last_results = original.clone();
@@ -6456,8 +6473,10 @@ mod tests {
         let mut changed = session.storage.get_tweet("video")?.unwrap();
         changed.lang = Some("en".into());
         session.storage.store_tweets(&[changed])?;
-        let error = session.run_refine("--lang en").unwrap_err();
-        assert!(error.to_string().contains("Archive changed"));
+        for filter in ["--lang en", "--reply-to alice", "--mention id:000123"] {
+            let error = session.run_refine(filter).unwrap_err();
+            assert!(error.to_string().contains("Archive changed"));
+        }
         assert_eq!(serde_json::to_value(&session.last_results)?, snapshot);
         assert_eq!(
             (

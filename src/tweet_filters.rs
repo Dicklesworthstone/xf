@@ -23,6 +23,14 @@ pub struct TweetFilters {
     #[arg(long, value_name = "TAG", value_delimiter = ',', value_parser = normalize_hashtag)]
     pub hashtag: Vec<String>,
 
+    /// Reply recipient: exact handle (optional @) or id:ACCOUNT_ID; repeat or use commas.
+    #[arg(long, value_name = "ACCOUNT", value_delimiter = ',', value_parser = normalize_account_selector)]
+    pub reply_to: Vec<String>,
+
+    /// Mentioned account: exact archived handle (optional @) or id:ACCOUNT_ID; repeat or use commas.
+    #[arg(long, value_name = "ACCOUNT", value_delimiter = ',', value_parser = normalize_account_selector)]
+    pub mention: Vec<String>,
+
     /// Filter tweet attachments by kind, or none for tweets without media (implies --types tweet).
     #[arg(long, value_name = "KIND", value_enum)]
     pub media: Option<TweetMediaFilter>,
@@ -56,6 +64,45 @@ pub enum TweetMediaFilter {
 struct ArchivedMediaKind {
     #[serde(default)]
     media_type: Option<String>,
+}
+
+/// Read only account identity from mention entities, not display names or offsets.
+#[derive(Deserialize)]
+struct ArchivedMention {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    screen_name: Option<String>,
+}
+
+#[derive(Default)]
+struct AccountSelectors {
+    handles: HashSet<String>,
+    ids: HashSet<String>,
+}
+
+impl AccountSelectors {
+    fn parse(values: &[String]) -> Result<Self> {
+        let mut selectors = Self::default();
+        for value in values {
+            let normalized = normalize_account_selector(value).map_err(anyhow::Error::msg)?;
+            if let Some(id) = normalized.strip_prefix("id:") {
+                selectors.ids.insert(id.to_owned());
+            } else {
+                selectors.handles.insert(normalized);
+            }
+        }
+        Ok(selectors)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.handles.is_empty() && self.ids.is_empty()
+    }
+
+    fn matches(&self, id: Option<&str>, handle: Option<&str>) -> bool {
+        id.is_some_and(|id| self.ids.contains(id))
+            || handle.is_some_and(|handle| self.handles.contains(&handle.to_ascii_lowercase()))
+    }
 }
 
 impl TweetMediaFilter {
@@ -102,12 +149,35 @@ fn normalize_hashtag(value: &str) -> std::result::Result<String, String> {
     Ok(tag.to_lowercase())
 }
 
+fn normalize_account_selector(value: &str) -> std::result::Result<String, String> {
+    let value = value.trim();
+    if let Some(id) = value.strip_prefix("id:") {
+        if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) {
+            // Keep identifiers as strings, including leading zeroes and values
+            // larger than a machine integer or a JSON number can represent.
+            return Ok(format!("id:{id}"));
+        }
+        return Err("Account ID must contain decimal digits after id:".into());
+    }
+    let handle = value.strip_prefix('@').unwrap_or(value);
+    if handle.is_empty()
+        || !handle
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err("Account must be an exact handle, @handle, or id:ACCOUNT_ID".into());
+    }
+    Ok(handle.to_ascii_lowercase())
+}
+
 impl TweetFilters {
     /// Whether any tweet metadata predicate was requested.
     #[must_use]
     pub fn is_active(&self) -> bool {
         !self.lang.is_empty()
             || !self.hashtag.is_empty()
+            || !self.reply_to.is_empty()
+            || !self.mention.is_empty()
             || self.media.is_some()
             || self.retweets_only
             || self.no_retweets
@@ -137,6 +207,8 @@ impl TweetFilters {
     /// collections are rejected instead of making their metadata ambiguous.
     pub fn validate_scope(&self, types: Option<&[SearchType]>, message_scope: bool) -> Result<()> {
         let (_languages, _hashtags) = self.normalized_values()?;
+        AccountSelectors::parse(&self.reply_to)?;
+        AccountSelectors::parse(&self.mention)?;
         if !self.is_active() {
             return Ok(());
         }
@@ -151,6 +223,43 @@ impl TweetFilters {
         Ok(())
     }
 
+    fn metadata_query(&self, replies: &AccountSelectors) -> String {
+        format!(
+            "SELECT id, {}, {}, {}, {}, {}, {}, {} FROM tweets",
+            if self.lang.is_empty() { "NULL" } else { "lang" },
+            if self.retweets_only || self.no_retweets {
+                "is_retweet"
+            } else {
+                "NULL"
+            },
+            if self.hashtag.is_empty() {
+                "NULL"
+            } else {
+                "hashtags_json"
+            },
+            if self.media.is_some() {
+                "media_json"
+            } else {
+                "NULL"
+            },
+            if replies.handles.is_empty() {
+                "NULL"
+            } else {
+                "in_reply_to_screen_name"
+            },
+            if replies.ids.is_empty() {
+                "NULL"
+            } else {
+                "in_reply_to_user_id"
+            },
+            if self.mention.is_empty() {
+                "NULL"
+            } else {
+                "mentions_json"
+            },
+        )
+    }
+
     /// Resolve one immutable snapshot of eligible tweet IDs from the archive.
     ///
     /// Only active predicate columns are selected. Rows are streamed, without
@@ -161,25 +270,9 @@ impl TweetFilters {
             return Ok(None);
         }
         let (languages, hashtags) = self.normalized_values()?;
-        let query = format!(
-            "SELECT id, {}, {}, {}, {} FROM tweets",
-            if languages.is_empty() { "NULL" } else { "lang" },
-            if self.retweets_only || self.no_retweets {
-                "is_retweet"
-            } else {
-                "NULL"
-            },
-            if hashtags.is_empty() {
-                "NULL"
-            } else {
-                "hashtags_json"
-            },
-            if self.media.is_some() {
-                "media_json"
-            } else {
-                "NULL"
-            },
-        );
+        let replies = AccountSelectors::parse(&self.reply_to)?;
+        let mentions = AccountSelectors::parse(&self.mention)?;
+        let query = self.metadata_query(&replies);
         let mut statement = storage.connection().prepare(&query)?;
         let mut rows = statement.query([])?;
         let mut ids = HashSet::new();
@@ -196,6 +289,28 @@ impl TweetFilters {
             if self.retweets_only || self.no_retweets {
                 let is_retweet = row.get::<_, Option<bool>>(2)?.unwrap_or(false);
                 if (self.retweets_only && !is_retweet) || (self.no_retweets && is_retweet) {
+                    continue;
+                }
+            }
+            if !replies.is_empty() {
+                let handle: Option<String> = row.get(5)?;
+                let account: Option<String> = row.get(6)?;
+                if !replies.matches(account.as_deref(), handle.as_deref()) {
+                    continue;
+                }
+            }
+            if !mentions.is_empty() {
+                let archived: Option<String> = row.get(7)?;
+                let entities = archived
+                    .as_deref()
+                    .map(serde_json::from_str::<Option<Vec<ArchivedMention>>>)
+                    .transpose()
+                    .with_context(|| format!("Invalid archived mentions for tweet {id}"))?
+                    .flatten()
+                    .unwrap_or_default();
+                if !entities.iter().any(|entity| {
+                    mentions.matches(entity.id.as_deref(), entity.screen_name.as_deref())
+                }) {
                     continue;
                 }
             }
@@ -428,6 +543,173 @@ mod tests {
                 &storage
             )?,
             ["spanish"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn account_selectors_normalize_handles_and_preserve_exact_ids() -> Result<()> {
+        let filters = FilterCli::try_parse_from([
+            "xf",
+            "--reply-to",
+            " @Alice,id:9007199254740993",
+            "--reply-to",
+            "123",
+            "--mention",
+            "BOB,id:000123",
+        ])?
+        .filters;
+        assert_eq!(filters.reply_to, ["alice", "id:9007199254740993", "123"]);
+        assert_eq!(filters.mention, ["bob", "id:000123"]);
+        filters.validate_scope(None, false)?;
+        assert!(
+            filters
+                .validate_scope(Some(&[SearchType::Like]), false)
+                .is_err()
+        );
+        assert!(filters.validate_scope(None, true).is_err());
+        for invalid in [
+            "",
+            "@",
+            "@@alice",
+            "Alice Smith",
+            "id:",
+            "id:-1",
+            "id:1.5",
+            "id:1e3",
+            "id: 1",
+            "@id:1",
+        ] {
+            for flag in ["--reply-to", "--mention"] {
+                assert!(
+                    FilterCli::try_parse_from(["xf", flag, invalid]).is_err(),
+                    "{flag}={invalid}"
+                );
+            }
+        }
+        let malformed = TweetFilters {
+            mention: vec!["id:1.5".into()],
+            ..TweetFilters::default()
+        };
+        assert!(malformed.resolve(&Storage::open_memory()?).is_err());
+        let selectors = AccountSelectors::parse(&["@Alice".into(), "id:000123".into()])?;
+        assert!(selectors.matches(None, Some("aLiCe")));
+        assert!(selectors.matches(Some("000123"), None));
+        assert!(!selectors.matches(Some("123"), None));
+        assert!(!selectors.matches(None, Some("alice_extra")));
+        Ok(())
+    }
+
+    #[test]
+    fn account_filters_use_archived_identities_without_body_or_display_name_matches() -> Result<()>
+    {
+        let mut storage = Storage::open_memory()?;
+        let mention = |id: &str, handle: &str| crate::UserMention {
+            id: id.into(),
+            screen_name: handle.into(),
+            name: Some("Alice".into()),
+            indices: None,
+        };
+        let mut alice = tweet("alice");
+        alice.in_reply_to_user_id = Some("9007199254740993".into());
+        alice.in_reply_to_screen_name = Some("ALICE".into());
+        alice.user_mentions = vec![mention("000123", "Bob")];
+        alice.lang = Some("en".into());
+        let mut renamed = tweet("renamed");
+        renamed.in_reply_to_user_id = alice.in_reply_to_user_id.clone();
+        renamed.in_reply_to_screen_name = Some("new_name".into());
+        renamed.user_mentions = vec![mention("123", "bob")];
+        renamed.lang = Some("fr".into());
+        let mut numeric_handle = tweet("numeric-handle");
+        numeric_handle.in_reply_to_screen_name = Some("9007199254740993".into());
+        numeric_handle.user_mentions = vec![mention("9", "Alice")];
+        let mut body_only = tweet("body-only");
+        body_only.full_text = "needle @Alice @Bob".into();
+        body_only.in_reply_to_status_id = alice.in_reply_to_user_id.clone();
+        body_only.user_mentions = vec![mention("55", "unrelated")];
+        storage.store_tweets(&[alice, renamed, numeric_handle, body_only])?;
+        storage.store_likes(&[Like {
+            tweet_id: "alice".into(),
+            full_text: Some("needle @Alice @Bob".into()),
+            expanded_url: None,
+        }])?;
+        for (replies, mentions, expected) in [
+            (vec!["@alice"], vec![], vec!["alice"]),
+            (
+                vec!["id:9007199254740993"],
+                vec![],
+                vec!["alice", "renamed"],
+            ),
+            (vec!["9007199254740993"], vec![], vec!["numeric-handle"]),
+            (vec![], vec!["bob"], vec!["alice", "renamed"]),
+            (vec![], vec!["@alice"], vec!["numeric-handle"]),
+            (vec![], vec!["id:000123"], vec!["alice"]),
+            (vec![], vec!["id:123"], vec!["renamed"]),
+            (vec!["alice", "new_name"], vec!["id:123"], vec!["renamed"]),
+            (vec!["alice"], vec!["alice"], vec![]),
+        ] {
+            let filters = TweetFilters {
+                reply_to: replies.into_iter().map(str::to_owned).collect(),
+                mention: mentions.into_iter().map(str::to_owned).collect(),
+                ..TweetFilters::default()
+            };
+            assert_eq!(matching_ids(&filters, &storage)?, expected);
+        }
+        let scope = TweetFilters {
+            reply_to: vec!["id:9007199254740993".into()],
+            mention: vec!["bob".into()],
+            lang: vec!["en".into()],
+            ..TweetFilters::default()
+        }
+        .resolve(&storage)?
+        .unwrap();
+        let results = scope.search_fts(&storage, "needle", 1)?;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "alice");
+        assert_eq!(results[0].result_type, SearchResultType::Tweet);
+        Ok(())
+    }
+
+    #[test]
+    fn account_filters_read_only_selected_metadata_and_reject_malformed_mentions() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut record = tweet("record");
+        record.in_reply_to_screen_name = Some("Alice".into());
+        storage.store_tweets(&[record])?;
+        storage.connection().execute(
+            "UPDATE tweets SET full_text=X'00', in_reply_to_user_id=X'00', mentions_json=X'00'",
+            [],
+        )?;
+        let filters = TweetFilters {
+            reply_to: vec!["alice".into()],
+            ..TweetFilters::default()
+        };
+        assert_eq!(matching_ids(&filters, &storage)?, ["record"]);
+        let filters = TweetFilters {
+            mention: vec!["alice".into()],
+            ..TweetFilters::default()
+        };
+        assert!(filters.resolve(&storage).is_err());
+        for missing in [
+            None,
+            Some("null"),
+            Some("[]"),
+            Some("[{\"id\":null,\"screen_name\":null}]"),
+        ] {
+            storage
+                .connection()
+                .execute("UPDATE tweets SET mentions_json=?", [missing])?;
+            assert!(matching_ids(&filters, &storage)?.is_empty());
+        }
+        storage
+            .connection()
+            .execute("UPDATE tweets SET mentions_json='{'", [])?;
+        assert!(
+            filters
+                .resolve(&storage)
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid archived mentions for tweet record")
         );
         Ok(())
     }

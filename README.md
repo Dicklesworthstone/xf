@@ -660,6 +660,25 @@ These flags imply `--types tweet`; combining them with other types or DM/Grok id
 
 The metadata restrictions apply before ranking, reranking, and pagination in every search mode, including both two-tier phases, `search-all`, and the SQLite fallback. They use the stored archive immediately, including with existing search indexes; no reindex is required. With `--context`, matching tweets select their complete archived reply threads, so surrounding context may contain tweets that do not match the filters.
 
+Use `--reply-to` to find posts addressed to an account and `--mention` to find
+archived mention entities, including replies whose visible text omits the handle:
+
+```bash
+xf search "release" --reply-to @alice --mention bob
+xf search "*" --mode lexical --reply-to id:9007199254740993
+xf search "meeting" --mention @alice,@bob --since "last year"
+```
+
+Handles match exactly, ignoring ASCII case and an optional leading `@`.
+`id:<digits>` selects an exact archived account ID and remains valid when a handle
+has changed; IDs retain every digit, including leading zeroes. Bare numeric
+selectors are handles. Each flag accepts repeated or comma-separated alternatives;
+reply and mention restrictions combine with each other and with the other tweet
+filters. Matching uses archived reply targets and mention entities, not body text,
+display names, or the ID of the post being replied to. Missing account metadata
+does not match. Both flags imply tweet-only search and work with `search-all`,
+the HTTP API, and cached shell refinement without rebuilding indexes.
+
 **Search Modes:**
 
 | Mode | Best For | How It Works |
@@ -777,6 +796,9 @@ Switch to `:mode two-tier` to preview fast results while the quality tier refine
 Refine the cached results by text, type, inclusive date bounds, or reply status. These filters use the same date and reply rules as `xf search`; undated likes and bookmarks are excluded when a date bound is supplied. The shell checks archived timestamps when a boundary falls within an indexed second. If the archive changed before that check, rerun the search to refresh its results.
 
 Tweet refinement also accepts `--lang`, `--hashtag`, `--media`, `--retweets-only`, and `--no-retweets`, with the same values and tweet-only scope as one-shot search. It preserves the cached ranking and scores, resets pagination to the beginning, and checks the archive generation before using saved metadata. Invalid filters or a changed archive leave the cached results and selection intact. These refinements do not change the scope of later searches.
+
+Account refinement uses the same `--reply-to` and `--mention` selectors, for
+example `search release | refine --reply-to @alice --mention id:000123`.
 
 ```text
 search release | refine --lang en,es --hashtag rust --no-retweets
@@ -940,6 +962,10 @@ curl --get http://127.0.0.1:8787/v1/search \
 `GET /v1/search` returns the CLI's JSON results. It accepts `q` (required), `types`, `mode`, `sort`, `since`, `until`, `limit` (default 20, maximum 1,000), `offset` (maximum 100,000), `conversation`, `sender`, `participant`, and `context`. Use `replies_only=true` or `no_replies=true` to filter tweets before ranking. `rerank=true` enables the configured reranker. `fast_only=true`, `quality_only=true`, or `blend_factor` from 0 to 1 selects how to combine the two semantic tiers. To return selected fields on a page of matches, pass a comma-separated list such as `fields=id,score`. With `--source`, each result or transcript includes its source archive. Sorting and pagination apply across all configured sources. Each request reads the current archive generation. Use `--port 0` to have the OS assign a port. The server prints its address to stderr.
 
 Use `lang=en,es`, `hashtag=rust,release`, `media=any|photo|video|gif|none`, `retweets_only=true`, or `no_retweets=true` for the same tweet filters as the CLI. Languages and tags accept comma-separated alternatives; different categories combine. These parameters imply tweet-only search and reject incompatible types or message scopes. URL-encode a leading `#` in a hashtag so it is sent as query data rather than a URL fragment:
+
+`reply_to=@alice,id:9007199254740993` and `mention=bob` select exact archived
+accounts with the same handle and ID semantics as the CLI. Use URL encoding for
+query values, for example `--data-urlencode 'reply_to=@alice'` with `curl`.
 
 ```bash
 curl --get http://127.0.0.1:8787/v1/search \

@@ -171,11 +171,20 @@ fn http_tweet_filters_match_cli_pages_and_refresh_after_archive_changes() -> any
             retweet_count: 0,
             lang: lang.map(str::to_owned),
             in_reply_to_status_id: None,
-            in_reply_to_user_id: None,
-            in_reply_to_screen_name: None,
+            in_reply_to_user_id: id.starts_with("photo-").then(|| "9007199254740993".into()),
+            in_reply_to_screen_name: id.starts_with("photo-").then(|| "Alice".into()),
             is_retweet,
             hashtags: vec![hashtag.into()],
-            user_mentions: Vec::new(),
+            user_mentions: if id.starts_with("photo-") {
+                vec![xf::UserMention {
+                    id: "000123".into(),
+                    screen_name: "Bob".into(),
+                    name: None,
+                    indices: None,
+                }]
+            } else {
+                Vec::new()
+            },
             urls: Vec::new(),
             media: media
                 .map(|media_type| xf::model::TweetMedia {
@@ -217,7 +226,7 @@ fn http_tweet_filters_match_cli_pages_and_refresh_after_archive_changes() -> any
         cmd
     };
     let (_service, address) = start(archive_command().args(["serve", "--port", "0"]))?;
-    let filtered = "/v1/search?q=needle&mode=lexical&sort=date-desc&lang=EN,es&hashtag=%23RUST&media=photo&no_retweets=true&fields=id,result_type";
+    let filtered = "/v1/search?q=needle&mode=lexical&sort=date-desc&lang=EN,es&hashtag=%23RUST&media=photo&no_retweets=true&reply_to=%40ALICE&mention=id:000123&fields=id,result_type";
     let (status, rows) = get(
         &address,
         &format!("{filtered}&limit=1&offset=1"),
@@ -243,6 +252,10 @@ fn http_tweet_filters_match_cli_pages_and_refresh_after_archive_changes() -> any
             "--media",
             "photo",
             "--no-retweets",
+            "--reply-to",
+            "@ALICE",
+            "--mention",
+            "id:000123",
             "--limit",
             "1",
             "--offset",
@@ -284,6 +297,9 @@ fn http_tweet_filters_match_cli_pages_and_refresh_after_archive_changes() -> any
         ("retweets_only=true&no_retweets=true", 400),
         ("lang=", 400),
         ("hashtag=%23", 400),
+        ("reply_to=%40", 400),
+        ("mention=id:1.5", 400),
+        ("reply_to=alice&types=dm", 422),
         ("lang=en&types=like", 422),
         ("lang=en&sender=alice", 422),
     ] {
