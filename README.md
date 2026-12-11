@@ -823,6 +823,11 @@ FastEmbed downloads respect `FASTEMBED_CACHE_DIR` and `HF_HOME`, matching indexi
 
 Manage the background model server and its embedding jobs. Use `--db` to select the archive. With the daemon running, `submit` builds vectors directly from the indexed database, including after an import with `--no-embeddings`. A new submission supersedes unfinished passes for that archive. After the daemon exits, `status` still shows the archive’s recorded job IDs and progress, and `cancel` can retire interrupted passes.
 
+Every selected model and dimension override is validated before a submission can
+replace existing jobs. An unknown model, unsupported backend, or incompatible
+dimension leaves queued and running work and published vectors intact. In
+two-tier mode, both models must pass this check before either pass is replaced.
+
 ```bash
 xf daemon status
 xf daemon start

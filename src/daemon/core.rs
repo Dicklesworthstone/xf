@@ -782,9 +782,7 @@ async fn submit_embedding_job(
     config: EmbeddingJobConfig,
     dimensions: Option<usize>,
 ) -> Response {
-    if let Some(width) = dimensions
-        && let Err(error) = config.validate_dimensions(width)
-    {
+    if let Err(error) = config.validate(dimensions) {
         return Response::error(error_codes::INVALID_REQUEST, error.to_string());
     }
     let handle = {
@@ -1761,6 +1759,85 @@ mod tests {
         assert!(matches!(handle_request(request, &state).await,
             Response::Error {code: error_codes::INVALID_REQUEST, message} if message.contains("quality")));
         assert!(storage.embedding_job_is_running(old)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_models_preserve_running_jobs_and_published_vectors() -> anyhow::Result<()> {
+        use crate::storage::Storage;
+
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("archive.db");
+        let storage = Storage::open(&db)?;
+        let slots = ["default", "fast", "quality"];
+        let previous = storage.submit_embedding_jobs(&db.to_string_lossy(), &slots, 1)?;
+        let mut originals = Vec::new();
+        for (&slot, &id) in slots.iter().zip(&previous.job_ids) {
+            storage.store_embedding_with_model("published", "like", &[1.0, 0.0], None, slot)?;
+            assert!(storage.claim_embedding_job(id, 1, &previous.archive_id)?);
+            originals.push((slot, id, storage.get_embedding_generation(slot)?));
+        }
+        let (_worker, handle) = EmbeddingWorker::new();
+        let state = Arc::new(Mutex::new(DaemonState::with_memory_limit(1, 0)));
+        state.lock().await.worker_handle = Some(handle.clone());
+
+        for name in [
+            "unknown-embedder",
+            "flashrank-nano",
+            "minishlab/potion-retrieval-32M",
+        ] {
+            for (slot, two_tier, fast, quality) in [
+                ("default", false, None, Some(name)),
+                ("default", false, Some(name), None),
+                ("fast", true, Some(name), Some("hash")),
+                ("quality", true, Some("hash"), Some(name)),
+            ] {
+                // 512 is the unsupported model's native width: a dimension
+                // check alone must not allow that model to replace live work.
+                for dimensions in [None, Some(512)] {
+                    let config = EmbeddingJobConfig {
+                        db_path: db.clone(),
+                        index_path: dir.path().join("index"),
+                        two_tier,
+                        fast_model: fast.map(str::to_owned),
+                        quality_model: quality.map(str::to_owned),
+                    };
+                    let request = if let Some(dimensions) = dimensions {
+                        Request::SubmitEmbeddingJobWithDimensions {
+                            job: config,
+                            dimensions,
+                        }
+                    } else {
+                        Request::SubmitEmbeddingJob {
+                            db_path: config.db_path.to_string_lossy().into_owned(),
+                            index_path: config.index_path.to_string_lossy().into_owned(),
+                            model_id: slot.into(),
+                            two_tier,
+                            fast_model: config.fast_model,
+                            quality_model: config.quality_model,
+                        }
+                    };
+                    let response = handle_request(request, &state).await;
+                    assert!(matches!(response,
+                        Response::Error { code: error_codes::INVALID_REQUEST, message }
+                            if message.contains(name) && message.contains(slot)));
+                    assert!(!handle.has_active_work());
+                    assert_eq!(storage.get_all_jobs()?.len(), originals.len());
+                    for (published_slot, id, generation) in &originals {
+                        assert!(storage.embedding_job_is_running(*id)?);
+                        assert_eq!(
+                            storage.get_embedding_generation(published_slot)?,
+                            *generation
+                        );
+                        assert_eq!(
+                            storage.sample_embedding(published_slot)?,
+                            Some(vec![1.0, 0.0])
+                        );
+                    }
+                }
+            }
+        }
+        assert!(!dir.path().join("index").exists());
         Ok(())
     }
 

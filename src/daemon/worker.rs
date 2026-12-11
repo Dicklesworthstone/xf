@@ -44,25 +44,11 @@ impl EmbeddingJobConfig {
         }
     }
 
-    /// Check both passes before replacing the previous submission.
-    pub(crate) fn validate_dimensions(&self, width: usize) -> anyhow::Result<()> {
-        use crate::model_registry::{EMBEDDER_HASH_FNV1A_384, ModelRegistry};
-        crate::validate_index_dimensions(width)?;
-        let models = ModelRegistry::new().list_models();
+    /// Check every selected pass before replacing the previous submission.
+    /// Validation uses metadata only; model loading remains with the worker.
+    pub(crate) fn validate(&self, dimensions: Option<usize>) -> anyhow::Result<()> {
         for (slot, name) in self.passes() {
-            let canonical = ModelRegistry::canonical_name(name)
-                .ok_or_else(|| anyhow::anyhow!("Unknown embedding model '{name}' for {slot}"))?;
-            let info = models
-                .iter()
-                .find(|info| info.name == canonical)
-                .ok_or_else(|| anyhow::anyhow!("Missing metadata for '{canonical}'"))?;
-            anyhow::ensure!(
-                canonical == EMBEDDER_HASH_FNV1A_384
-                    || width == info.native_dims
-                    || (info.supports_mrl && width < info.native_dims),
-                "{slot} model '{name}' does not support {width} dimensions (native {})",
-                info.native_dims
-            );
+            crate::validate_embedding_model(slot, name, dimensions)?;
         }
         Ok(())
     }
@@ -141,6 +127,7 @@ impl EmbeddingWorkerHandle {
 
     /// Register a new job and queue exactly the IDs returned by storage.
     pub async fn submit(&self, config: EmbeddingJobConfig) -> anyhow::Result<()> {
+        config.validate(None)?;
         let permit = self.sender.clone().reserve_owned().await?;
         let handle = self.clone();
         // Keep registration and delivery in the same blocking task. Dropping
@@ -455,9 +442,11 @@ impl EmbeddingPass<'_> {
                 if !storage.embedding_job_is_running(job_id)? {
                     return Ok(());
                 }
-                page.vectors.extend(crate::embed_hashed_documents(embedder, documents)?);
+                page.vectors
+                    .extend(crate::embed_hashed_documents(embedder, documents)?);
             }
-            completed_docs += i64::try_from(page.store(staged_storage, model_id, store_batch_size)?)?;
+            completed_docs +=
+                i64::try_from(page.store(staged_storage, model_id, store_batch_size)?)?;
 
             // Update progress periodically
             #[allow(clippy::cast_possible_wrap)]
@@ -606,7 +595,7 @@ mod tests {
             }
         }
         config.quality_model = Some("all-MiniLM-L6-v2".into());
-        assert!(config.validate_dimensions(128).is_err());
+        assert!(config.validate(Some(128)).is_err());
         Ok(())
     }
 
@@ -627,6 +616,43 @@ mod tests {
         };
         assert!(config.two_tier);
         assert_eq!(config.fast_model, Some("hash".to_string()));
+    }
+
+    #[test]
+    fn validation_preserves_aliases_native_dimensions_and_unused_fields() -> anyhow::Result<()> {
+        let mut config = EmbeddingJobConfig {
+            db_path: PathBuf::from("unused.db"),
+            index_path: PathBuf::from("unused-index"),
+            two_tier: false,
+            fast_model: Some("unused-unknown-model".into()),
+            quality_model: Some("FNV1A".into()),
+        };
+        config.validate(None)?;
+        config.validate(Some(128))?;
+        assert!(config.validate(Some(0)).is_err());
+
+        // A single pass uses quality when provided, then falls back to fast.
+        config.fast_model = Some("fnv1a-384".into());
+        config.quality_model = None;
+        config.validate(None)?;
+        config.validate(Some(256))?;
+
+        // Each selected model retains its own native width without an override.
+        config.two_tier = true;
+        config.fast_model = Some("minishlab/potion-multilingual-128M".into());
+        config.quality_model = Some("sentence-transformers/all-MiniLM-L6-v2".into());
+        config.validate(None)?;
+        assert!(config.validate(Some(256)).is_err());
+
+        config.two_tier = false;
+        config.quality_model = None;
+        config.validate(Some(256))?;
+        config.two_tier = true;
+        config.fast_model = Some("hash".into());
+        config.quality_model = Some("sentence-transformers/static-retrieval-mrl-en-v1".into());
+        config.validate(Some(128))?;
+        config.validate(Some(1024))?;
+        Ok(())
     }
 
     #[test]
@@ -762,6 +788,82 @@ mod tests {
                 fast_ready: slot == "quality",
             }
             .publish_index(stage, &name)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_submissions_preserve_queued_work_until_it_completes() -> anyhow::Result<()> {
+        use crate::storage::EmbeddingJobStatus;
+
+        let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("archive.db");
+        let mut storage = Storage::open(&db_path)?;
+        storage.store_likes(&[crate::model::Like {
+            tweet_id: "current".into(),
+            full_text: Some("semantic retrieval".into()),
+            expanded_url: None,
+        }])?;
+        let config = EmbeddingJobConfig {
+            db_path: db_path.clone(),
+            index_path: directory.path().join("index"),
+            two_tier: true,
+            fast_model: Some("fnv1a".into()),
+            quality_model: Some("HASH-FNV1A-384".into()),
+        };
+        let mut generations = Vec::new();
+        for slot in ["fast", "quality"] {
+            storage.store_embedding_with_model("published", "like", &[1.0, 0.0], None, slot)?;
+            generations.push((slot, storage.get_embedding_generation(slot)?));
+        }
+        let (worker, handle) = EmbeddingWorker::new();
+        handle.submit(config.clone()).await?;
+        let original_jobs = storage.get_all_jobs()?;
+        assert_eq!(original_jobs.len(), 2);
+
+        for name in ["unknown-embedder", "minishlab/potion-retrieval-32M"] {
+            for (two_tier, fast, quality) in [
+                (false, None, Some(name)),
+                (false, Some(name), None),
+                (true, Some(name), Some("hash")),
+                (true, Some("hash"), Some(name)),
+            ] {
+                let invalid = EmbeddingJobConfig {
+                    two_tier,
+                    fast_model: fast.map(str::to_owned),
+                    quality_model: quality.map(str::to_owned),
+                    ..config.clone()
+                };
+                let error = handle.submit(invalid).await.unwrap_err();
+                assert!(error.to_string().contains(name));
+                assert!(handle.has_active_work());
+                assert_eq!(storage.get_all_jobs()?.len(), original_jobs.len());
+                for job in &original_jobs {
+                    assert_eq!(
+                        storage.get_embedding_job(job.id)?.unwrap().status,
+                        EmbeddingJobStatus::Pending
+                    );
+                }
+                for (slot, generation) in &generations {
+                    assert_eq!(storage.get_embedding_generation(slot)?, *generation);
+                }
+            }
+        }
+
+        handle.shutdown().await?;
+        worker.run().await;
+        assert!(!handle.has_active_work());
+        for job in original_jobs {
+            let finished = storage.get_embedding_job(job.id)?.unwrap();
+            assert_eq!(finished.status, EmbeddingJobStatus::Completed);
+            assert_eq!((finished.completed_docs, finished.total_docs), (1, 1));
+            assert_eq!(
+                storage.sample_embedding(&job.model_id)?.unwrap().len(),
+                crate::hash_embedder::DEFAULT_DIMENSION
+            );
+        }
+        for (slot, generation) in generations {
+            assert_ne!(storage.get_embedding_generation(slot)?, generation);
         }
         Ok(())
     }
