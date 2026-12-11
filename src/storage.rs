@@ -1936,7 +1936,7 @@ impl Storage {
                      length(t.hashtags_json) > 2 OR length(t.mentions_json) > 2 OR
                      length(t.urls_json) > 2 OR length(t.media_json) > 2 OR
                      length(t.in_reply_to_status_id) > 0 OR length(t.in_reply_to_user_id) > 0 OR
-                     length(t.in_reply_to_screen_name) > 0)"
+                     length(t.in_reply_to_screen_name) > 0 OR length(t.lang) > 0)"
             );
             let positions: HashMap<_, _> = tweets
                 .iter()
@@ -8854,6 +8854,98 @@ mod tests {
             Storage::open_existing(&path)?.get_meta("check")?.as_deref(),
             Some("persisted")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_tweet_archives_preserve_language_without_entities() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut original = create_test_tweet("language", "A status without entities or replies");
+        original.lang = Some("en".into());
+        storage.store_tweets(std::slice::from_ref(&original))?;
+        let slots = ["default", "fast", "quality"];
+        for slot in slots {
+            storage.store_embedding_with_model(&original.id, "tweet", &[1.0, 0.0], None, slot)?;
+        }
+        let generations = slots
+            .iter()
+            .map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<Vec<_>>>()?;
+
+        for missing in [None, Some("")] {
+            let mut incoming = original.clone();
+            incoming.lang = missing.map(str::to_owned);
+            let mut archive = TweetArchive {
+                tweets: vec![incoming],
+                ..Default::default()
+            };
+            storage.store_tweet_archive(&mut archive)?;
+            assert_eq!(archive.tweets[0].lang.as_deref(), Some("en"));
+            assert_eq!(storage.get_tweet(&original.id)?.unwrap().lang, original.lang);
+        }
+
+        let mut archive = TweetArchive {
+            tweets: vec![original.clone()],
+            ..Default::default()
+        };
+        archive.tweets[0].lang = Some("fr".into());
+        storage.store_tweet_archive(&mut archive)?;
+        assert_eq!(archive.tweets[0].lang.as_deref(), Some("fr"));
+        assert_eq!(
+            storage.get_tweet(&original.id)?.unwrap().lang.as_deref(),
+            Some("fr")
+        );
+        for (slot, generation) in slots.iter().zip(&generations) {
+            assert_eq!(storage.embedding_count_for_model(slot)?, 1);
+            assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+        }
+
+        // Raw replacement remains authoritative, including an explicit clear.
+        original.lang = None;
+        storage.store_tweets(std::slice::from_ref(&original))?;
+        assert!(storage.get_tweet(&original.id)?.unwrap().lang.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn archived_language_recovery_requires_the_same_revision_and_committed_import() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut original = create_test_tweet("language", "The archived revision");
+        original.lang = Some("en".into());
+        storage.store_tweets(std::slice::from_ref(&original))?;
+        let mut archive = TweetArchive {
+            tweets: vec![original.clone()],
+            ..Default::default()
+        };
+        archive.tweets[0].lang = None;
+        storage.conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_language BEFORE UPDATE ON tweets
+             BEGIN SELECT RAISE(ABORT, 'retry'); END;",
+        )?;
+        assert!(storage.store_tweet_archive(&mut archive).is_err());
+        assert!(archive.tweets[0].lang.is_none());
+        assert_eq!(storage.get_tweet(&original.id)?.unwrap().lang, original.lang);
+        storage.conn.execute_batch("DROP TRIGGER reject_language")?;
+        storage.store_tweet_archive(&mut archive)?;
+        assert_eq!(archive.tweets[0].lang.as_deref(), Some("en"));
+
+        for changed_date in [false, true] {
+            storage.store_tweets(std::slice::from_ref(&original))?;
+            let mut incoming = original.clone();
+            incoming.lang = None;
+            if changed_date {
+                incoming.created_at += Duration::seconds(1);
+            } else {
+                incoming.full_text = "An edited revision".into();
+            }
+            let mut archive = TweetArchive {
+                tweets: vec![incoming],
+                ..Default::default()
+            };
+            storage.store_tweet_archive(&mut archive)?;
+            assert!(archive.tweets[0].lang.is_none());
+            assert!(storage.get_tweet(&original.id)?.unwrap().lang.is_none());
+        }
         Ok(())
     }
 

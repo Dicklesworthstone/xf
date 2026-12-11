@@ -76,7 +76,9 @@ impl Tweet {
                 .zip(stored.filter(|id| !id.is_empty()))
                 .is_some_and(|(incoming, stored)| incoming != stored)
         });
-        let mut changed = false;
+        // Sparse exports can omit the detected language. Keep a supplied value
+        // authoritative while retaining a known language for this same revision.
+        let mut changed = fill_missing(&mut self.lang, other.lang);
         if !conflicting_reply {
             changed |= fill_missing(&mut self.in_reply_to_status_id, other.in_reply_to_status_id);
             changed |= fill_missing(&mut self.in_reply_to_user_id, other.in_reply_to_user_id);
@@ -680,6 +682,31 @@ mod tests {
     }
 
     #[test]
+    fn archived_language_metadata_fills_only_missing_values() {
+        let mut original = archived_reply();
+        original.lang = Some("en".into());
+        for missing in [None, Some("")] {
+            let mut incoming = original.clone();
+            incoming.lang = missing.map(str::to_owned);
+            assert!(incoming.merge_archived_metadata(original.clone(), None, None));
+            assert_eq!(incoming.lang.as_deref(), Some("en"));
+            assert!(!incoming.merge_archived_metadata(original.clone(), None, None));
+
+            let mut unknown = original.clone();
+            unknown.lang = missing.map(str::to_owned);
+            let mut incoming = unknown.clone();
+            assert!(!incoming.merge_archived_metadata(unknown, None, None));
+            assert_eq!(incoming.lang.as_deref(), missing);
+        }
+        for supplied in ["fr", "EN"] {
+            let mut incoming = original.clone();
+            incoming.lang = Some(supplied.into());
+            assert!(!incoming.merge_archived_metadata(original.clone(), None, None));
+            assert_eq!(incoming.lang.as_deref(), Some(supplied));
+        }
+    }
+
+    #[test]
     fn archived_reply_metadata_fills_sparse_fields_without_replacing_known_values() {
         let original = archived_reply();
         for sparse in [None, Some("")] {
@@ -735,9 +762,11 @@ mod tests {
 
     #[test]
     fn archived_reply_metadata_requires_the_same_status_revision() {
-        let original = archived_reply();
+        let mut original = archived_reply();
+        original.lang = Some("en".into());
         for revision in 0..4 {
             let mut incoming = original.clone();
+            incoming.lang = None;
             incoming.in_reply_to_status_id = None;
             incoming.in_reply_to_user_id = None;
             incoming.in_reply_to_screen_name = None;
@@ -748,6 +777,7 @@ mod tests {
                 _ => incoming.is_retweet = true,
             }
             assert!(!incoming.merge_archived_metadata(original.clone(), None, None));
+            assert!(incoming.lang.is_none());
             assert!(incoming.in_reply_to_status_id.is_none());
             assert!(incoming.in_reply_to_user_id.is_none());
             assert!(incoming.in_reply_to_screen_name.is_none());
@@ -801,8 +831,10 @@ mod tests {
     fn archived_reply_metadata_matches_a_restored_note_to_its_saved_preview() {
         let mut original = archived_reply();
         original.full_text = "A saved preview…".into();
+        original.lang = Some("en".into());
         let mut incoming = original.clone();
         incoming.full_text = "A saved preview with its complete Note continuation".into();
+        incoming.lang = None;
         incoming.in_reply_to_status_id = None;
         incoming.in_reply_to_user_id = None;
         incoming.in_reply_to_screen_name = None;
@@ -811,6 +843,7 @@ mod tests {
             Some(&original.full_text),
             None,
         ));
+        assert_eq!(incoming.lang.as_deref(), Some("en"));
         assert_eq!(
             incoming.in_reply_to_status_id,
             original.in_reply_to_status_id
