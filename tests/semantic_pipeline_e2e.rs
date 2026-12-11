@@ -128,7 +128,7 @@ mod long_archive_documents {
         let mut writer = engine.writer(20_000_000)?;
         engine.index_likes(&mut writer, &[like])?;
         engine.index_dms(&mut writer, &[conversation])?;
-        engine.index_grok_messages(&mut writer, &[grok])?;
+        engine.index_grok_messages(&mut writer, std::slice::from_ref(&grok))?;
         engine.index_bookmarks(&mut writer, &[bookmark])?;
         writer.commit()?;
         engine.reload()?;
@@ -138,10 +138,7 @@ mod long_archive_documents {
         let query = embedder.embed(tail)?;
         let old_prefix = embedder.embed(&xf::canonicalize::canonicalize_for_embedding(&text))?;
         let old_score = xf::embedder::dot_product(&query, &old_prefix);
-        let grok_id = format!(
-            "chat_with_underscores_{}_0_grok_assistant",
-            created_at.timestamp()
-        );
+        let grok_id = grok.search_document_id();
         let expected = HashSet::from([
             ("shared", "like"),
             ("shared", "dm"),

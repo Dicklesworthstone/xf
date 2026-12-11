@@ -2362,13 +2362,7 @@ mod tests {
             }
             let hash = content_hash(&canonical);
             let embedding = embedder.embed(&canonical)?;
-            let doc_id = format!(
-                "{}_{}_{}_{}",
-                msg.chat_id,
-                msg.created_at.timestamp(),
-                msg.created_at.timestamp_subsec_nanos(),
-                msg.sender
-            );
+            let doc_id = msg.search_document_id();
             batch.push((doc_id, "grok".to_string(), embedding, Some(hash)));
         }
 

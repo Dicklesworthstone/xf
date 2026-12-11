@@ -2486,6 +2486,66 @@ mod tests {
     }
 
     #[test]
+    fn grok_identity_collisions_cannot_replace_another_chat() -> Result<()> {
+        let engine = SearchEngine::open_memory()?;
+        let mut writer = engine.writer(15_000_000)?;
+        let mut messages = [
+            GrokMessage {
+                chat_id: "a_1_0_user".into(),
+                created_at: DateTime::from_timestamp(2, 0).unwrap(),
+                sender: "assistant".into(),
+                ..create_test_grok_message("unused", "needle retained response")
+            },
+            GrokMessage {
+                chat_id: "a".into(),
+                created_at: DateTime::from_timestamp(1, 0).unwrap(),
+                sender: "user_2_0_assistant".into(),
+                ..create_test_grok_message("unused", "needle original response")
+            },
+        ];
+        let ids = messages.each_ref().map(GrokMessage::search_document_id);
+        assert_ne!(ids[0], ids[1]);
+        // Separate import commits exercise deletion of an existing typed ID.
+        for message in &messages {
+            engine.index_grok_messages(&mut writer, std::slice::from_ref(message))?;
+            writer.commit()?;
+        }
+        engine.reload()?;
+        assert_eq!(engine.doc_count(), 2);
+        assert_eq!(
+            engine
+                .search("needle", Some(&[DocType::GrokMessage]), 10)?
+                .len(),
+            2
+        );
+        let lookups = [
+            DocLookup::with_type(&ids[1], "grok"),
+            DocLookup::with_type(&ids[0], "grok"),
+            DocLookup::with_type(&ids[1], "grok"),
+        ];
+        let hydrated = engine.get_by_ids(&lookups)?;
+        for (row, expected) in hydrated
+            .iter()
+            .zip([&messages[1], &messages[0], &messages[1]])
+        {
+            let row = row.as_ref().unwrap();
+            assert_eq!(row.text, expected.message);
+            assert_eq!(row.metadata["chat_id"], expected.chat_id);
+            assert_eq!(row.metadata["sender"], expected.sender);
+        }
+
+        messages[1].message = "needle updated response".into();
+        engine.index_grok_messages(&mut writer, std::slice::from_ref(&messages[1]))?;
+        writer.commit()?;
+        engine.reload()?;
+        assert_eq!(engine.doc_count(), 2);
+        assert!(engine.search("original", None, 10)?.is_empty());
+        assert_eq!(engine.search("updated", None, 10)?[0].id, ids[1]);
+        assert_eq!(engine.search("retained", None, 10)?[0].id, ids[0]);
+        Ok(())
+    }
+
+    #[test]
     fn test_search_engine_clear() {
         let engine = SearchEngine::open_memory().unwrap();
 

@@ -23,7 +23,7 @@ use std::path::Path;
 use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf};
 use tracing::info;
 
-const SCHEMA_VERSION: i32 = 15;
+const SCHEMA_VERSION: i32 = 16;
 
 /// Input preparation and vector geometry used by newly published embeddings.
 pub const EMBEDDING_PIPELINE_REVISION: &str = "retrieval-v2";
@@ -452,11 +452,7 @@ impl EmbeddingDocuments<'_> {
                 if kind == "grok" {
                     let time = parse_rfc3339_or_epoch(row.get(3)?);
                     let sender: String = row.get(4)?;
-                    id = format!(
-                        "{id}_{}_{}_{sender}",
-                        time.timestamp(),
-                        time.timestamp_subsec_nanos()
-                    );
+                    id = GrokMessage::document_id(&id, time, &sender);
                 }
                 let text = if kind == "tweet" {
                     stored_tweet_searchable_text(
@@ -738,6 +734,9 @@ impl Storage {
             }
             if current_version < 15 {
                 self.migrate_v15_shared_urls()?;
+            }
+            if current_version < 16 {
+                self.migrate_v16_grok_document_ids()?;
             }
             self.set_schema_version(SCHEMA_VERSION)?;
         }
@@ -1417,6 +1416,86 @@ impl Storage {
         self.conn.execute_batch(
             "DROP INDEX IF EXISTS idx_grok_identity;
              CREATE UNIQUE INDEX idx_grok_identity ON grok_messages(chat_id, created_at, sender);",
+        )?;
+        Ok(())
+    }
+
+    /// Preserve uniquely associated vectors under the escaped Grok identity.
+    /// Legacy IDs can name multiple distinct messages; those vectors cannot
+    /// safely be attributed to either source and must be generated again.
+    fn migrate_v16_grok_document_ids(&self) -> Result<()> {
+        // This database uses temp_store=MEMORY. Transaction-owned staging
+        // tables keep large identity maps and vector blobs on disk instead.
+        self.conn.execute_batch(
+            "CREATE TABLE grok_document_ids_v16 (
+                old_id TEXT PRIMARY KEY NOT NULL,
+                new_id TEXT
+             );",
+        )?;
+        let mut identities_changed = false;
+        {
+            let mut source = self
+                .conn
+                .prepare("SELECT chat_id, created_at, sender FROM grok_messages")?;
+            let mut insert = self.conn.prepare(
+                "INSERT INTO grok_document_ids_v16 (old_id, new_id) VALUES (?1, ?2)
+                 ON CONFLICT(old_id) DO UPDATE SET new_id = NULL",
+            )?;
+            let mut rows = source.query([])?;
+            while let Some(row) = rows.next()? {
+                let chat: String = row.get(0)?;
+                let time = parse_rfc3339_or_epoch(row.get(1)?);
+                let sender: String = row.get(2)?;
+                let old_id = format!(
+                    "{chat}_{}_{}_{sender}",
+                    time.timestamp(),
+                    time.timestamp_subsec_nanos()
+                );
+                let new_id = GrokMessage::document_id(&chat, time, &sender);
+                identities_changed |= old_id != new_id;
+                insert.execute(params![old_id, new_id])?;
+            }
+        }
+        let invalidated_slots: HashSet<String> = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT e.model_id FROM embeddings e
+                 LEFT JOIN grok_document_ids_v16 m ON m.old_id = e.doc_id
+                 WHERE e.doc_type = 'grok' AND m.new_id IS NOT e.doc_id",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !invalidated_slots.is_empty() {
+            // A new key can equal another message's old key (for example,
+            // sender `user_name` and literal `user%5Fname`). Stage every move
+            // before removing old rows so neither vector can replace another.
+            self.conn.execute_batch(
+                "CREATE TABLE grok_embeddings_v16 AS
+                 SELECT m.new_id AS doc_id, e.doc_type, e.embedding, e.content_hash,
+                        e.created_at, e.model_id, e.chunk_index, e.chunk_start, e.chunk_end
+                 FROM embeddings e JOIN grok_document_ids_v16 m ON m.old_id = e.doc_id
+                 WHERE e.doc_type = 'grok' AND m.new_id IS NOT NULL AND m.new_id != e.doc_id;
+                 DELETE FROM embeddings
+                 WHERE doc_type = 'grok' AND NOT EXISTS (
+                     SELECT 1 FROM grok_document_ids_v16 m
+                     WHERE m.old_id = embeddings.doc_id AND m.new_id = embeddings.doc_id
+                 );
+                 INSERT INTO embeddings
+                     (doc_id, doc_type, embedding, content_hash, created_at,
+                      model_id, chunk_index, chunk_start, chunk_end)
+                 SELECT doc_id, doc_type, embedding, content_hash, created_at,
+                        model_id, chunk_index, chunk_start, chunk_end
+                 FROM grok_embeddings_v16;
+                 DROP TABLE grok_embeddings_v16;",
+            )?;
+            Self::invalidate_embedding_slots(&self.conn, &invalidated_slots)?;
+        }
+        self.conn
+            .execute_batch("DROP TABLE grok_document_ids_v16;")?;
+        Self::invalidate_lexical_generation(
+            &self.conn,
+            usize::from(identities_changed || !invalidated_slots.is_empty()),
+            true,
         )?;
         Ok(())
     }
@@ -2686,13 +2765,7 @@ impl Storage {
                     None
                 };
                 let msg = recovered.as_ref().unwrap_or(incoming);
-                let doc_id = format!(
-                    "{}_{}_{}_{}",
-                    msg.chat_id,
-                    msg.created_at.timestamp(),
-                    msg.created_at.timestamp_subsec_nanos(),
-                    msg.sender
-                );
+                let doc_id = msg.search_document_id();
                 let changed: bool = changed_text.query_row(
                     params![msg.chat_id, created_at, msg.sender, msg.message],
                     |row| row.get(0),
@@ -4039,11 +4112,10 @@ impl Storage {
             }
             let keys: Vec<&str> = match kind {
                 DocType::Bookmark => positions.keys().filter_map(|id| id.strip_prefix("bm_")).collect(),
-                // Grok IDs combine chat ID, seconds, nanoseconds and sender. Both string
-                // fields can contain underscores. Probe candidate chat IDs through the
-                // chat_id index, then match the entire canonical ID after decoding the date.
-                DocType::GrokMessage => positions.keys().flat_map(|&id| {
-                    id.match_indices('_').map(move |(end, _)| &id[..end])
+                // Sender delimiters are escaped; the last three separators
+                // uniquely delimit the chat ID even when it has underscores.
+                DocType::GrokMessage => positions.keys().filter_map(|id| {
+                    GrokMessage::chat_id_from_document_id(id)
                 }).collect(),
                 _ => positions.keys().copied().collect(),
             };
@@ -4055,7 +4127,7 @@ impl Storage {
                 let mut metadata: serde_json::Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
                 if kind == DocType::GrokMessage {
                     let sender = metadata["sender"].as_str().context("Missing Grok sender")?;
-                    id = format!("{id}_{}_{}_{sender}", created_at.timestamp(), created_at.timestamp_subsec_nanos());
+                    id = GrokMessage::document_id(&id, created_at, sender);
                 }
                 if let Some(indices) = positions.remove(id.as_str()) {
                     let text = if kind == DocType::Tweet {
@@ -6542,7 +6614,7 @@ mod tests {
         );
         assert!(seen.contains(&("last".into(), "end".into(), "like")));
         assert!(seen.contains(&("bm_1".into(), "saved".into(), "bookmark")));
-        assert!(seen.contains(&("c_1_1_123_user_2".into(), "answer".into(), "grok")));
+        assert!(seen.contains(&("c_1_1_123_user%5F2".into(), "answer".into(), "grok")));
         assert!(documents.next_batch()?.is_none());
         Ok(())
     }
@@ -10119,7 +10191,7 @@ mod tests {
     fn non_post_content_changes_and_removals_invalidate_only_their_vectors() -> Result<()> {
         let mut storage = Storage::open_memory()?;
         let timestamp = epoch_utc() + Duration::nanoseconds(123_456_789);
-        let grok_id = "chat_with_underscores_0_123456789_user_name";
+        let grok_id = "chat_with_underscores_0_123456789_user%5Fname";
         let documents = [
             ("shared", "like"),
             ("shared", "dm"),
@@ -10283,6 +10355,287 @@ mod tests {
         assert!(storage.search_tweets("changed", 10)?.is_empty());
         assert_eq!(storage.embedding_count_for_model("default")?, 1);
         assert_eq!(storage.get_embedding_generation("default")?, generation);
+        Ok(())
+    }
+
+    #[test]
+    // One fixture exercises rollback, migration, reopen, and later source edits.
+    #[allow(clippy::too_many_lines)]
+    fn v15_grok_document_ids_preserve_unique_chunks_and_retire_collisions_atomically() -> Result<()>
+    {
+        use crate::search::DocLookup;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("archive.db");
+        let mut storage = Storage::open(&path)?;
+        let mut messages = [
+            GrokMessage {
+                chat_id: "a_1_0_user".into(),
+                created_at: DateTime::from_timestamp(2, 0).unwrap(),
+                sender: "assistant".into(),
+                ..create_test_grok_message("unused", "needle retained response")
+            },
+            GrokMessage {
+                chat_id: "a".into(),
+                created_at: DateTime::from_timestamp(1, 0).unwrap(),
+                sender: "user_2_0_assistant".into(),
+                ..create_test_grok_message("unused", "needle changed response")
+            },
+            GrokMessage {
+                chat_id: "chat_雪_%".into(),
+                created_at: DateTime::from_timestamp(3, 123).unwrap(),
+                sender: "user_name".into(),
+                ..create_test_grok_message("unused", "needle underscore response")
+            },
+            GrokMessage {
+                chat_id: "chat_雪_%".into(),
+                created_at: DateTime::from_timestamp(3, 123).unwrap(),
+                sender: "user%5Fname".into(),
+                ..create_test_grok_message("unused", "needle literal escape response")
+            },
+            GrokMessage {
+                created_at: epoch_utc(),
+                ..create_test_grok_message("stable", "needle ordinary response")
+            },
+        ];
+        storage.store_grok_messages(&messages)?;
+        let ids: Vec<_> = messages
+            .iter()
+            .map(GrokMessage::search_document_id)
+            .collect();
+        let legacy_ids: Vec<_> = messages
+            .iter()
+            .map(|message| {
+                format!(
+                    "{}_{}_{}_{}",
+                    message.chat_id,
+                    message.created_at.timestamp(),
+                    message.created_at.timestamp_subsec_nanos(),
+                    message.sender
+                )
+            })
+            .collect();
+        assert_eq!(legacy_ids[0], legacy_ids[1]);
+        assert_eq!(
+            ids[2], legacy_ids[3],
+            "exercise overlapping old and new keys"
+        );
+        let slots = ["default", "fast", "quality"];
+        for slot in slots {
+            for (id, value) in [(&legacy_ids[0], 1), (&legacy_ids[2], 2)] {
+                storage.store_document_chunks(
+                    id,
+                    "grok",
+                    slot,
+                    &[(0..8, [value; 32]), (5..20, [value + 1; 32])],
+                    &[vec![1.0, 0.0], vec![0.0, 1.0]],
+                )?;
+            }
+            storage.store_document_chunks(
+                &legacy_ids[3],
+                "grok",
+                slot,
+                &[(2..24, [9; 32])],
+                &[vec![0.5, -0.5]],
+            )?;
+            storage.store_embedding_with_model(&ids[4], "grok", &[0.25, 0.75], None, slot)?;
+            storage.store_embedding_with_model(
+                &legacy_ids[0],
+                "tweet",
+                &[0.75, 0.25],
+                None,
+                slot,
+            )?;
+            storage.store_embedding_with_model(
+                "missing_0_0_user",
+                "grok",
+                &[1.0, 0.0],
+                None,
+                slot,
+            )?;
+        }
+        storage.store_embedding_with_model(&ids[4], "grok", &[0.25, 0.75], None, "stable")?;
+        storage.store_embedding_with_model(
+            &legacy_ids[0],
+            "tweet",
+            &[0.75, 0.25],
+            None,
+            "stable",
+        )?;
+        let payload = |db: &Storage, id: &str, kind: &str| -> Result<Vec<String>> {
+            Ok(db
+                .conn
+                .prepare(
+                    "SELECT json_array(model_id, chunk_index, chunk_start, chunk_end,
+                     hex(embedding), hex(content_hash), created_at)
+                 FROM embeddings WHERE doc_id = ? AND doc_type = ?
+                 ORDER BY model_id, chunk_index",
+                )?
+                .query_map(params![id, kind], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let old_payloads: Vec<_> = [&legacy_ids[0], &legacy_ids[2], &legacy_ids[3], &ids[4]]
+            .into_iter()
+            .map(|id| payload(&storage, id, "grok"))
+            .collect::<Result<_>>()?;
+        let typed_payload = payload(&storage, &legacy_ids[0], "tweet")?;
+        let sources = serde_json::to_value(storage.get_all_grok_messages(None)?)?;
+        let lexical = storage.ensure_lexical_generation()?;
+        let generations: Vec<_> = slots
+            .iter()
+            .map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<_>>()?;
+        let stable_generation = storage.get_embedding_generation("stable")?;
+        storage.set_schema_version(15)?;
+        storage.conn.execute_batch(
+            "CREATE TEMP TRIGGER stop_grok_upgrade BEFORE INSERT ON meta
+             WHEN NEW.key = 'schema_version' BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+        )?;
+        assert!(storage.migrate().is_err());
+        assert_eq!(storage.get_schema_version()?, 15);
+        assert_eq!(storage.ensure_lexical_generation()?, lexical);
+        for (id, expected) in [&legacy_ids[0], &legacy_ids[2], &legacy_ids[3], &ids[4]]
+            .into_iter()
+            .zip(&old_payloads)
+        {
+            assert_eq!(&payload(&storage, id, "grok")?, expected);
+        }
+        for (slot, generation) in slots.into_iter().zip(&generations) {
+            assert_eq!(storage.embedding_count_for_model(slot)?, 8);
+            assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+        }
+        assert_eq!(
+            storage.conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_schema
+             WHERE name IN ('grok_document_ids_v16', 'grok_embeddings_v16')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?,
+            0
+        );
+
+        storage
+            .conn
+            .execute_batch("DROP TRIGGER stop_grok_upgrade;")?;
+        storage.migrate()?;
+        assert_eq!(storage.get_schema_version()?, SCHEMA_VERSION);
+        assert_eq!(
+            serde_json::to_value(storage.get_all_grok_messages(None)?)?,
+            sources
+        );
+        assert_eq!(storage.search_grok("needle", 10)?.len(), messages.len());
+        assert!(payload(&storage, &ids[0], "grok")?.is_empty());
+        assert!(payload(&storage, &ids[1], "grok")?.is_empty());
+        assert!(payload(&storage, "missing_0_0_user", "grok")?.is_empty());
+        assert_eq!(payload(&storage, &ids[2], "grok")?, old_payloads[1]);
+        assert_eq!(payload(&storage, &ids[3], "grok")?, old_payloads[2]);
+        assert_eq!(payload(&storage, &ids[4], "grok")?, old_payloads[3]);
+        assert_eq!(payload(&storage, &legacy_ids[0], "tweet")?, typed_payload);
+        for (slot, generation) in slots.into_iter().zip(&generations) {
+            assert_eq!(storage.embedding_count_for_model(slot)?, 5);
+            assert_ne!(&storage.get_embedding_generation(slot)?, generation);
+        }
+        assert_eq!(
+            storage.get_embedding_generation("stable")?,
+            stable_generation
+        );
+        assert_ne!(
+            Storage::embedding_source_id(&storage.ensure_lexical_generation()?),
+            Storage::embedding_source_id(&lexical),
+        );
+        let migrated_generation = storage.ensure_lexical_generation()?;
+        let migrated_slots: Vec<_> = slots
+            .iter()
+            .map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<_>>()?;
+        drop(storage);
+        let mut storage = Storage::open(&path)?;
+        assert_eq!(storage.ensure_lexical_generation()?, migrated_generation);
+        for (slot, generation) in slots.into_iter().zip(migrated_slots) {
+            assert_eq!(storage.get_embedding_generation(slot)?, generation);
+        }
+
+        // Every reader must agree with vector keys and preserve requested order.
+        let mut documents = storage.embedding_documents();
+        let inputs = documents.next_batch()?.unwrap();
+        assert_eq!(inputs.len(), messages.len());
+        assert!(documents.next_batch()?.is_none());
+        for message in &messages {
+            assert!(
+                inputs
+                    .iter()
+                    .any(|(id, text, kind)| id == &message.search_document_id()
+                        && text == &message.message
+                        && *kind == "grok")
+            );
+        }
+        let ranked = storage.search_fts_ranked("needle", None, None)?;
+        let expected_ids: HashSet<_> = ids.iter().cloned().collect();
+        assert_eq!(
+            ranked
+                .iter()
+                .map(|row| row.id.clone())
+                .collect::<HashSet<_>>(),
+            expected_ids
+        );
+        let lookups: Vec<_> = [1, 0, 3, 2, 1]
+            .into_iter()
+            .map(|index| DocLookup::with_type(&ids[index], "grok"))
+            .collect();
+        let hydrated = storage.get_search_results_by_ids(&lookups)?;
+        for (row, index) in hydrated.iter().zip([1, 0, 3, 2, 1]) {
+            let row = row.as_ref().unwrap();
+            assert_eq!(row.text, messages[index].message);
+            assert_eq!(row.metadata["chat_id"], messages[index].chat_id);
+            assert_eq!(row.metadata["sender"], messages[index].sender);
+        }
+        for message in &messages {
+            let scope = storage
+                .grok_search_scope(Some(&message.chat_id), Some(&message.sender))?
+                .unwrap();
+            let results = scope.search_fts(&storage, "needle", 10)?;
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].id, message.search_document_id());
+        }
+
+        // Regenerated colliding messages now have independent invalidation keys.
+        for slot in slots {
+            for id in &ids[..2] {
+                storage.store_embedding_with_model(id, "grok", &[1.0, 0.0], None, slot)?;
+            }
+        }
+        let retained = payload(&storage, &ids[0], "grok")?;
+        messages[1].message = "needle revised response".into();
+        storage.store_grok_messages(std::slice::from_ref(&messages[1]))?;
+        assert!(payload(&storage, &ids[1], "grok")?.is_empty());
+        assert_eq!(payload(&storage, &ids[0], "grok")?, retained);
+        assert_eq!(payload(&storage, &legacy_ids[0], "tweet")?, typed_payload);
+        assert_eq!(storage.search_grok("retained", 10)?.len(), 1);
+        assert_eq!(storage.search_grok("revised", 10)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn v15_ordinary_grok_ids_preserve_existing_index_generations() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let message = GrokMessage {
+            created_at: epoch_utc(),
+            ..create_test_grok_message("chat_with_underscores", "ordinary content")
+        };
+        storage.store_grok_messages(std::slice::from_ref(&message))?;
+        let id = message.search_document_id();
+        assert_eq!(id, "chat_with_underscores_0_0_user");
+        storage.store_embedding(&id, "grok", &[1.0, 0.0], None)?;
+        let vectors = storage.get_embedding_generation("default")?;
+        let lexical = storage.ensure_lexical_generation()?;
+        storage.set_schema_version(15)?;
+        storage.migrate()?;
+        assert_eq!(storage.get_embedding_generation("default")?, vectors);
+        assert_eq!(storage.ensure_lexical_generation()?, lexical);
+        assert_eq!(
+            storage.load_all_embeddings_filtered(Some("default"))?.len(),
+            1
+        );
         Ok(())
     }
 

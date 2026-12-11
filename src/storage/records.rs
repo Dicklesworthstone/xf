@@ -197,11 +197,7 @@ impl Storage {
                 let created_at = parse_rfc3339_or_epoch(row.get::<_, Option<String>>(1)?);
                 if kind == DocType::GrokMessage {
                     let sender: String = row.get(2)?;
-                    id = format!(
-                        "{id}_{}_{}_{sender}",
-                        created_at.timestamp(),
-                        created_at.timestamp_subsec_nanos()
-                    );
+                    id = GrokMessage::document_id(&id, created_at, &sender);
                 } else if kind == DocType::Bookmark {
                     id.insert_str(0, "bm_");
                 }

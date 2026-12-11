@@ -758,7 +758,7 @@ mod tests {
                 .unwrap();
                 let hits = vectors.search_top_k(&query, 10, Some(&["grok"]));
                 assert_eq!(hits.len(), 1);
-                assert_eq!(hits[0].doc_id, "chat_with_underscores_0_0_grok_assistant");
+                assert_eq!(hits[0].doc_id, "chat_with_underscores_0_0_grok%5Fassistant");
                 assert!(hits[0].score > legacy_score);
             }
         }

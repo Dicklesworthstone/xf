@@ -1069,6 +1069,15 @@ Long-form bodies in `note-tweet.js` and `deleted-note-tweet.js`, including numbe
 | `sender` | ✅ Term | ✅ | "user" or "grok" |
 | `created_at` | ✅ Date | ✅ | Timestamp |
 
+Grok search IDs preserve the exact chat, timestamp, and sender identity, including
+sender names containing underscores or literal percent escapes. Opening an older
+database migrates affected vector IDs automatically and preserves their chunks.
+Vectors whose old ID referred to multiple messages are retired; their source
+messages remain available to keyword search and transcript export. Rebuild stale
+keyword indexes with `xf doctor --fix`, and use `xf daemon submit` with the same
+model, dimension, and tier options to regenerate retired vectors from the stored
+archive. Ordinary `user` and `assistant` IDs stay unchanged.
+
 ### Embedding Strategy
 
 All content is stored and keyword-indexed in full. Post embeddings cover the original text with overlapping chunks, including long-post tails and code blocks. Other content types use the canonicalization pipeline below.

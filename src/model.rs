@@ -505,13 +505,22 @@ impl GrokMessage {
     /// Identity shared by indexed hits and archived transcript messages.
     #[must_use]
     pub fn search_document_id(&self) -> String {
+        Self::document_id(&self.chat_id, self.created_at, &self.sender)
+    }
+
+    /// Escape the final component so chat IDs and sender names cannot move
+    /// the timestamp boundaries. Ordinary `user`/`assistant` IDs stay stable.
+    pub(crate) fn document_id(chat_id: &str, created_at: DateTime<Utc>, sender: &str) -> String {
+        let sender = sender.replace('%', "%25").replace('_', "%5F");
         format!(
-            "{}_{}_{}_{}",
-            self.chat_id,
-            self.created_at.timestamp(),
-            self.created_at.timestamp_subsec_nanos(),
-            self.sender
+            "{chat_id}_{}_{}_{sender}",
+            created_at.timestamp(),
+            created_at.timestamp_subsec_nanos()
         )
+    }
+
+    pub(crate) fn chat_id_from_document_id(id: &str) -> Option<&str> {
+        id.rsplitn(4, '_').nth(3)
     }
 }
 
@@ -585,6 +594,57 @@ impl std::fmt::Display for SearchResultType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grok_document_ids_preserve_boundaries_and_literal_escape_sequences() {
+        let cases = [
+            ("a_1_0_user", 2, 0, "assistant"),
+            ("a", 1, 0, "user_2_0_assistant"),
+            ("chat_雪_%", -1, 123_456_789, "user_name"),
+            ("chat_雪_%", -1, 123_456_789, "user%5Fname"),
+            ("chat_雪_%", -1, 123_456_789, "user%255Fname"),
+            ("chat_雪_%", -1, 123_456_789, "_%雪"),
+            ("", 0, 0, ""),
+        ];
+        let mut identities = std::collections::HashSet::new();
+        for (chat, seconds, nanos, sender) in cases {
+            let message = GrokMessage {
+                chat_id: chat.into(),
+                message: String::new(),
+                sender: sender.into(),
+                created_at: DateTime::from_timestamp(seconds, nanos).unwrap(),
+                grok_mode: None,
+            };
+            let id = message.search_document_id();
+            assert!(identities.insert(id.clone()), "duplicate identity: {id}");
+            assert_eq!(GrokMessage::chat_id_from_document_id(&id), Some(chat));
+        }
+        let epoch = DateTime::from_timestamp(0, 0).unwrap();
+        assert_eq!(
+            GrokMessage::document_id("chat", epoch, "user"),
+            "chat_0_0_user"
+        );
+        assert_eq!(
+            GrokMessage::document_id(
+                "a_1_0_user",
+                DateTime::from_timestamp(2, 0).unwrap(),
+                "assistant"
+            ),
+            "a_1_0_user_2_0_assistant"
+        );
+        assert_eq!(
+            GrokMessage::document_id("chat", epoch, "user_name"),
+            "chat_0_0_user%5Fname"
+        );
+        assert_eq!(
+            GrokMessage::document_id("chat", epoch, "user%5Fname"),
+            "chat_0_0_user%255Fname"
+        );
+        assert_eq!(
+            GrokMessage::chat_id_from_document_id("missing_components"),
+            None
+        );
+    }
 
     #[test]
     fn archived_dm_body_recovery_requires_the_same_message_identity() {
