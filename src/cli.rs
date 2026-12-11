@@ -273,6 +273,8 @@ pub struct SearchAllArgs {
   xf search "meeting" --types dm       # Search DMs
   xf search "2024" --since "last week" # Recent content
   xf search "bug" --limit 50           # More results
+  xf search "*" --hashtag rust --lang en --no-retweets
+  xf search "holiday" --media photo    # Tweets with archived photos
 "#)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct SearchArgs {
@@ -316,6 +318,10 @@ pub struct SearchArgs {
     /// Exclude replies from results
     #[arg(long)]
     pub no_replies: bool,
+
+    /// Restrict searches to tweets with matching archived metadata.
+    #[command(flatten)]
+    pub tweet_filters: crate::tweet_filters::TweetFilters,
 
     /// Search one exact archived DM conversation, or Grok chat with --types grok.
     #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]

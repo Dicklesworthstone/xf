@@ -1978,6 +1978,9 @@ fn collect_search_page(
     }
     let message_scope =
         args.conversation.is_some() || args.sender.is_some() || args.participant.is_some();
+    args.tweet_filters
+        .validate_scope(args.types.as_deref(), message_scope)?;
+    let filter_tweets = args.tweet_filters.is_active();
     let grok_scope = message_scope && args.types.as_deref() == Some(&[SearchType::Grok][..]);
     if args.participant.is_some()
         && args
@@ -2003,6 +2006,7 @@ fn collect_search_page(
     }
     let context_type = if args.context {
         Some(match args.types.as_deref() {
+            None if filter_tweets => search::DocType::Tweet,
             None | Some([SearchType::Dm]) => search::DocType::DirectMessage,
             Some([SearchType::Grok]) => search::DocType::GrokMessage,
             Some([SearchType::Tweet]) => search::DocType::Tweet,
@@ -2034,6 +2038,8 @@ fn collect_search_page(
     // Convert data types to search doc types
     let doc_types: Option<Vec<search::DocType>> = if let Some(kind) = context_type {
         Some(vec![kind])
+    } else if filter_tweets {
+        Some(vec![search::DocType::Tweet])
     } else if grok_scope {
         Some(vec![search::DocType::GrokMessage])
     } else if message_scope {
@@ -2070,7 +2076,14 @@ fn collect_search_page(
             args.participant.as_deref(),
         )?
     };
-    let scoped_ids = scope.as_ref().map(|scope| Arc::clone(&scope.message_ids));
+    // Tweet predicates use the authoritative archive, including metadata absent
+    // from older, otherwise current Tantivy indexes. Share one membership set
+    // across lexical, primary, fast, and quality retrieval before their limits.
+    let tweet_scope = args.tweet_filters.resolve(&storage)?;
+    let scoped_ids = tweet_scope
+        .as_ref()
+        .map(|scope| Arc::clone(&scope.ids))
+        .or_else(|| scope.as_ref().map(|scope| Arc::clone(&scope.message_ids)));
     let empty_source = !single_archive && match &scoped_ids {
         Some(ids) => ids.is_empty(),
         None => !federated::has_selected_documents(&storage, doc_types.as_deref())?,
@@ -2166,7 +2179,9 @@ fn collect_search_page(
     let run_lexical = |fetch_limit: usize| -> Result<Vec<xf::SearchResult>> {
         search_engine.as_ref().map_or_else(
             || {
-                if let Some(scope) = &scope {
+                if let Some(tweets) = &tweet_scope {
+                    tweets.search_fts(&storage, &args.query, fetch_limit)
+                } else if let Some(scope) = &scope {
                     scope.search_fts(&storage, &args.query, fetch_limit)
                 } else {
                     storage.search_fts(&args.query, doc_types.as_deref(), fetch_limit)
@@ -2212,7 +2227,13 @@ fn collect_search_page(
     // These readers collect typed identities and scores without loading bodies.
     let run_ranked_lexical = || -> Result<Vec<search::RankedDocument>> {
         search_engine.as_ref().map_or_else(
-            || storage.search_fts_ranked(&args.query, doc_types.as_deref(), scope.as_ref()),
+            || {
+                if let Some(tweets) = &tweet_scope {
+                    tweets.search_fts_ranked(&storage, &args.query)
+                } else {
+                    storage.search_fts_ranked(&args.query, doc_types.as_deref(), scope.as_ref())
+                }
+            },
             |engine| {
                 engine.search_ranked_in_ids(
                     &args.query,

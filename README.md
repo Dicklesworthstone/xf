@@ -646,6 +646,20 @@ To search one conversation, copy its `conversation_id` from `xf list conversatio
 
 To search one Grok chat, use `xf search "debugging" --types grok --conversation "$chat_id"`. Copy the exact `chat_id` from a Grok search result's metadata or `xf list grok --format json`. Add `--sender "$role"` to restrict the results to the exact archived sender value, or use that flag alone to search the role across chats. `--context` includes the complete selected chat and marks only the matching messages. Grok chat and sender restrictions also work with `search-all` and the local HTTP API. `--participant` applies only to DMs; conversation and sender filters require one message type at a time.
 
+Filter tweets by their archived language, hashtag entities, attachments, and retweet status:
+
+```bash
+xf search "*" --mode lexical --hashtag rust --lang en --no-retweets
+xf search "holiday" --media photo --since "2024-01-01"
+xf search "launch" --lang en,es --hashtag release --hashtag announcement
+xf search "demo" --media video --retweets-only
+xf search "notes" --media none --context
+```
+
+These flags imply `--types tweet`; combining them with other types or DM/Grok identity filters reports an error. Repeated or comma-separated languages and hashtags match any value within that category, while different categories must all match. Hashtags are exact, case-insensitive entity matches, with an optional leading `#`. Language filtering uses the archived language code and excludes tweets with no saved language. `--media` accepts `any`, `photo`, `video`, `gif`, or `none`; videos and animated GIFs are distinct. `--no-retweets` selects original posts even when others have retweeted them, while `--retweets-only` selects archived retweets. Both can be combined with reply and date filters.
+
+The metadata restrictions apply before ranking, reranking, and pagination in every search mode, including both two-tier phases, `search-all`, and the SQLite fallback. They use the stored archive immediately, including with existing search indexes; no reindex is required. With `--context`, matching tweets select their complete archived reply threads, so surrounding context may contain tweets that do not match the filters.
+
 **Search Modes:**
 
 | Mode | Best For | How It Works |

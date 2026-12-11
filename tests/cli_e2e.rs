@@ -1081,6 +1081,188 @@ fn hybrid_and_two_tier_pages_match_a_complete_ranking_in_both_lexical_engines() 
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn tweet_metadata_filters_scope_every_ranking_before_pagination() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    let fallback = dir.path().join("sqlite-only");
+    fs::create_dir_all(&fallback).unwrap();
+    let query = "facetneedle";
+    let tweets: Vec<_> = (0_u32..133)
+        .map(|number| {
+            let eligible = number >= 128;
+            xf::model::Tweet {
+                id: format!("tweet-{number:03}"),
+                created_at: chrono::DateTime::from_timestamp(1_700_000_000, number * 1_000)
+                    .unwrap(),
+                full_text: if eligible {
+                    format!("{query} {}", "filler ".repeat(200))
+                } else {
+                    format!("{query} rust")
+                },
+                source: None,
+                favorite_count: i64::from(number),
+                retweet_count: 50,
+                lang: Some(if eligible { "en" } else { "fr" }.into()),
+                in_reply_to_status_id: None,
+                in_reply_to_user_id: None,
+                in_reply_to_screen_name: None,
+                is_retweet: !eligible,
+                hashtags: vec![if eligible { "Rust" } else { "rustacean" }.into()],
+                user_mentions: Vec::new(),
+                urls: Vec::new(),
+                media: vec![xf::model::TweetMedia {
+                    id: format!("media-{number}"),
+                    media_type: if eligible { "photo" } else { "video" }.into(),
+                    url: "https://example.invalid/archived-media".into(),
+                    local_path: None,
+                    alt_text: None,
+                    video_variants: Vec::new(),
+                }],
+            }
+        })
+        .collect();
+    // A liked copy shares a matching tweet's ID, but must never enter its scope.
+    let like = xf::model::Like {
+        tweet_id: "tweet-128".into(),
+        full_text: Some(query.into()),
+        expanded_url: None,
+    };
+    let mut storage = Storage::open(&db).unwrap();
+    storage.store_tweets(&tweets).unwrap();
+    storage.store_likes(std::slice::from_ref(&like)).unwrap();
+    let engine = SearchEngine::open(&index).unwrap();
+    let mut writer = engine.writer(15_000_000).unwrap();
+    engine.index_tweets(&mut writer, &tweets).unwrap();
+    engine.index_likes(&mut writer, &[like]).unwrap();
+    engine.commit_for_storage(&mut writer, &storage).unwrap();
+    let embedder = HashEmbedder::default();
+    let vector = embedder.embed(query).unwrap();
+    for slot in ["default", "fast", "quality"] {
+        for tweet in &tweets {
+            storage
+                .store_embedding_with_model(&tweet.id, "tweet", &vector, None, slot)
+                .unwrap();
+        }
+        storage
+            .store_embedding_with_model("tweet-128", "like", &vector, None, slot)
+            .unwrap();
+        storage
+            .set_embedding_model(slot, embedder.model_name())
+            .unwrap();
+    }
+    for path in [&index, &fallback] {
+        xf::vector::write_primary_vector_index(path, &storage, "default").unwrap();
+        for (slot, filename) in [
+            ("fast", xf::vector::VECTOR_INDEX_FAST_FILENAME),
+            ("quality", xf::vector::VECTOR_INDEX_QUALITY_FILENAME),
+        ] {
+            xf::vector::write_vector_index_named(path, &storage, filename, Some(slot)).unwrap();
+        }
+    }
+    drop(writer);
+    drop(engine);
+    drop(storage);
+
+    for path in [&index, &fallback] {
+        for mode in ["lexical", "semantic", "hybrid", "two-tier"] {
+            for sort in ["relevance", "date", "date-desc", "engagement"] {
+                let run = |offset: usize, limit: usize, extra: &[&str]| {
+                    let output = xf_cmd_with_isolated_models(&db, path)
+                        .args([
+                            "search",
+                            query,
+                            "--mode",
+                            mode,
+                            "--format",
+                            "json",
+                            "--lang",
+                            "EN",
+                            "--hashtag",
+                            "#rUsT",
+                            "--media",
+                            "photo",
+                            "--no-retweets",
+                            "--no-daemon",
+                            "--sort",
+                            sort,
+                        ])
+                        .arg("--offset")
+                        .arg(offset.to_string())
+                        .arg("--limit")
+                        .arg(limit.to_string())
+                        .args(extra)
+                        .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "30000")
+                        .output()
+                        .unwrap();
+                    let rows = parse_search_results(&output);
+                    assert!(rows.iter().all(|row| {
+                        row.result_type == xf::model::SearchResultType::Tweet
+                            && (128..133).any(|n| row.id == format!("tweet-{n:03}"))
+                    }));
+                    rows.into_iter().map(|row| row.id).collect::<Vec<_>>()
+                };
+                let complete = run(0, 20, &[]);
+                assert_eq!(complete.len(), 5, "mode={mode}, sort={sort}, {path:?}");
+                let pages: Vec<_> = [0, 2, 4]
+                    .into_iter()
+                    .flat_map(|offset| run(offset, 2, &[]))
+                    .collect();
+                assert_eq!(pages, complete, "mode={mode}, sort={sort}, {path:?}");
+                assert!(run(5, 2, &[]).is_empty());
+                if sort == "relevance" {
+                    assert_eq!(
+                        run(
+                            0,
+                            2,
+                            &[
+                                "--rerank",
+                                "--reranker",
+                                "hash-reranker",
+                                "--rerank-top",
+                                "5",
+                            ]
+                        )
+                        .len(),
+                        2
+                    );
+                }
+            }
+        }
+    }
+    for flags in [
+        &["--lang", "en", "--types", "like"][..],
+        &["--hashtag", "rust", "--types", "tweet,dm"][..],
+        &["--media", "photo", "--sender", "someone"][..],
+        &["--no-retweets", "--retweets-only"][..],
+    ] {
+        xf_cmd_with_isolated_models(&db, &index)
+            .args(["search", query, "--mode", "lexical"])
+            .args(flags)
+            .assert()
+            .failure();
+    }
+    // An empty metadata scope needs no model files, even for semantic search.
+    let output = xf_cmd_with_isolated_models(&db, &index)
+        .args([
+            "search",
+            query,
+            "--mode",
+            "semantic",
+            "--lang",
+            "zz",
+            "--model",
+            "not-an-installed-model",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(parse_search_results(&output).is_empty());
+}
+
+#[test]
 fn zero_quality_budget_does_not_change_the_ranking_at_an_empty_page() {
     let (_archive, archive_path) = create_test_archive(Some(SAMPLE_TWEETS), None, None, None, None);
     let dir = TempDir::new().unwrap();

@@ -51,6 +51,7 @@ pub mod stats_dashboard;
 pub mod storage;
 pub mod theme;
 pub mod tweet_card;
+pub mod tweet_filters;
 pub mod vector;
 
 pub use cli::*;
