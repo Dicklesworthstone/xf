@@ -511,6 +511,13 @@ When an existing database is paired with a missing or empty search index, `xf`
 restores every retained searchable record. `--only` and `--skip` still apply to
 the incoming archive records; previously indexed types remain searchable.
 
+Repeat imports compare tweets, likes, DMs, Grok messages, and bookmarks after
+resolving missing fields and Note bodies. Only new or revised records go back
+through the keyword index. The progress display counts those changes, while
+the completion report counts the entire retained archive. If nothing searchable
+changed, an up-to-date keyword index keeps its generation and existing readers
+can continue using it. Use `--force` for a complete replacement.
+
 `--skip` always excludes types from the incoming selection, even when combined
 with `--only`. For example, `--only all --skip dm,grok` imports all other types.
 Either CLI selection flag overrides `indexing.skip_types` defaults. Without
@@ -1897,7 +1904,7 @@ xf stats --format json | jq '.embeddings'
 - **Real-time sync**: xf works on static archive exports, not live data
 - **Media search**: Can't search image/video content (only text metadata)
 - **True synonyms (hash mode)**: Hash embedder finds related words, not true synonyms ("car" won't find "automobile" unless they co-occur in your tweets). Use `xf index --semantic` to enable ML embeddings.
-- **Incremental updates**: Re-indexing processes the entire archive (fast enough that it rarely matters)
+- **Archive scans**: Incremental indexing still reads and validates the selected input files. X exports do not supply a reliable list of changed records.
 
 ### Known Limitations of the Hash Embedder
 

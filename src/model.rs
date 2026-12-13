@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 /// A tweet from the archive
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tweet {
     pub id: String,
     pub created_at: DateTime<Utc>,
@@ -245,7 +245,7 @@ pub(crate) struct NoteTweet {
 }
 
 /// A user mention in a tweet
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserMention {
     pub id: String,
     pub screen_name: String,
@@ -256,7 +256,7 @@ pub struct UserMention {
 }
 
 /// A URL in a tweet
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TweetUrl {
     pub url: String,
     pub expanded_url: Option<String>,
@@ -264,7 +264,7 @@ pub struct TweetUrl {
 }
 
 /// Media attached to a tweet
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TweetMedia {
     pub id: String,
     pub media_type: String,
@@ -279,7 +279,7 @@ pub struct TweetMedia {
 }
 
 /// An archived playback URL. HLS playlists and some animated GIFs omit the bitrate.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoVariant {
     pub url: String,
     pub content_type: String,
@@ -299,7 +299,7 @@ impl TweetMedia {
 }
 
 /// A liked tweet
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Like {
     pub tweet_id: String,
     pub full_text: Option<String>,
@@ -307,7 +307,7 @@ pub struct Like {
 }
 
 /// A bookmarked tweet
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bookmark {
     pub tweet_id: String,
     /// Full text from cross-referencing with tweets.js, if available
@@ -359,7 +359,7 @@ pub struct DmConversationSummary {
 }
 
 /// A direct message
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectMessage {
     pub id: String,
     pub conversation_id: String,
@@ -463,7 +463,7 @@ pub struct Profile {
 }
 
 /// Grok chat message
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrokMessage {
     pub chat_id: String,
     pub message: String,

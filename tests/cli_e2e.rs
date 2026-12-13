@@ -4417,6 +4417,8 @@ fn test_doctor_fix_rebuilds_same_size_stale_vector_generation() {
 #[test]
 fn test_issue_14_reindex_idempotent_and_doctor_clean() {
     let (archive_temp, _output_dir, db_path, index_path) = create_indexed_archive();
+    let generation = Storage::open(&db_path).unwrap().lexical_generation().unwrap();
+    let committed = fs::read(index_path.join("meta.json")).unwrap();
     let archive_str = archive_temp.path().to_str().unwrap();
     let db_str = db_path.to_str().unwrap();
     let idx_str = index_path.to_str().unwrap();
@@ -4440,6 +4442,8 @@ fn test_issue_14_reindex_idempotent_and_doctor_clean() {
             "Re-index pass {pass} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        assert_eq!(Storage::open(&db_path).unwrap().lexical_generation().unwrap(), generation);
+        assert_eq!(fs::read(index_path.join("meta.json")).unwrap(), committed);
     }
 
     // Verify Tantivy doc count equals SQLite indexable doc count (3 tweets + 2 likes = 5).

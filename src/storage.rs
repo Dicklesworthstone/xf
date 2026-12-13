@@ -1980,13 +1980,28 @@ impl Storage {
         for (index, tweet) in &mut recovered {
             std::mem::swap(&mut archive.tweets[*index], tweet);
         }
-        let result = Self::write_tweet_archive(tx, archive);
+        let result = Self::write_tweet_archive(tx, archive, None);
         if result.is_err() {
             for (index, original) in recovered {
                 archive.tweets[index] = original;
             }
         }
         result
+    }
+
+    /// Merge a parsed archive and return just the rows to replace in Tantivy.
+    /// Reconcile Note evidence even when every incoming status looks identical:
+    /// an orphan or a competing preview can change a previously stored status.
+    pub fn store_changed_tweet_archive(&mut self, mut archive: TweetArchive) -> Result<Vec<Tweet>> {
+        let tx = self.conn.savepoint()?;
+        for (index, tweet) in Self::recover_archived_tweet_metadata(&tx, &archive)? {
+            archive.tweets[index] = tweet;
+        }
+        let mut changed = Vec::with_capacity(archive.tweets.len());
+        Self::write_tweet_archive(tx, &mut archive, Some(&mut changed))?;
+        let mut changed = changed.into_iter();
+        archive.tweets.retain(|_| changed.next().expect("one flag per status"));
+        Ok(archive.tweets)
     }
 
     fn recover_archived_tweet_metadata(
@@ -2025,6 +2040,9 @@ impl Storage {
             while let Some(row) = rows.next()? {
                 let other = Tweet::read(row)?;
                 let index = positions[other.id.as_str()];
+                if archive.tweets[index] == other {
+                    continue;
+                }
                 let existing_preview: Option<String> = row.get(15)?;
                 let preview = archive.original_previews.get(&index).map(String::as_str);
                 let mut enriched = archive.tweets[index].clone();
@@ -2039,6 +2057,7 @@ impl Storage {
     fn write_tweet_archive(
         tx: rusqlite::Savepoint<'_>,
         archive: &mut TweetArchive,
+        mut changed: Option<&mut Vec<bool>>,
     ) -> Result<usize> {
         let mut restored = Self::stored_note_bodies(&tx, archive)?;
         let plan = notes::reconcile(&tx, archive)?;
@@ -2053,11 +2072,22 @@ impl Storage {
             }
         }
         let mut confirmed: Vec<_> = confirmed.into_iter().collect();
-        let count = Self::store_tweet_rows(&tx, &archive.tweets, &confirmed, &restored)?;
+        // The incremental path owns its snapshot. Compare and publish the
+        // reconciled body. Borrowed callers need the original on rollback.
+        if changed.is_some() {
+            for (index, (body, _)) in restored.drain() {
+                archive.tweets[index].full_text = body;
+            }
+        }
+        let count = Self::store_tweet_rows(
+            &tx, &archive.tweets, &confirmed, &restored, changed.as_deref_mut(),
+        )?;
         let extra = if plan.retained.is_empty() {
             0
         } else {
-            Self::store_tweet_rows(&tx, &plan.retained, &plan.retained_notes, &HashMap::new())?
+            Self::store_tweet_rows(
+                &tx, &plan.retained, &plan.retained_notes, &HashMap::new(), changed,
+            )?
         };
         {
             // An explicitly supplied complete status can have exactly the same
@@ -2078,7 +2108,8 @@ impl Storage {
             }
             let mut insert = tx.prepare(
                 "INSERT INTO archive_note_sources (tweet_id, preview) VALUES (?1, ?2)
-                 ON CONFLICT(tweet_id) DO UPDATE SET preview = excluded.preview",
+                 ON CONFLICT(tweet_id) DO UPDATE SET preview = excluded.preview
+                 WHERE archive_note_sources.preview IS NOT excluded.preview",
             )?;
             for (id, preview) in &plan.sources {
                 insert.execute(params![id, preview])?;
@@ -2108,7 +2139,7 @@ impl Storage {
     /// Returns an error if any tweet insert fails.
     pub fn store_tweets(&mut self, tweets: &[Tweet]) -> Result<usize> {
         let tx = self.conn.savepoint()?;
-        let count = Self::store_tweet_rows(&tx, tweets, &[], &HashMap::new())?;
+        let count = Self::store_tweet_rows(&tx, tweets, &[], &HashMap::new(), None)?;
         tx.commit()?;
         Ok(count)
     }
@@ -2118,25 +2149,14 @@ impl Storage {
         tweets: &[Tweet],
         confirmed_notes: &[usize],
         restored: &HashMap<usize, (String, bool)>,
+        mut changes: Option<&mut Vec<bool>>,
     ) -> Result<usize> {
         let mut count = 0;
         let mut invalidated_slots = HashSet::new();
         let mut inputs_changed = false;
 
         {
-            // FTS5 doesn't support INSERT OR REPLACE, so we must delete first to avoid duplicates.
-            // Batch delete for performance: one DELETE with IN clause instead of N individual DELETEs.
-            if !tweets.is_empty() {
-                for chunk in tweets.chunks(SQLITE_BATCH_SIZE) {
-                    let placeholders: String =
-                        chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-                    let delete_sql =
-                        format!("DELETE FROM fts_tweets WHERE tweet_id IN ({placeholders})");
-                    let mut delete_stmt = tx.prepare_cached(&delete_sql)?;
-                    delete_stmt.execute(rusqlite::params_from_iter(chunk.iter().map(|t| &t.id)))?;
-                }
-            }
-
+            let mut replace = Vec::new();
             let mut stmt = tx.prepare(
                 r"
                 INSERT INTO tweets
@@ -2156,8 +2176,12 @@ impl Storage {
             )?;
             let mut fts_stmt =
                 tx.prepare("INSERT INTO fts_tweets (tweet_id, full_text) VALUES (?, ?)")?;
-            let mut previous =
-                tx.prepare("SELECT full_text, media_json, urls_json FROM tweets WHERE id = ?")?;
+            let mut previous = tx.prepare(
+                "SELECT id, created_at, full_text, source, favorite_count, retweet_count, lang,
+                        in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
+                        is_retweet, hashtags_json, mentions_json, urls_json, media_json
+                 FROM tweets WHERE id = ?",
+            )?;
             let mut invalidate = tx.prepare(
                 "DELETE FROM embeddings WHERE doc_id = ?1 AND doc_type = 'tweet'
                  RETURNING model_id",
@@ -2167,14 +2191,21 @@ impl Storage {
                 let body = restored
                     .get(&index)
                     .map_or(tweet.full_text.as_str(), |(body, _)| body.as_str());
+                let old = previous.query_row([&tweet.id], Tweet::read).optional()?;
+                if let Some(flags) = changes.as_deref_mut() {
+                    let same = old.as_ref() == Some(tweet);
+                    flags.push(!same);
+                    if same {
+                        if body.is_empty() && tweet.searchable_text().is_empty() {
+                            Self::invalidate_changed_embeddings(
+                                &mut invalidate, [&tweet.id], &mut invalidated_slots,
+                            )?;
+                        }
+                        continue;
+                    }
+                }
                 let text = tweet_searchable_text(body, &tweet.media, &tweet.urls);
-                let old: Option<(String, Option<String>, Option<String>)> = previous
-                    .query_row([&tweet.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-                    .optional()?;
-                let old_text = old.map(|(body, media, urls)| {
-                    stored_tweet_searchable_text(body, media.as_deref(), urls.as_deref())
-                });
-                let unchanged = old_text.as_deref() == Some(text.as_ref());
+                let unchanged = old.as_ref().is_some_and(|saved| saved.searchable_text() == text);
                 inputs_changed |= !unchanged;
                 if !unchanged || text.is_empty() {
                     Self::invalidate_changed_embeddings(
@@ -2200,8 +2231,14 @@ impl Storage {
                     serde_json::to_string(&tweet.urls)?,
                     serde_json::to_string(&tweet.media)?,
                 ])?;
-                fts_stmt.execute(params![&tweet.id, text.as_ref()])?;
+                if !unchanged || changes.is_none() {
+                    replace.push((tweet.id.as_str(), text));
+                }
                 count += 1;
+            }
+            Self::remove_fts_rows(tx, "fts_tweets", replace.iter().map(|(id, _)| *id))?;
+            for (id, text) in replace {
+                fts_stmt.execute(params![id, text.as_ref()])?;
             }
         }
 
@@ -2221,13 +2258,53 @@ impl Storage {
         Ok(count)
     }
 
+    // FTS5 has no upsert. Delete exactly the changed IDs in bounded batches,
+    // using the archived ID rather than assuming FTS rowids mirror SQLite.
+    fn remove_fts_rows<'a>(
+        tx: &Connection,
+        table: &'static str,
+        ids: impl Iterator<Item = &'a str>,
+    ) -> Result<()> {
+        let ids: Vec<_> = ids.collect();
+        if !ids.is_empty() {
+            let mut delete = tx.prepare_cached(&format!(
+                "DELETE FROM {table} WHERE tweet_id IN (SELECT value FROM json_each(?))"
+            ))?;
+            for page in ids.chunks(SQLITE_BATCH_SIZE) {
+                delete.execute([serde_json::to_string(page)?])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_saved_text(tx: &Connection, table: &'static str, ids: &[&str]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let fts = match table {
+            "likes" => "fts_likes",
+            "bookmarks" => "fts_bookmarks",
+            _ => unreachable!("only likes and bookmarks share this schema"),
+        };
+        Self::remove_fts_rows(tx, fts, ids.iter().copied())?;
+        let mut insert = tx.prepare_cached(&format!(
+            "INSERT INTO {fts} (tweet_id, full_text)
+             SELECT tweet_id, full_text FROM {table}
+             WHERE tweet_id IN (SELECT value FROM json_each(?)) AND full_text != ''"
+        ))?;
+        for page in ids.chunks(SQLITE_BATCH_SIZE) {
+            insert.execute([serde_json::to_string(page)?])?;
+        }
+        Ok(())
+    }
+
     /// Replace likes in a transaction, including explicitly missing or empty fields.
     ///
     /// # Errors
     ///
     /// Returns an error if any like insert fails.
     pub fn store_likes(&mut self, likes: &[Like]) -> Result<usize> {
-        self.store_like_records(likes, false, |_, _| {})
+        self.store_like_records(likes, false, None, |_, _| {})
     }
 
     /// Merge archived likes, retaining known text and URLs omitted by a later export.
@@ -2235,8 +2312,25 @@ impl Storage {
     /// to the caller only after the write succeeds, so lexical indexing uses the
     /// same content as SQLite and embedding invalidation.
     pub fn store_like_archive(&mut self, likes: &mut [Like]) -> Result<usize> {
+        self.merge_like_archive(likes, None)
+    }
+
+    /// Retain only new or revised likes after merging omitted text and URLs.
+    pub fn store_changed_like_archive(&mut self, likes: &mut Vec<Like>) -> Result<usize> {
+        let mut flags = Vec::with_capacity(likes.len());
+        let count = self.merge_like_archive(likes, Some(&mut flags))?;
+        let mut flags = flags.into_iter();
+        likes.retain(|_| flags.next().expect("one flag per like"));
+        Ok(count)
+    }
+
+    fn merge_like_archive(
+        &mut self,
+        likes: &mut [Like],
+        changes: Option<&mut Vec<bool>>,
+    ) -> Result<usize> {
         let mut recovered = Vec::new();
-        let count = self.store_like_records(likes, true, |index, like| {
+        let count = self.store_like_records(likes, true, changes, |index, like| {
             recovered.push((index, like));
         })?;
         for (index, like) in recovered {
@@ -2249,6 +2343,7 @@ impl Storage {
         &mut self,
         likes: &[Like],
         preserve_archive_fields: bool,
+        mut changes: Option<&mut Vec<bool>>,
         mut on_recovered: impl FnMut(usize, Like),
     ) -> Result<usize> {
         let tx = self.conn.savepoint()?;
@@ -2257,71 +2352,47 @@ impl Storage {
         let mut invalidated_slots = HashSet::new();
 
         {
-            // FTS5 batch delete for all likes to avoid stale rows when text is removed.
-            let like_ids: Vec<_> = likes.iter().map(|l| l.tweet_id.as_str()).collect();
-            if !like_ids.is_empty() {
-                for chunk in like_ids.chunks(SQLITE_BATCH_SIZE) {
-                    let placeholders: String =
-                        chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-                    let delete_sql =
-                        format!("DELETE FROM fts_likes WHERE tweet_id IN ({placeholders})");
-                    let mut delete_stmt = tx.prepare_cached(&delete_sql)?;
-                    delete_stmt.execute(rusqlite::params_from_iter(chunk.iter()))?;
-                }
-            }
+            let mut replace = Vec::new();
 
             let mut stmt = tx.prepare(
                 "INSERT INTO likes (tweet_id, full_text, expanded_url) VALUES (?, ?, ?)
                  ON CONFLICT(tweet_id) DO UPDATE SET full_text = excluded.full_text,
                      expanded_url = excluded.expanded_url",
             )?;
-            let mut fts_stmt =
-                tx.prepare("INSERT INTO fts_likes (tweet_id, full_text) VALUES (?, ?)")?;
-            let mut changed_text = tx.prepare(
-                "SELECT coalesce((SELECT full_text FROM likes WHERE tweet_id = ?1), '')
-                        != coalesce(?2, '')",
+            let mut previous_stmt = tx.prepare(
+                "SELECT tweet_id, full_text, expanded_url FROM likes WHERE tweet_id = ?",
             )?;
-            let mut previous_stmt = preserve_archive_fields
-                .then(|| {
-                    tx.prepare(
-                        "SELECT tweet_id, full_text, expanded_url FROM likes WHERE tweet_id = ?",
-                    )
-                })
-                .transpose()?;
             let mut invalidate = tx.prepare(
                 "DELETE FROM embeddings WHERE doc_id = ?1 AND doc_type = 'like' RETURNING model_id",
             )?;
 
             for (index, incoming) in likes.iter().enumerate() {
-                let recovered = if let Some(previous_stmt) = &mut previous_stmt
-                    && (incoming.full_text.as_deref().is_none_or(str::is_empty)
-                        || incoming.expanded_url.as_deref().is_none_or(str::is_empty))
+                let previous = previous_stmt.query_row([&incoming.tweet_id], Like::read).optional()?;
+                let recovered = if preserve_archive_fields
+                    && let Some(saved) = previous.as_ref()
+                    && saved != incoming
                 {
-                    previous_stmt
-                        .query_row([&incoming.tweet_id], Like::read)
-                        .optional()?
-                        .and_then(|previous| {
-                            let mut like = incoming.clone();
-                            let mut changed = false;
-                            for (field, stored) in [
-                                (&mut like.full_text, previous.full_text),
-                                (&mut like.expanded_url, previous.expanded_url),
-                            ] {
-                                if field.as_deref().is_none_or(str::is_empty)
-                                    && stored.as_deref().is_some_and(|value| !value.is_empty())
-                                {
-                                    *field = stored;
-                                    changed = true;
-                                }
-                            }
-                            changed.then_some(like)
-                        })
+                    let mut like = incoming.clone();
+                    let mut recovered = false;
+                    for (field, stored) in [
+                        (&mut like.full_text, &saved.full_text),
+                        (&mut like.expanded_url, &saved.expanded_url),
+                    ] {
+                        if field.as_deref().is_none_or(str::is_empty)
+                            && stored.as_deref().is_some_and(|value| !value.is_empty())
+                        {
+                            field.clone_from(stored);
+                            recovered = true;
+                        }
+                    }
+                    recovered.then_some(like)
                 } else {
                     None
                 };
                 let like = recovered.as_ref().unwrap_or(incoming);
                 let text = like.full_text.as_deref().unwrap_or_default();
-                let changed: bool = changed_text.query_row(params![like.tweet_id, text], |r| r.get(0))?;
+                let changed = previous.as_ref().and_then(|old| old.full_text.as_deref())
+                    .unwrap_or_default() != text;
                 inputs_changed |= changed;
                 if changed || text.is_empty() {
                     Self::invalidate_changed_embeddings(
@@ -2330,17 +2401,23 @@ impl Storage {
                         &mut invalidated_slots,
                     )?;
                 }
-                stmt.execute(params![like.tweet_id, like.full_text, like.expanded_url])?;
-                if let Some(text) = &like.full_text {
-                    if !text.is_empty() {
-                        fts_stmt.execute(params![&like.tweet_id, text])?;
+                if let Some(flags) = changes.as_deref_mut() {
+                    let same = previous.as_ref() == Some(like);
+                    flags.push(!same);
+                    if same {
+                        continue;
                     }
+                }
+                stmt.execute(params![like.tweet_id, like.full_text, like.expanded_url])?;
+                if changed || changes.is_none() {
+                    replace.push(incoming.tweet_id.as_str());
                 }
                 if let Some(like) = recovered {
                     on_recovered(index, like);
                 }
                 count += 1;
             }
+            Self::refresh_saved_text(&tx, "likes", &replace)?;
         }
 
         Self::invalidate_embedding_slots(&tx, &invalidated_slots)?;
@@ -2356,7 +2433,7 @@ impl Storage {
     ///
     /// Returns an error if any conversation or message insert fails.
     pub fn store_dm_conversations(&mut self, conversations: &[DmConversation]) -> Result<usize> {
-        self.store_dm_records(conversations, None, false, |_, _, _| {})
+        self.store_dm_records(conversations, None, None, |_, _, _| {})
     }
 
     /// Store messages and group lifecycle metadata from the same archive snapshot.
@@ -2364,18 +2441,41 @@ impl Storage {
         self.store_dm_records(
             &archive.conversations,
             Some(&archive.groups),
-            true,
+            None,
             |_, _, _| {},
         )
     }
 
     /// Store the archive and return recovered bodies and metadata to the indexer.
     pub fn store_dm_archive_for_index(&mut self, archive: &mut DmArchive) -> Result<usize> {
+        self.merge_dm_archive(archive, None)
+    }
+
+    /// Merge parsed conversations, retaining only new or revised messages for
+    /// the lexical writer. Group events still update participant scopes even
+    /// when every message is unchanged. Leave the input intact on failure.
+    pub fn store_changed_dm_archive(&mut self, archive: &mut DmArchive) -> Result<usize> {
+        let mut changed = Vec::new();
+        let count = self.merge_dm_archive(archive, Some(&mut changed))?;
+        let mut changed = changed.into_iter();
+        archive.conversations.retain_mut(|room| {
+            room.messages
+                .retain(|_| changed.next().expect("one flag per DM"));
+            !room.messages.is_empty()
+        });
+        Ok(count)
+    }
+
+    fn merge_dm_archive(
+        &mut self,
+        archive: &mut DmArchive,
+        changed: Option<&mut Vec<bool>>,
+    ) -> Result<usize> {
         let mut recovered = Vec::new();
         let count = self.store_dm_records(
             &archive.conversations,
             Some(&archive.groups),
-            true,
+            changed,
             |room, index, message| recovered.push((room, index, message)),
         )?;
         for (room, index, message) in recovered {
@@ -2388,7 +2488,7 @@ impl Storage {
         &mut self,
         conversations: &[DmConversation],
         groups: Option<&std::collections::BTreeMap<String, DmGroupDetails>>,
-        preserve_archive_body: bool,
+        mut changed_rows: Option<&mut Vec<bool>>,
         mut on_recovered: impl FnMut(usize, usize, DirectMessage),
     ) -> Result<usize> {
         let tx = self.conn.savepoint()?;
@@ -2398,10 +2498,7 @@ impl Storage {
         let mut invalidated_slots = HashSet::new();
 
         {
-            let mut affected_conversations: HashSet<String> = conversations
-                .iter()
-                .map(|conv| conv.conversation_id.clone())
-                .collect();
+            let mut affected_conversations = HashSet::new();
 
             let mut conv_stmt = tx.prepare(
                 r"
@@ -2456,37 +2553,57 @@ impl Storage {
 
             for (room, conv) in conversations.iter().enumerate() {
                 // Ensure the parent exists before inserting messages without replacing it.
-                metadata_changed |= conv_stmt.execute(params![conv.conversation_id])? != 0;
+                let created = conv_stmt.execute(params![conv.conversation_id])? != 0;
+                metadata_changed |= created;
+                let before = message_count;
 
                 for (index, incoming) in conv.messages.iter().enumerate() {
                     let previous = previous_stmt
                         .query_row([&incoming.id], DirectMessage::read)
                         .optional()?;
-                    let previous_text = previous
-                        .as_ref()
-                        .map(|message| message.searchable_text().into_owned())
-                        .unwrap_or_default();
-                    let recovered = previous.and_then(|previous| {
+                    let recovered = previous.as_ref().and_then(|previous| {
                         // Room moves must refresh both summaries and cannot carry
                         // the old room's private metadata into the destination.
                         if previous.conversation_id != conv.conversation_id {
-                            affected_conversations.insert(previous.conversation_id);
+                            affected_conversations.insert(previous.conversation_id.clone());
                             return None;
                         }
                         // Raw record replacement can explicitly clear a body;
                         // only archive imports recover text from a sparse copy.
-                        if !preserve_archive_body && previous.text != incoming.text {
+                        if previous == incoming
+                            || (groups.is_none() && previous.text != incoming.text)
+                        {
                             return None;
                         }
                         let mut candidate = incoming.clone();
                         candidate.conversation_id.clone_from(&conv.conversation_id);
                         candidate
-                            .merge_archived_record(previous)
+                            .merge_archived_record(previous.clone())
                             .then_some(candidate)
                     });
                     let msg = recovered.as_ref().unwrap_or(incoming);
+                    if let Some(rows) = changed_rows.as_deref_mut() {
+                        let same = previous.as_ref() == Some(msg)
+                            && msg.conversation_id == conv.conversation_id;
+                        rows.push(!same);
+                        if same {
+                            // An empty record must never retain a stale vector.
+                            if msg.text.is_empty() && msg.searchable_text().is_empty() {
+                                Self::invalidate_changed_embeddings(
+                                    &mut invalidate,
+                                    [&msg.id],
+                                    &mut invalidated_slots,
+                                )?;
+                            }
+                            continue;
+                        }
+                    }
                     let text = msg.searchable_text();
-                    let changed = previous_text.as_str() != text.as_ref();
+                    let changed = previous
+                        .as_ref()
+                        .map(DirectMessage::searchable_text)
+                        .unwrap_or_default()
+                        != text;
                     inputs_changed |= changed;
                     if changed || text.is_empty() {
                         Self::invalidate_changed_embeddings(
@@ -2510,6 +2627,9 @@ impl Storage {
                         on_recovered(room, index, message);
                     }
                     message_count += 1;
+                }
+                if created || before != message_count || changed_rows.is_none() {
+                    affected_conversations.insert(conv.conversation_id.clone());
                 }
             }
 
@@ -2683,15 +2803,33 @@ impl Storage {
     ///
     /// Returns an error if any Grok message insert fails.
     pub fn store_grok_messages(&mut self, messages: &[GrokMessage]) -> Result<usize> {
-        self.store_grok_records(messages, false, |_, _| {})
+        self.store_grok_records(messages, false, None, |_, _| {})
     }
 
     /// Merge archived Grok messages, retaining bodies and modes absent in sparse copies.
     /// Return recovered rows only after the write succeeds so SQLite, Tantivy, and
     /// embedding invalidation all observe the same effective content.
     pub fn store_grok_archive(&mut self, messages: &mut [GrokMessage]) -> Result<usize> {
+        self.merge_grok_archive(messages, None)
+    }
+
+    /// Merge parsed Grok messages and retain only new or revised rows for the
+    /// lexical writer. Sparse copies are compared after recovering the body and mode.
+    pub fn store_changed_grok_archive(&mut self, messages: &mut Vec<GrokMessage>) -> Result<usize> {
+        let mut changed = Vec::with_capacity(messages.len());
+        let count = self.merge_grok_archive(messages, Some(&mut changed))?;
+        let mut changed = changed.into_iter();
+        messages.retain(|_| changed.next().expect("one flag per Grok message"));
+        Ok(count)
+    }
+
+    fn merge_grok_archive(
+        &mut self,
+        messages: &mut [GrokMessage],
+        changed: Option<&mut Vec<bool>>,
+    ) -> Result<usize> {
         let mut recovered = Vec::new();
-        let count = self.store_grok_records(messages, true, |index, message| {
+        let count = self.store_grok_records(messages, true, changed, |index, message| {
             recovered.push((index, message));
         })?;
         for (index, message) in recovered {
@@ -2704,6 +2842,7 @@ impl Storage {
         &mut self,
         messages: &[GrokMessage],
         preserve_archive_fields: bool,
+        mut changed_rows: Option<&mut Vec<bool>>,
         mut on_recovered: impl FnMut(usize, GrokMessage),
     ) -> Result<usize> {
         let tx = self.conn.savepoint()?;
@@ -2727,54 +2866,51 @@ impl Storage {
             let mut remove_fts = tx.prepare("DELETE FROM fts_grok WHERE fts_grok MATCH ?")?;
             let mut fts_stmt =
                 tx.prepare("INSERT INTO fts_grok (grok_id, message) VALUES (?, ?)")?;
-            let mut changed_text = tx.prepare(
-                "SELECT coalesce((SELECT message FROM grok_messages
-                     WHERE chat_id = ?1 AND created_at = ?2 AND sender = ?3), '') != ?4",
+            let mut previous_stmt = tx.prepare(
+                "SELECT chat_id, message, sender, created_at, grok_mode FROM grok_messages
+                 WHERE chat_id = ?1 AND created_at = ?2 AND sender = ?3",
             )?;
-            let mut previous_stmt = preserve_archive_fields
-                .then(|| {
-                    tx.prepare(
-                        "SELECT chat_id, message, sender, created_at, grok_mode FROM grok_messages
-                         WHERE chat_id = ?1 AND created_at = ?2 AND sender = ?3",
-                    )
-                })
-                .transpose()?;
             let mut invalidate = tx.prepare(
                 "DELETE FROM embeddings WHERE doc_id = ?1 AND doc_type = 'grok' RETURNING model_id",
             )?;
 
             for (index, incoming) in messages.iter().enumerate() {
                 let created_at = incoming.created_at.to_rfc3339();
-                let recovered = if let Some(previous_stmt) = &mut previous_stmt
+                let previous = previous_stmt
+                    .query_row(
+                        params![incoming.chat_id, created_at, incoming.sender],
+                        GrokMessage::read,
+                    )
+                    .optional()?;
+                let recovered = if preserve_archive_fields
+                    && let Some(saved) = previous.as_ref()
+                    && saved != incoming
                     && (incoming.message.is_empty()
                         || incoming.grok_mode.as_deref().is_none_or(str::is_empty))
                 {
-                    previous_stmt
-                        .query_row(
-                            params![incoming.chat_id, created_at, incoming.sender],
-                            GrokMessage::read,
-                        )
-                        .optional()?
-                        .and_then(|previous| {
-                            let mut message = incoming.clone();
-                            message.merge_archived_record(previous).then_some(message)
-                        })
+                    let mut message = incoming.clone();
+                    message.merge_archived_record(saved.clone()).then_some(message)
                 } else {
                     None
                 };
                 let msg = recovered.as_ref().unwrap_or(incoming);
-                let doc_id = msg.search_document_id();
-                let changed: bool = changed_text.query_row(
-                    params![msg.chat_id, created_at, msg.sender, msg.message],
-                    |row| row.get(0),
-                )?;
+                let changed =
+                    previous.as_ref().map_or("", |old| old.message.as_str()) != msg.message;
                 inputs_changed |= changed;
                 if changed || msg.message.is_empty() {
+                    let doc_id = msg.search_document_id();
                     Self::invalidate_changed_embeddings(
                         &mut invalidate,
                         [&doc_id],
                         &mut invalidated_slots,
                     )?;
+                }
+                if let Some(rows) = changed_rows.as_deref_mut() {
+                    let same = previous.as_ref() == Some(msg);
+                    rows.push(!same);
+                    if same {
+                        continue;
+                    }
                 }
                 let grok_id: i64 = stmt.query_row(
                     params![
@@ -2808,34 +2944,37 @@ impl Storage {
     ///
     /// Returns an error if any bookmark insert fails.
     pub fn store_bookmarks(&mut self, bookmarks: &[Bookmark]) -> Result<usize> {
+        self.store_bookmark_rows(bookmarks, None)
+    }
+
+    /// Store hydrated bookmarks and retain only changed rows for indexing.
+    pub fn store_changed_bookmarks(&mut self, bookmarks: &mut Vec<Bookmark>) -> Result<usize> {
+        let mut flags = Vec::with_capacity(bookmarks.len());
+        let count = self.store_bookmark_rows(bookmarks, Some(&mut flags))?;
+        let mut flags = flags.into_iter();
+        bookmarks.retain(|_| flags.next().expect("one flag per bookmark"));
+        Ok(count)
+    }
+
+    fn store_bookmark_rows(
+        &mut self,
+        bookmarks: &[Bookmark],
+        mut changes: Option<&mut Vec<bool>>,
+    ) -> Result<usize> {
         let tx = self.conn.savepoint()?;
         let mut count = 0;
         let mut inputs_changed = false;
         let mut invalidated_slots = HashSet::new();
 
         {
-            // FTS5 batch delete for all bookmarks to avoid stale rows.
-            let bm_ids: Vec<_> = bookmarks.iter().map(|b| b.tweet_id.as_str()).collect();
-            if !bm_ids.is_empty() {
-                for chunk in bm_ids.chunks(SQLITE_BATCH_SIZE) {
-                    let placeholders: String =
-                        chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-                    let delete_sql =
-                        format!("DELETE FROM fts_bookmarks WHERE tweet_id IN ({placeholders})");
-                    let mut delete_stmt = tx.prepare_cached(&delete_sql)?;
-                    delete_stmt.execute(rusqlite::params_from_iter(chunk.iter()))?;
-                }
-            }
+            let mut replace = Vec::new();
 
             let mut stmt = tx.prepare(
                 "INSERT INTO bookmarks (tweet_id, full_text) VALUES (?, ?)
                  ON CONFLICT(tweet_id) DO UPDATE SET full_text = excluded.full_text",
             )?;
-            let mut fts_stmt =
-                tx.prepare("INSERT INTO fts_bookmarks (tweet_id, full_text) VALUES (?, ?)")?;
-            let mut changed_text = tx.prepare(
-                "SELECT coalesce((SELECT full_text FROM bookmarks WHERE tweet_id = ?1), '')
-                        != coalesce(?2, '')",
+            let mut previous_stmt = tx.prepare(
+                "SELECT tweet_id, full_text FROM bookmarks WHERE tweet_id = ?",
             )?;
             let mut invalidate = tx.prepare(
                 "DELETE FROM embeddings WHERE doc_id = 'bm_' || ?1 AND doc_type = 'bookmark' RETURNING model_id",
@@ -2843,7 +2982,9 @@ impl Storage {
 
             for bookmark in bookmarks {
                 let text = bookmark.full_text.as_deref().unwrap_or_default();
-                let changed: bool = changed_text.query_row(params![bookmark.tweet_id, text], |r| r.get(0))?;
+                let previous = previous_stmt.query_row([&bookmark.tweet_id], Bookmark::read).optional()?;
+                let changed = previous.as_ref().and_then(|old| old.full_text.as_deref())
+                    .unwrap_or_default() != text;
                 inputs_changed |= changed;
                 if changed || text.is_empty() {
                     Self::invalidate_changed_embeddings(
@@ -2852,14 +2993,20 @@ impl Storage {
                         &mut invalidated_slots,
                     )?;
                 }
-                stmt.execute(params![bookmark.tweet_id, bookmark.full_text])?;
-                if let Some(text) = &bookmark.full_text {
-                    if !text.is_empty() {
-                        fts_stmt.execute(params![&bookmark.tweet_id, text])?;
+                if let Some(flags) = changes.as_deref_mut() {
+                    let same = previous.as_ref() == Some(bookmark);
+                    flags.push(!same);
+                    if same {
+                        continue;
                     }
+                }
+                stmt.execute(params![bookmark.tweet_id, bookmark.full_text])?;
+                if changed || changes.is_none() {
+                    replace.push(bookmark.tweet_id.as_str());
                 }
                 count += 1;
             }
+            Self::refresh_saved_text(&tx, "bookmarks", &replace)?;
         }
 
         Self::invalidate_embedding_slots(&tx, &invalidated_slots)?;
@@ -6972,6 +7119,64 @@ mod tests {
 
         let results = storage.search_likes("rust", 10).unwrap();
         assert_eq!(results.len(), 0);
+    }
+
+    #[test]
+    fn incremental_statuses_keep_unchanged_rows_and_reindex_recovered_changes() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut tweet = create_test_tweet("shared", "originalneedle");
+        tweet.in_reply_to_status_id = Some("parent".into());
+        let second = create_test_tweet("second", "secondneedle");
+        let batch = |first: Tweet| TweetArchive {
+            tweets: vec![first, second.clone()],
+            ..TweetArchive::default()
+        };
+        assert_eq!(storage.store_changed_tweet_archive(batch(tweet.clone()))?.len(), 2);
+        let like = create_test_like("shared", Some("savedneedle"));
+        let bookmark = Bookmark {
+            tweet_id: "shared".into(),
+            full_text: Some("originalneedle".into()),
+        };
+        storage.store_changed_like_archive(&mut vec![like.clone()])?;
+        storage.store_changed_bookmarks(&mut vec![bookmark.clone()])?;
+        storage.store_embedding("shared", "tweet", &[1.0, 0.0], None)?;
+        storage.store_embedding("shared", "like", &[0.0, 1.0], None)?;
+        let generation = storage.ensure_lexical_generation()?;
+        let before = storage.connection().total_changes();
+        // A sparse export can normalize to exactly the same archived records.
+        let mut partial = tweet.clone();
+        partial.in_reply_to_status_id = None;
+        let mut likes = vec![Like {
+            tweet_id: "shared".into(), full_text: None, expanded_url: None,
+        }];
+        let mut bookmarks = vec![bookmark];
+        assert!(storage.store_changed_tweet_archive(batch(partial.clone()))?.is_empty());
+        assert_eq!(storage.store_changed_like_archive(&mut likes)?, 0);
+        assert_eq!(storage.store_changed_bookmarks(&mut bookmarks)?, 0);
+        assert!(likes.is_empty() && bookmarks.is_empty());
+        assert_eq!(before, storage.connection().total_changes());
+        assert_eq!(storage.lexical_generation()?.as_ref(), Some(&generation));
+
+        // Engagement changes the lexical payload but leaves vector inputs alone.
+        partial.favorite_count += 1;
+        let changed = storage.store_changed_tweet_archive(batch(partial))?;
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].in_reply_to_status_id, tweet.in_reply_to_status_id);
+        assert_ne!(storage.ensure_lexical_generation()?, generation);
+        assert_eq!(storage.embedding_count()?, 2);
+
+        tweet.full_text = "replacementneedle".into();
+        let changed = storage.store_changed_tweet_archive(batch(tweet.clone()))?;
+        assert_eq!(changed, [tweet]);
+        let mut bookmarks = storage.changed_bookmark_texts()?;
+        assert_eq!(storage.store_changed_bookmarks(&mut bookmarks)?, 1);
+        assert_eq!(storage.search_bookmarks("replacementneedle", 10)?.len(), 1);
+        assert!(storage.search_bookmarks("originalneedle", 10)?.is_empty());
+        assert!(storage.search_tweets("originalneedle", 10)?.is_empty());
+        assert_eq!(storage.search_tweets("secondneedle", 10)?.len(), 1);
+        assert_eq!(storage.get_embedding("shared", "tweet")?, None);
+        assert!(storage.get_embedding("shared", "like")?.is_some());
+        Ok(())
     }
 
     #[test]
@@ -11684,6 +11889,114 @@ mod tests {
                 .search_conversation_fts("needle", room, 0)?
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_messages_skip_unchanged_and_recovered_rows_without_writes() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut dm = create_test_dm("saved", "searchable");
+        dm.urls.push(shared_url("https://example.org/retainedlink"));
+        dm.media_urls.push("photo".into());
+        let mut grok = create_test_grok_message("room", "original");
+        grok.created_at = epoch_utc() + Duration::nanoseconds(17);
+        let mut archive = dm_archive_for_test(vec![dm.clone()]);
+        let mut chats = vec![grok.clone()];
+        assert_eq!(storage.store_changed_dm_archive(&mut archive)?, 1);
+        assert_eq!(storage.store_changed_grok_archive(&mut chats)?, 1);
+        let generation = storage.ensure_lexical_generation()?;
+        let total = |storage: &Storage| {
+            storage
+                .conn
+                .query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
+        };
+        let writes = total(&storage)?;
+        assert_eq!(storage.store_changed_dm_archive(&mut archive)?, 0);
+        assert_eq!(storage.store_changed_grok_archive(&mut chats)?, 0);
+        assert!(archive.conversations.is_empty() && chats.is_empty());
+
+        dm.text.clear();
+        dm.urls.clear();
+        dm.media_urls.clear();
+        dm.recipient_id = "group".into();
+        grok.message.clear();
+        grok.grok_mode = None;
+        let mut sparse = dm_archive_for_test(vec![dm]);
+        let mut chats = vec![grok];
+        assert_eq!(storage.store_changed_dm_archive(&mut sparse)?, 0);
+        assert_eq!(storage.store_changed_grok_archive(&mut chats)?, 0);
+        assert!(sparse.conversations.is_empty() && chats.is_empty());
+        assert_eq!(total(&storage)?, writes);
+        assert_eq!(storage.ensure_lexical_generation()?, generation);
+        assert_eq!(storage.search_dms("retainedlink", 5)?.len(), 1);
+        assert_eq!(storage.search_grok("original", 5)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_messages_keep_only_revisions_and_refresh_both_rooms() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let stable = create_test_dm("same", "unchanged");
+        let mut moved = create_test_dm("moved", "relocated");
+        storage.store_dm_archive(&dm_archive_for_test(vec![stable.clone(), moved.clone()]))?;
+        let first = create_test_grok_message("same", "unchanged");
+        let mut second = create_test_grok_message("revised", "oldneedle");
+        storage.store_grok_messages(&[first.clone(), second.clone()])?;
+        let before = storage.ensure_lexical_generation()?;
+
+        let mut events = dm_archive_for_test(vec![stable.clone()]);
+        events
+            .groups
+            .entry("test_conv".into())
+            .or_default()
+            .latest_name = Some((epoch_utc(), "Group".into()));
+        assert_eq!(storage.store_changed_dm_archive(&mut events)?, 0);
+        assert!(events.conversations.is_empty());
+        let named = storage.ensure_lexical_generation()?;
+        assert_ne!(named, before);
+        assert_eq!(
+            Storage::embedding_source_id(&named),
+            Storage::embedding_source_id(&before)
+        );
+
+        moved.conversation_id = "destination".into();
+        let mut update = dm_archive_for_test(vec![stable, moved.clone()]);
+        assert_eq!(storage.store_changed_dm_archive(&mut update)?, 1);
+        assert_eq!(update.conversations.len(), 1);
+        assert_eq!(update.conversations[0].messages, [moved]);
+        let rooms = storage.get_dm_conversation_summaries(None)?;
+        assert_eq!(rooms.len(), 2);
+        assert!(rooms.iter().all(|room| room.message_count == 1));
+        assert!(
+            rooms
+                .iter()
+                .any(|room| room.name.as_deref() == Some("Group"))
+        );
+
+        second.message = "newneedle".into();
+        let mut chats = vec![first, second.clone()];
+        assert_eq!(storage.store_changed_grok_archive(&mut chats)?, 1);
+        assert_eq!(chats, [second]);
+        assert!(storage.search_grok("oldneedle", 10)?.is_empty());
+        assert_eq!(storage.search_grok("newneedle", 10)?, chats);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_empty_messages_still_remove_stale_vectors() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut archive = dm_archive_for_test(vec![create_test_dm("empty", "")]);
+        let mut chats = vec![create_test_grok_message("chat", "")];
+        let id = chats[0].search_document_id();
+        storage.store_changed_dm_archive(&mut archive)?;
+        storage.store_changed_grok_archive(&mut chats)?;
+        let before = storage.ensure_lexical_generation()?;
+        storage.store_embedding_with_model("empty", "dm", &[1.0], None, "fast")?;
+        storage.store_embedding_with_model(&id, "grok", &[1.0], None, "fast")?;
+        assert_eq!(storage.store_changed_dm_archive(&mut archive)?, 0);
+        assert_eq!(storage.store_changed_grok_archive(&mut chats)?, 0);
+        assert_eq!(storage.ensure_lexical_generation()?, before);
+        assert_eq!(storage.embedding_count_for_model("fast")?, 0);
         Ok(())
     }
 

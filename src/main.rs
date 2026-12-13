@@ -1544,17 +1544,16 @@ fn index_archive(
     for input in inputs {
         let item_start = Instant::now();
         match input? {
-            Collection::Tweets(mut archive) => {
+            Collection::Tweets(archive) => {
                 pb.set_message("tweets");
-                storage.store_tweet_archive(&mut archive)?;
-                let tweets = &archive.tweets;
-                if !rebuild_lexical_index {
-                    search_engine.index_tweets(&mut writer, tweets)?;
+                let tweets = storage.store_changed_tweet_archive(archive)?;
+                if !rebuild_lexical_index && !tweets.is_empty() {
+                    search_engine.index_tweets(&mut writer, &tweets)?;
                 }
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
                     &format!(
-                        "  [green]✓[/] [bold]{}[/] tweets [dim]({elapsed})[/]",
+                        "  [green]✓[/] [bold]{}[/] new or updated tweets [dim]({elapsed})[/]",
                         format_number_usize(tweets.len())
                     ),
                     output,
@@ -1562,14 +1561,14 @@ fn index_archive(
             }
             Collection::Likes(mut likes) => {
                 pb.set_message("likes");
-                storage.store_like_archive(&mut likes)?;
-                if !rebuild_lexical_index {
+                storage.store_changed_like_archive(&mut likes)?;
+                if !rebuild_lexical_index && !likes.is_empty() {
                     search_engine.index_likes(&mut writer, &likes)?;
                 }
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
                     &format!(
-                        "  [green]✓[/] [bold]{}[/] likes [dim]({elapsed})[/]",
+                        "  [green]✓[/] [bold]{}[/] new or updated likes [dim]({elapsed})[/]",
                         format_number_usize(likes.len())
                     ),
                     output,
@@ -1577,17 +1576,17 @@ fn index_archive(
             }
             Collection::Dms(mut archive) => {
                 pb.set_message("DMs");
-                storage.store_dm_archive_for_index(&mut archive)?;
+                let rooms = archive.conversations.len();
+                let msg_count = storage.store_changed_dm_archive(&mut archive)?;
                 let convos = &archive.conversations;
-                let msg_count: usize = convos.iter().map(|c| c.messages.len()).sum();
-                if !rebuild_lexical_index {
+                if !rebuild_lexical_index && msg_count > 0 {
                     search_engine.index_dms(&mut writer, convos)?;
                 }
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
                     &format!(
-                        "  [green]✓[/] [bold]{}[/] DM conversations ([bold]{}[/] messages) [dim]({elapsed})[/]",
-                        format_number_usize(convos.len()),
+                        "  [green]✓[/] [bold]{}[/] DM conversations ([bold]{}[/] new or updated messages) [dim]({elapsed})[/]",
+                        format_number_usize(rooms),
                         format_number_usize(msg_count)
                     ),
                     output,
@@ -1595,14 +1594,14 @@ fn index_archive(
             }
             Collection::Grok(mut messages) => {
                 pb.set_message("Grok");
-                storage.store_grok_archive(&mut messages)?;
-                if !rebuild_lexical_index {
+                storage.store_changed_grok_archive(&mut messages)?;
+                if !rebuild_lexical_index && !messages.is_empty() {
                     search_engine.index_grok_messages(&mut writer, &messages)?;
                 }
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
                     &format!(
-                        "  [green]✓[/] [bold]{}[/] Grok messages [dim]({elapsed})[/]",
+                        "  [green]✓[/] [bold]{}[/] new or updated Grok messages [dim]({elapsed})[/]",
                         format_number_usize(messages.len())
                     ),
                     output,
@@ -1611,15 +1610,15 @@ fn index_archive(
             Collection::Bookmarks(mut bookmarks) => {
                 pb.set_message("bookmarks");
                 storage.hydrate_bookmarks(&mut bookmarks)?;
-                storage.store_bookmarks(&bookmarks)?;
-                if !rebuild_lexical_index {
+                storage.store_changed_bookmarks(&mut bookmarks)?;
+                if !rebuild_lexical_index && !bookmarks.is_empty() {
                     search_engine.index_bookmarks(&mut writer, &bookmarks)?;
                 }
                 let with_text = bookmarks.iter().filter(|b| b.full_text.is_some()).count();
                 let elapsed = format_duration(item_start.elapsed());
                 pb.print_line(
                     &format!(
-                        "  [green]✓[/] [bold]{}[/] bookmarks ({} with text) [dim]({elapsed})[/]",
+                        "  [green]✓[/] [bold]{}[/] new or updated bookmarks ({} with text) [dim]({elapsed})[/]",
                         format_number_usize(bookmarks.len()),
                         format_number_usize(with_text)
                     ),
@@ -1698,10 +1697,17 @@ fn index_archive(
         ));
     }
 
-    // Commit search index
-    let commit_timer = xf::perf::Timer::start(xf::perf::INDEX_COMMIT);
-    search_engine.commit_for_storage(&mut writer, storage)?;
-    let _ = commit_timer.stop();
+    // A group event can change search scope without replacing any documents.
+    // Publish on source identity changes, including recovery and first ownership,
+    // while leaving a current reader untouched for identical imports.
+    if rebuild_lexical_index
+        || !search_engine.is_current_for_storage(storage)?
+        || search_engine.account_id()?.as_deref() != Some(manifest.account_id.as_str())
+    {
+        let commit_timer = xf::perf::Timer::start(xf::perf::INDEX_COMMIT);
+        search_engine.commit_for_storage(&mut writer, storage)?;
+        let _ = commit_timer.stop();
+    }
     Ok(())
     })?;
     // SQLite and Tantivy now contain this import even if embedding work fails.
