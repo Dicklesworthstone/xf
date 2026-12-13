@@ -711,6 +711,13 @@ Adjust the budget with `xf config --set semantic.two_tier.quality_timeout_ms=100
 - Boolean: `rust AND async`
 - Exclusion: `python NOT snake`
 
+In hybrid and two-tier searches, explicit Boolean operators, exclusions, field
+selectors, quoted phrases, and prefixes constrain which records can appear.
+For example, `xf search 'python NOT snake'` ranks only matching records, even
+when an excluded post has the closest vector. Plain prompts such as
+`python programming` can still find related records with no keyword match.
+Semantic-only search treats the whole query as text.
+
 ### `xf stats`
 
 Show archive statistics and temporal/engagement analytics.

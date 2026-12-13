@@ -148,6 +148,7 @@ fn sqlite_fallback_keeps_cli_query_semantics_when_index_is_missing_or_stale() ->
             ("state-of-the-art", vec!["punctuated"]),
             ("rust python", vec!["both", "liked", "python", "rust"]),
             ("rust AND python", vec!["both"]),
+            ("text:rus*", vec!["both", "rust"]),
             ("rust NOT python", vec!["rust"]),
             ("rust AND NOT python", vec![]),
             ("rust OR (-python)", vec!["both", "rust"]),
@@ -170,7 +171,7 @@ fn sqlite_fallback_keeps_cli_query_semantics_when_index_is_missing_or_stale() ->
                 "stale={stale}, {query}"
             );
         }
-        for query in ["unknown:rust", "rust OR", "text:rust*", "rust AND \"\""] {
+        for query in ["unknown:rust", "rust OR", "text:ru*st", "rust AND \"\""] {
             let output = fallback_command(&db, &index)
                 .args(["search", query, "--mode", "lexical"])
                 .output()?;
@@ -181,6 +182,90 @@ fn sqlite_fallback_keeps_cli_query_semantics_when_index_is_missing_or_stale() ->
             );
             let error = String::from_utf8_lossy(&output.stderr);
             assert!(error.contains("query"), "{error}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_hybrid_queries_preserve_lexical_membership_with_both_backends() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = temp.path().join("archive.db");
+    let index = temp.path().join("index");
+    let missing = temp.path().join("missing-index");
+    let mut storage = Storage::open(&db)?;
+    let tweets = [
+        sample_tweet("shared", "python async reference"),
+        sample_tweet("excluded", "python snake reference"),
+        sample_tweet("lexical", "python async examples"),
+    ];
+    let likes = [Like {
+        tweet_id: "shared".into(),
+        full_text: Some("python snake samples".into()),
+        expanded_url: None,
+    }];
+    storage.store_tweets(&tweets)?;
+    storage.store_likes(&likes)?;
+    let engine = SearchEngine::open(&index)?;
+    let mut writer = engine.writer(15_000_000)?;
+    engine.index_tweets(&mut writer, &tweets)?;
+    engine.index_likes(&mut writer, &likes)?;
+    engine.commit_for_storage(&mut writer, &storage)?;
+    drop(writer);
+
+    // The excluded documents are the strongest vector hits. One shares the
+    // eligible tweet's ID, and a second eligible tweet has no embedding.
+    let embedder = HashEmbedder::default();
+    let vector = embedder.embed_query("python NOT snake")?;
+    let opposite: Vec<_> = vector.iter().map(|v| -v).collect();
+    for slot in ["default", "fast", "quality"] {
+        storage.store_embedding_with_model("shared", "tweet", &opposite, None, slot)?;
+        storage.store_embedding_with_model("shared", "like", &vector, None, slot)?;
+        storage.store_embedding_with_model("excluded", "tweet", &vector, None, slot)?;
+        storage.set_embedding_model(slot, embedder.model_name())?;
+    }
+    storage.set_primary_embedding_model_id("default")?;
+
+    for path in [&index, &missing] {
+        for mode in [
+            &["--mode", "hybrid"][..],
+            &["--mode", "two-tier"],
+            &["--fast-only"],
+            &["--quality-only"],
+        ] {
+            let search = |query: &str, extra: &[&str]| -> Result<Vec<SearchResult>> {
+                let output = fallback_command(&db, path)
+                    .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "30000")
+                    .args(["search", query, "--no-daemon"])
+                    .args(mode)
+                    .args(extra)
+                    .output()?;
+                assert!(
+                    output.status.success(),
+                    "{mode:?} {query}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Ok(serde_json::from_slice(&output.stdout)?)
+            };
+            for query in [
+                "python NOT snake",
+                r#""python async""#,
+                "type:tweet AND asyn*",
+            ] {
+                let rows = search(query, &[])?;
+                assert_eq!(rows.len(), 2, "{mode:?} {query} {path:?}");
+                assert!(
+                    rows.iter()
+                        .all(|r| r.result_type == xf::SearchResultType::Tweet)
+                );
+                assert_eq!(
+                    rows.iter().map(|r| r.id.as_str()).collect::<BTreeSet<_>>(),
+                    BTreeSet::from(["shared", "lexical"])
+                );
+            }
+            assert!(search("python NOT snake", &["--offset", "2"])?.is_empty());
+            assert!(search("async AND snake", &[])?.is_empty());
+            assert_eq!(search("ordinary unseen prompt", &[])?.len(), 3);
         }
     }
     Ok(())

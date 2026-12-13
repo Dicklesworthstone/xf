@@ -28,7 +28,8 @@ use clap::ValueEnum;
 use frankensearch_core::{ScoreSource, ScoredResult, VectorHit};
 use frankensearch_fusion::{RrfConfig, rrf_fuse as fs_rrf_fuse};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use tantivy::query_grammar::{Delimiter, UserInputAst, UserInputLeaf};
 
 /// RRF constant K. Empirically, K=60 works well for most use cases.
 #[cfg(test)]
@@ -118,6 +119,76 @@ const fn result_type_str(result_type: SearchResultType) -> &'static str {
         SearchResultType::DirectMessage => "dm",
         SearchResultType::GrokMessage => "grok",
         SearchResultType::Bookmark => "bookmark",
+    }
+}
+
+/// Explicit query syntax makes lexical matching a condition of membership.
+/// Plain text still permits semantic-only hits, including for multiword prompts.
+/// Use the grammar's occurrences to distinguish an explicit OR from the default
+/// implicit OR without scanning strings for operator names.
+fn has_explicit_syntax(ast: &UserInputAst) -> bool {
+    match ast {
+        UserInputAst::Clause(children) => children
+            .iter()
+            .any(|(occur, child)| occur.is_some() || has_explicit_syntax(child)),
+        UserInputAst::Boost(_, _) => true,
+        UserInputAst::Leaf(leaf) => match leaf.as_ref() {
+            UserInputLeaf::Literal(literal) => {
+                literal.field_name.is_some()
+                    || literal.delimiter != Delimiter::None
+                    || literal.prefix
+                    || literal
+                        .phrase
+                        .strip_suffix('*')
+                        .is_some_and(|term| !term.ends_with('\\') && !term.contains('*'))
+            }
+            UserInputLeaf::All => false,
+            _ => true,
+        },
+    }
+}
+
+/// Borrow the complete lexical ranking once, before any page is selected.
+/// IDs alone cannot distinguish a tweet from a like or bookmark of that tweet.
+pub struct LexicalMembership<'a> {
+    matches: Option<HashSet<(&'a str, &'static str)>>,
+}
+
+impl<'a> LexicalMembership<'a> {
+    fn new(
+        query: &str,
+        identities: impl Iterator<Item = (&'a str, &'static str)>,
+    ) -> anyhow::Result<Self> {
+        let ast = tantivy::query_grammar::parse_query(query.trim())
+            .map_err(|_| anyhow::anyhow!("Invalid search query: {query}"))?;
+        Ok(Self {
+            matches: has_explicit_syntax(&ast).then(|| identities.collect()),
+        })
+    }
+
+    /// Use the complete typed lexical ranking from Tantivy or SQLite.
+    pub fn from_ranked(query: &str, rows: &'a [RankedDocument]) -> anyhow::Result<Self> {
+        Self::new(
+            query,
+            rows.iter()
+                .map(|hit| (hit.id.as_str(), hit.doc_type.as_str())),
+        )
+    }
+
+    pub(crate) fn from_results(query: &str, rows: &'a [SearchResult]) -> anyhow::Result<Self> {
+        Self::new(
+            query,
+            rows.iter()
+                .map(|hit| (hit.id.as_str(), result_type_str(hit.result_type))),
+        )
+    }
+
+    /// Apply before normalization, blending or fusion so unrelated vectors
+    /// cannot affect the scores, ranks or previews of eligible documents.
+    pub fn retain(&self, hits: &mut Vec<VectorSearchResult>) {
+        if let Some(matches) = &self.matches {
+            hits.retain(|hit| matches.contains(&(hit.doc_id.as_str(), hit.doc_type)));
+        }
     }
 }
 
@@ -823,6 +894,50 @@ mod tests {
             doc_type: intern_doc_type(doc_type),
             score,
         }
+    }
+
+    #[test]
+    fn explicit_grammar_limits_vectors_without_narrowing_free_text() -> anyhow::Result<()> {
+        let lexical = [make_lexical_hit("shared", 1.0, SearchResultType::Tweet)];
+        let vectors = vec![
+            make_semantic_hit("shared", 1.0, "like"),
+            make_semantic_hit("other", 0.9, "tweet"),
+            make_semantic_hit("shared", 0.7, "tweet"),
+        ];
+        for query in [
+            "rust NOT python",
+            "rust -python",
+            "+rust python",
+            "rust AND (python OR async)",
+            "rust OR python",
+            "text:rust",
+            "type:tweet",
+            r#""rust language""#,
+            "rus*",
+            "rust^2",
+        ] {
+            let mut hits = vectors.clone();
+            LexicalMembership::from_results(query, &lexical)?.retain(&mut hits);
+            assert_eq!(hits.len(), 1, "{query}");
+            assert_eq!(hits[0].doc_id, "shared");
+            assert_eq!(hits[0].doc_type, "tweet");
+            LexicalMembership::from_ranked(query, &[])?.retain(&mut hits);
+            assert!(hits.is_empty(), "{query}");
+        }
+        for query in [
+            "",
+            "rust",
+            "rust language",
+            "state-of-the-art",
+            "cats or dogs",
+            "NOTable",
+        ] {
+            let mut hits = vectors.clone();
+            LexicalMembership::from_ranked(query, &[])?.retain(&mut hits);
+            assert_eq!(hits.len(), vectors.len(), "{query}");
+        }
+        assert!(LexicalMembership::from_ranked("rust AND (", &[]).is_err());
+        Ok(())
     }
 
     #[test]

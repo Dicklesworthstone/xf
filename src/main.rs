@@ -2480,7 +2480,7 @@ fn collect_search_page(
             let lexical_results = run_ranked_lexical()?;
 
             // Get semantic results (if embeddings exist and query canonicalizes)
-            let semantic_results = if let Some(query_config) = query_config {
+            let mut semantic_results = if let Some(query_config) = query_config {
                 if canonical_query.is_empty() {
                     Vec::new()
                 } else {
@@ -2510,6 +2510,8 @@ fn collect_search_page(
             };
             cache.current_meta(&storage, primary_index)?;
 
+            hybrid::LexicalMembership::from_ranked(&args.query, &lexical_results)?
+                .retain(&mut semantic_results);
             prepare_fused(&lexical_results, &semantic_results)?
         }
 
@@ -2521,6 +2523,7 @@ fn collect_search_page(
 
             let canonical_query = canonicalize_for_embedding(&args.query);
             let lexical_results = run_ranked_lexical()?;
+            let membership = hybrid::LexicalMembership::from_ranked(&args.query, &lexical_results)?;
 
             let type_strs: Option<Vec<&'static str>> = doc_types
                 .as_ref()
@@ -2545,12 +2548,14 @@ fn collect_search_page(
                 let query = embed_query(query_config, &canonical_query)?;
                 meta.ensure_generation(&storage)?;
                 anyhow::ensure!(query.len() == dimension, "{tier} query dimension mismatch");
-                Ok(index.search_top_k_in_ids(
+                let mut hits = index.search_top_k_in_ids(
                     &query,
                     index.len(),
                     type_strs.as_deref(),
                     scoped_ids.as_deref(),
-                ))
+                );
+                membership.retain(&mut hits);
+                Ok(hits)
             };
 
             let prepare_phase =
@@ -2675,6 +2680,7 @@ fn collect_search_page(
                             );
                             used_quality_generation = Some(generation);
                             refinement_note = initial_shown.then_some("[bold]Refined results[/]");
+                            membership.retain(&mut quality_hits);
                             hybrid::min_max_normalize(&mut fast_hits);
                             hybrid::min_max_normalize(&mut quality_hits);
                             let blended = hybrid::blend_two_tier(&fast_hits, &quality_hits, blend);

@@ -1923,7 +1923,7 @@ impl ReplSession {
         self.ensure_semantic_resources()?;
 
         let canonical_query = crate::canonicalize::canonicalize_for_embedding(query);
-        let semantic_hits = if canonical_query.is_empty() {
+        let mut semantic_hits = if canonical_query.is_empty() {
             Vec::new()
         } else if let (Some(embedder), Some(vector_index)) =
             (self.embedder.as_mut(), self.vector_index.as_ref())
@@ -1965,6 +1965,8 @@ impl ReplSession {
             }
             hydrated
         } else {
+            crate::hybrid::LexicalMembership::from_results(query, &lexical_results)?
+                .retain(&mut semantic_hits);
             let result_limit = lexical_results.len().saturating_add(semantic_hits.len());
             crate::hybrid::fuse_and_hydrate(
                 Cow::Owned(lexical_results),
@@ -2016,6 +2018,7 @@ impl ReplSession {
         if canonical_query.is_empty() {
             return self.finish_ranking(query, lexical_results);
         }
+        let membership = crate::hybrid::LexicalMembership::from_results(query, &lexical_results)?;
         let type_strs = scope.doc_type.map(|kind| vec![kind.as_str()]);
         let mut fast_hits = Vec::new();
         let mut fast_generation = None;
@@ -2061,6 +2064,7 @@ impl ReplSession {
                 Err(error) => return Err(error.context("Fast query embedding failed")),
             }
         }
+        membership.retain(&mut fast_hits);
         let initial_page = if blend > 0.0 && quality_count > 0 && fast_generation.is_some() {
             crate::hybrid::fused_preview(
                 &lexical_results,
@@ -2140,6 +2144,7 @@ impl ReplSession {
             match outcome {
                 QualityOutcome::Ready(mut quality_hits) => {
                     used_quality_generation = Some(quality_generation);
+                    membership.retain(&mut quality_hits);
                     if fast_generation.is_some() && blend < 1.0 {
                         crate::hybrid::min_max_normalize(&mut fast_hits);
                         crate::hybrid::min_max_normalize(&mut quality_hits);
@@ -5643,6 +5648,42 @@ mod tests {
         assert!(!session.format_prompt().contains("[sender "));
         session.run_search("needle")?;
         assert_eq!(session.last_results.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_queries_constrain_shell_previews_and_complete_snapshots() -> Result<()> {
+        for indexed in [false, true] {
+            let mut session = pagination_test_session(indexed)?;
+            session.search_mode = SearchMode::Hybrid;
+            session.run_search("paginationneedle NOT liked")?;
+            assert_eq!(session.last_results.len(), 260);
+            assert!(session.last_results.iter().all(|row| {
+                row.result_type == crate::SearchResultType::Tweet && row.id != "semantic-only"
+            }));
+            session.run_search("paginationneedle AND impossible")?;
+            assert!(session.last_results.is_empty());
+            session.run_search("paginationneedle")?;
+            assert!(
+                session
+                    .last_results
+                    .iter()
+                    .any(|row| row.id == "semantic-only")
+            );
+        }
+
+        let (_temp, mut session) = two_tier_test_session()?;
+        let mut preview = Vec::new();
+        session.run_search_with_initial(r#""separate liked""#, |page| {
+            preview = result_keys(page);
+            Ok(())
+        })?;
+        let expected = vec![("fast-doc".to_owned(), crate::SearchResultType::Like)];
+        assert_eq!(preview, expected);
+        assert_eq!(result_keys(&session.last_results), expected);
+        session.two_tier_config.quality_timeout_ms = 0;
+        session.run_search("type:like AND sep*")?;
+        assert_eq!(result_keys(&session.last_results), expected);
         Ok(())
     }
 
