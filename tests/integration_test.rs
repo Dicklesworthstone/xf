@@ -287,6 +287,7 @@ fn attachment_descriptions_are_searchable_without_changing_archived_bodies() -> 
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Result<()> {
     use xf::canonicalize::canonicalize_for_embedding;
     use xf::embedder::{Embedder, dot_product};
@@ -298,8 +299,9 @@ fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Re
     std::fs::create_dir(&data)?;
     let prefix = "Archive research & results from https://example.org/report";
     let preview = "Archive research &amp; results from https://t.co/archive…";
+    let destination = "https://observatory.example/heliospectrograph";
     let full_text = format!(
-        "{prefix}. {} Final discovery: orbital telescope spectroscopy 🔭",
+        "{prefix}. {} Final discovery: orbital telescope spectroscopy 🔭 https://t.co/note-tail",
         "Background discussion of Rust archive preservation. ".repeat(150)
     );
     let posts = serde_json::json!([{"tweet":{
@@ -310,7 +312,9 @@ fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Re
     }}]);
     let notes = serde_json::json!([{"noteTweet":{
         "noteTweetId":"a-separate-note-identity", "createdAt":"2026-01-09T15:12:21.123Z",
-        "core":{"text":full_text}
+        "core":{"text":full_text,"urls":[
+            {"shortUrl":"https://t.co/note-tail","expandedUrl":destination}
+        ]}
     }}]);
     std::fs::write(
         data.join("tweets.js"),
@@ -323,6 +327,9 @@ fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Re
     let tweets = ArchiveParser::new(dir.path()).parse_tweets()?;
     assert_eq!(tweets.len(), 1);
     assert_eq!(tweets[0].full_text, full_text);
+    assert!(tweets[0].urls.iter().any(|url| {
+        url.url == "https://t.co/note-tail" && url.expanded_url.as_deref() == Some(destination)
+    }));
 
     let mut storage = Storage::open_memory()?;
     storage.store_tweets(&tweets)?;
@@ -333,19 +340,27 @@ fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Re
         stored.in_reply_to_status_id.as_deref(),
         Some("9007199254740993000")
     );
-    let fts_hits = storage.search_tweets("spectroscopy", 10)?;
-    assert_eq!(fts_hits.len(), 1);
-    assert_eq!(fts_hits[0].id, stored.id);
+    for term in ["spectroscopy", "heliospectrograph"] {
+        let fts_hits = storage.search_tweets(term, 10)?;
+        assert_eq!(fts_hits.len(), 1);
+        assert_eq!(fts_hits[0].id, stored.id);
+    }
 
     let search = SearchEngine::open_memory()?;
     let mut writer = search.writer(15_000_000)?;
     search.index_tweets(&mut writer, &tweets)?;
     writer.commit()?;
     search.reload()?;
-    let lexical_hits = search.search("spectroscopy", None, 10)?;
-    assert_eq!(lexical_hits.len(), 1);
-    assert_eq!(lexical_hits[0].id, stored.id);
-    assert_eq!(lexical_hits[0].text, full_text);
+    for term in ["spectroscopy", "heliospectrograph"] {
+        let lexical_hits = search.search(term, None, 10)?;
+        assert_eq!(lexical_hits.len(), 1);
+        assert_eq!(lexical_hits[0].id, stored.id);
+        assert_eq!(lexical_hits[0].text, stored.searchable_text().as_ref());
+    }
+    // Search enrichment must not rewrite the archived body in record exports.
+    let exported = serde_json::to_value(&stored)?;
+    assert_eq!(exported["full_text"], full_text);
+    assert!(!stored.full_text.contains(destination));
 
     xf::generate_embeddings_with_config(
         &storage,
@@ -355,24 +370,46 @@ fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Re
             ..xf::EmbeddingConfig::default()
         },
     )?;
-    assert!(
-        storage.embedding_count()? > 1,
-        "the restored body must produce multiple chunks"
-    );
+    xf::generate_embeddings_with_config(
+        &storage,
+        &xf::EmbeddingConfig {
+            show_progress: false,
+            two_tier: true,
+            fast_model: Some("hash".into()),
+            quality_model: Some("hash".into()),
+            ..xf::EmbeddingConfig::default()
+        },
+    )?;
     let embedder = HashEmbedder::default();
     let query = embedder.embed("orbital telescope spectroscopy")?;
-    let vectors = InMemoryVectorIndex::load_from_storage(&storage)?;
-    let hits = vectors.search_top_k(&query, 10, Some(&["tweet"]));
-    assert_eq!(
-        hits.len(),
-        1,
-        "chunks must still resolve to one original status"
-    );
-    assert_eq!(hits[0].doc_id, stored.id);
-    // The hash model measures lexical overlap. Tail coverage must improve on
-    // indexing only the source preview, independently of any model download.
     let old_vector = embedder.embed(&canonicalize_for_embedding(preview))?;
-    assert!(hits[0].score > dot_product(&query, &old_vector));
+    for slot in ["default", "fast", "quality"] {
+        assert!(
+            storage.embedding_count_for_model(slot)? > 1,
+            "the restored body must produce multiple chunks in {slot}"
+        );
+        let end: i64 = storage.connection().query_row(
+            "SELECT max(chunk_end) FROM embeddings
+             WHERE doc_id = ?1 AND doc_type = 'tweet' AND model_id = ?2",
+            rusqlite::params![stored.id, slot],
+            |row| row.get(0),
+        )?;
+        // The appended destination lies beyond the original body. The actual
+        // stored manifest must cover it in every embedding slot.
+        assert_eq!(usize::try_from(end)?, stored.searchable_text().len());
+        assert!(usize::try_from(end)? > stored.full_text.len());
+        let vectors = InMemoryVectorIndex::load_from_storage_for_model(&storage, slot)?;
+        let hits = vectors.search_top_k(&query, 10, Some(&["tweet"]));
+        assert_eq!(
+            hits.len(),
+            1,
+            "chunks must still resolve to one original status in {slot}"
+        );
+        assert_eq!(hits[0].doc_id, stored.id);
+        // The hash model measures lexical overlap. Tail coverage must improve
+        // on indexing only the preview, without any model download.
+        assert!(hits[0].score > dot_product(&query, &old_vector));
+    }
     Ok(())
 }
 

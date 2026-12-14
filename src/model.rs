@@ -228,6 +228,9 @@ pub struct TweetArchive {
     pub(crate) confirmed_notes: Vec<usize>,
     #[serde(default)]
     pub(crate) original_previews: std::collections::HashMap<usize, String>,
+    /// Status URL entities before adding destinations from a confirmed Note.
+    #[serde(default)]
+    pub(crate) original_urls: std::collections::HashMap<usize, Vec<TweetUrl>>,
     #[serde(default)]
     pub(crate) notes: std::collections::HashMap<String, Vec<NoteTweet>>,
     #[serde(default)]

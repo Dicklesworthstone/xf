@@ -23,7 +23,7 @@ use std::path::Path;
 use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf};
 use tracing::info;
 
-const SCHEMA_VERSION: i32 = 16;
+const SCHEMA_VERSION: i32 = 17;
 
 /// Input preparation and vector geometry used by newly published embeddings.
 pub const EMBEDDING_PIPELINE_REVISION: &str = "retrieval-v2";
@@ -735,6 +735,9 @@ impl Storage {
             }
             if current_version < 16 {
                 self.migrate_v16_grok_document_ids()?;
+            }
+            if current_version < 17 {
+                self.migrate_v17_note_urls()?;
             }
             self.set_schema_version(SCHEMA_VERSION)?;
         }
@@ -1598,6 +1601,29 @@ impl Storage {
         Ok(())
     }
 
+    /// Before Note URL enrichment, every stored URL came from the status itself.
+    /// Snapshot that baseline only while introducing the provenance column.
+    fn migrate_v17_note_urls(&self) -> Result<()> {
+        if self
+            .conn
+            .prepare("SELECT urls_json FROM archive_note_sources LIMIT 0")
+            .is_ok()
+        {
+            return Ok(());
+        }
+        self.conn.execute(
+            "ALTER TABLE archive_note_sources ADD COLUMN urls_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )?;
+        self.conn.execute(
+            "UPDATE archive_note_sources SET urls_json = COALESCE(
+                 (SELECT urls_json FROM tweets WHERE id = archive_note_sources.tweet_id), '[]'
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn create_schema(&self) -> Result<()> {
         self.conn.execute_batch(
@@ -1665,7 +1691,8 @@ impl Storage {
             CREATE INDEX IF NOT EXISTS idx_archive_note_second ON archive_note_variants(second);
             CREATE TABLE IF NOT EXISTS archive_note_sources (
                 tweet_id TEXT PRIMARY KEY REFERENCES tweets(id) ON DELETE CASCADE,
-                preview TEXT NOT NULL
+                preview TEXT NOT NULL,
+                urls_json TEXT NOT NULL DEFAULT '[]'
             );
             CREATE TRIGGER IF NOT EXISTS clear_changed_note_source
             AFTER UPDATE OF created_at, full_text, is_retweet, urls_json ON tweets
@@ -1977,13 +2004,24 @@ impl Storage {
     pub fn store_tweet_archive(&mut self, archive: &mut TweetArchive) -> Result<usize> {
         let tx = self.conn.savepoint()?;
         let mut recovered = Self::recover_archived_tweet_metadata(&tx, archive)?;
+        let mut previous_urls = Vec::new();
         for (index, tweet) in &mut recovered {
+            if archive.original_previews.contains_key(index) {
+                previous_urls.push((*index, archive.original_urls.insert(*index, tweet.urls.clone())));
+            }
             std::mem::swap(&mut archive.tweets[*index], tweet);
         }
         let result = Self::write_tweet_archive(tx, archive, None);
         if result.is_err() {
             for (index, original) in recovered {
                 archive.tweets[index] = original;
+            }
+            for (index, urls) in previous_urls {
+                if let Some(urls) = urls {
+                    archive.original_urls.insert(index, urls);
+                } else {
+                    archive.original_urls.remove(&index);
+                }
             }
         }
         result
@@ -1995,6 +2033,9 @@ impl Storage {
     pub fn store_changed_tweet_archive(&mut self, mut archive: TweetArchive) -> Result<Vec<Tweet>> {
         let tx = self.conn.savepoint()?;
         for (index, tweet) in Self::recover_archived_tweet_metadata(&tx, &archive)? {
+            if archive.original_previews.contains_key(&index) {
+                archive.original_urls.insert(index, tweet.urls.clone());
+            }
             archive.tweets[index] = tweet;
         }
         let mut changed = Vec::with_capacity(archive.tweets.len());
@@ -2022,7 +2063,7 @@ impl Storage {
                 "SELECT t.id, t.created_at, t.full_text, t.source, t.favorite_count, t.retweet_count,
                         t.lang, t.in_reply_to_status_id, t.in_reply_to_user_id, t.in_reply_to_screen_name,
                         t.is_retweet, t.hashtags_json, t.mentions_json, t.urls_json, t.media_json,
-                        s.preview
+                        s.preview, s.urls_json
                  FROM tweets t LEFT JOIN archive_note_sources s ON s.tweet_id = t.id
                  WHERE t.id IN ({placeholders}) AND (
                      length(t.hashtags_json) > 2 OR length(t.mentions_json) > 2 OR
@@ -2038,15 +2079,19 @@ impl Storage {
             let mut stmt = tx.prepare_cached(&sql)?;
             let mut rows = stmt.query(rusqlite::params_from_iter(tweets.iter().map(|t| &t.id)))?;
             while let Some(row) = rows.next()? {
-                let other = Tweet::read(row)?;
+                let mut other = Tweet::read(row)?;
                 let index = positions[other.id.as_str()];
-                if archive.tweets[index] == other {
-                    continue;
-                }
                 let existing_preview: Option<String> = row.get(15)?;
+                if let Some(urls) = row.get::<_, Option<String>>(16)? {
+                    other.urls = serde_json::from_str(&urls).context("Invalid stored Note source URLs")?;
+                }
                 let preview = archive.original_previews.get(&index).map(String::as_str);
                 let mut enriched = archive.tweets[index].clone();
-                if enriched.merge_archived_metadata(other, preview, existing_preview.as_deref()) {
+                if let Some(urls) = archive.original_urls.get(&index) {
+                    enriched.urls.clone_from(urls);
+                }
+                let merged = enriched.merge_archived_metadata(other, preview, existing_preview.as_deref());
+                if merged || enriched != archive.tweets[index] {
                     recovered.push((index, enriched));
                 }
             }
@@ -2062,9 +2107,11 @@ impl Storage {
         let mut restored = Self::stored_note_bodies(&tx, archive)?;
         let plan = notes::reconcile(&tx, archive)?;
         let mut confirmed: HashSet<_> = archive.confirmed_notes.iter().copied().collect();
-        for (index, (body, is_note)) in plan.incoming {
+        let mut restored_urls = HashMap::new();
+        for (index, (body, urls, is_note)) in plan.incoming {
             confirmed.remove(&index);
             restored.insert(index, (body, is_note));
+            restored_urls.insert(index, urls);
         }
         for (&index, (_, is_note)) in &restored {
             if *is_note {
@@ -2078,15 +2125,18 @@ impl Storage {
             for (index, (body, _)) in restored.drain() {
                 archive.tweets[index].full_text = body;
             }
+            for (index, urls) in restored_urls.drain() {
+                archive.tweets[index].urls = urls;
+            }
         }
         let count = Self::store_tweet_rows(
-            &tx, &archive.tweets, &confirmed, &restored, changed.as_deref_mut(),
+            &tx, &archive.tweets, &confirmed, &restored, &restored_urls, changed.as_deref_mut(),
         )?;
         let extra = if plan.retained.is_empty() {
             0
         } else {
             Self::store_tweet_rows(
-                &tx, &plan.retained, &plan.retained_notes, &HashMap::new(), changed,
+                &tx, &plan.retained, &plan.retained_notes, &HashMap::new(), &HashMap::new(), changed,
             )?
         };
         {
@@ -2107,25 +2157,33 @@ impl Storage {
                 }
             }
             let mut insert = tx.prepare(
-                "INSERT INTO archive_note_sources (tweet_id, preview) VALUES (?1, ?2)
-                 ON CONFLICT(tweet_id) DO UPDATE SET preview = excluded.preview
-                 WHERE archive_note_sources.preview IS NOT excluded.preview",
+                "INSERT INTO archive_note_sources (tweet_id, preview, urls_json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(tweet_id) DO UPDATE SET
+                     preview = excluded.preview, urls_json = excluded.urls_json
+                 WHERE archive_note_sources.preview IS NOT excluded.preview
+                    OR archive_note_sources.urls_json IS NOT excluded.urls_json",
             )?;
-            for (id, preview) in &plan.sources {
-                insert.execute(params![id, preview])?;
+            for (id, source) in &plan.sources {
+                insert.execute(params![id, source.preview, serde_json::to_string(&source.urls)?])?;
             }
         }
         tx.commit()?;
         for (index, (body, _)) in restored {
             archive.tweets[index].full_text = body;
         }
+        for (index, urls) in restored_urls {
+            archive.tweets[index].urls = urls;
+        }
         let incoming_count = archive.tweets.len();
         confirmed.extend(plan.retained_notes.iter().map(|i| incoming_count + i));
         archive.confirmed_notes = confirmed;
         archive.tweets.extend(plan.retained);
+        archive.original_previews.clear();
+        archive.original_urls.clear();
         for (i, tweet) in archive.tweets.iter().enumerate() {
             if let Some(source) = plan.sources.get(&tweet.id) {
-                archive.original_previews.insert(i, source.clone());
+                archive.original_previews.insert(i, source.preview.clone());
+                archive.original_urls.insert(i, source.urls.clone());
             }
         }
         archive.unresolved_previews.clear();
@@ -2139,7 +2197,7 @@ impl Storage {
     /// Returns an error if any tweet insert fails.
     pub fn store_tweets(&mut self, tweets: &[Tweet]) -> Result<usize> {
         let tx = self.conn.savepoint()?;
-        let count = Self::store_tweet_rows(&tx, tweets, &[], &HashMap::new(), None)?;
+        let count = Self::store_tweet_rows(&tx, tweets, &[], &HashMap::new(), &HashMap::new(), None)?;
         tx.commit()?;
         Ok(count)
     }
@@ -2149,6 +2207,7 @@ impl Storage {
         tweets: &[Tweet],
         confirmed_notes: &[usize],
         restored: &HashMap<usize, (String, bool)>,
+        restored_urls: &HashMap<usize, Vec<TweetUrl>>,
         mut changes: Option<&mut Vec<bool>>,
     ) -> Result<usize> {
         let mut count = 0;
@@ -2204,7 +2263,8 @@ impl Storage {
                         continue;
                     }
                 }
-                let text = tweet_searchable_text(body, &tweet.media, &tweet.urls);
+                let urls = restored_urls.get(&index).map_or(tweet.urls.as_slice(), Vec::as_slice);
+                let text = tweet_searchable_text(body, &tweet.media, urls);
                 let unchanged = old.as_ref().is_some_and(|saved| saved.searchable_text() == text);
                 inputs_changed |= !unchanged;
                 if !unchanged || text.is_empty() {
@@ -2228,7 +2288,7 @@ impl Storage {
                     i32::from(tweet.is_retweet),
                     serde_json::to_string(&tweet.hashtags)?,
                     serde_json::to_string(&tweet.user_mentions)?,
-                    serde_json::to_string(&tweet.urls)?,
+                    serde_json::to_string(urls)?,
                     serde_json::to_string(&tweet.media)?,
                 ])?;
                 if !unchanged || changes.is_none() {

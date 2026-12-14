@@ -373,7 +373,8 @@ impl ArchiveParser {
     /// a status ID. Dates in the tweet export have second precision, so require
     /// the same UTC second AND the complete prefix before a truncation marker.
     /// Both sides of the match must be unique. Ordinary posts and retweets keep
-    /// their original text, and every other tweet field remains untouched.
+    /// their original text. A confirmed Note may supplement the status's URL
+    /// entities; its identity and other archived metadata remain unchanged.
     fn restore_note_tweet_text(&self, archive: &mut TweetArchive) -> Result<()> {
         let mut notes: HashMap<String, Vec<NoteTweet>> = HashMap::new();
         let mut invalid_records = 0;
@@ -474,11 +475,58 @@ impl ArchiveParser {
                 let mut restored = tweet.full_text[..*recipient_bytes].to_owned();
                 restored.push_str(&note.text);
                 archive.original_previews.insert(index, std::mem::replace(&mut tweet.full_text, restored));
+                archive.original_urls.insert(index, tweet.urls.clone());
+                Self::enrich_note_urls(tweet, note);
                 archive.matched_note_statuses.insert(note.id.clone(), index);
                 archive.confirmed_notes.push(index);
             }
         }
         archive.confirmed_notes.len()
+    }
+
+    /// Keep Note destinations searchable without promoting conflicting alias evidence.
+    /// The caller records the status's original URLs before adding derived metadata.
+    fn enrich_note_urls(tweet: &mut Tweet, note: &NoteTweet) {
+        let mut aliases = std::collections::BTreeMap::new();
+        for (short, expanded) in &note.url_aliases {
+            aliases
+                .entry(short.as_str())
+                .and_modify(|known| {
+                    if *known != Some(expanded.as_str()) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(expanded.as_str()));
+        }
+        for (short, expanded) in aliases {
+            let Some(expanded) = expanded.filter(|value| !value.trim().is_empty()) else {
+                continue;
+            };
+            if short.is_empty()
+                || tweet.urls.iter().any(|url| {
+                    url.url == short
+                        && url.expanded_url.as_deref().is_some_and(|known| {
+                            !known.is_empty() && known != expanded
+                        })
+                })
+            {
+                continue;
+            }
+            let mut present = false;
+            for url in tweet.urls.iter_mut().filter(|url| url.url == short) {
+                present = true;
+                if url.expanded_url.as_deref().is_none_or(str::is_empty) {
+                    url.expanded_url = Some(expanded.to_owned());
+                }
+            }
+            if !present {
+                tweet.urls.push(TweetUrl {
+                    url: short.to_owned(),
+                    expanded_url: Some(expanded.to_owned()),
+                    display_url: None,
+                });
+            }
+        }
     }
 
     pub(crate) fn status_note_preview(tweet: &Tweet) -> Option<&str> {
@@ -2071,6 +2119,60 @@ mod tests {
                 .full_text
                 .ends_with("https://t.co/preview")
         );
+    }
+
+    #[test]
+    fn confirmed_notes_add_unambiguous_url_destinations_and_preserve_status_sources() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let preview = "A long report about the coastal census…";
+        let body = "A long report about the coastal census with https://t.co/tail and https://t.co/fill.";
+        write_part(&data, "tweets.js", &serde_json::json!([{"tweet":{
+            "id_str":"status", "created_at":"Fri Jan 09 15:12:21 +0000 2026",
+            "full_text":preview, "entities":{"urls":[
+                {"url":"https://t.co/source", "expanded_url":"https://example.org/originalsource"},
+                {"url":"https://t.co/fill"}
+            ]}
+        }}]));
+        let note = serde_json::json!({"noteTweet":{
+            "noteTweetId":"n", "createdAt":"2026-01-09T15:12:21.500Z", "core":{
+                "text":body, "urls":[
+                    {"shortUrl":"https://t.co/tail", "expandedUrl":"https://example.org/oystercatcherreference"},
+                    {"shortUrl":"https://t.co/tail", "expandedUrl":"https://example.org/oystercatcherreference"},
+                    {"shortUrl":"https://t.co/fill", "expandedUrl":"https://example.org/filledreference"},
+                    {"shortUrl":"https://t.co/source", "expandedUrl":"https://example.org/conflictingsource"},
+                    {"shortUrl":"https://t.co/conflict", "expandedUrl":"https://example.org/ambiguousone"},
+                    {"shortUrl":"https://t.co/conflict", "expandedUrl":"https://example.org/ambiguoustwo"}
+                ]
+            }
+        }});
+        write_part(&data, "note-tweet.js", &serde_json::json!([note]));
+        let parser = ArchiveParser::new(dir.path());
+        let archive = parser.parse_tweet_archive().unwrap();
+        let tweet = &archive.tweets[0];
+        assert_eq!(tweet.full_text, body);
+        assert_eq!(tweet.urls.len(), 3);
+        let text = tweet.searchable_text();
+        for destination in ["originalsource", "oystercatcherreference", "filledreference"] {
+            assert!(text.contains(destination), "{text}");
+        }
+        for unsupported in ["conflictingsource", "ambiguousone", "ambiguoustwo"] {
+            assert!(!text.contains(unsupported), "{text}");
+        }
+        assert_eq!(archive.original_previews[&0], preview);
+        assert_eq!(archive.original_urls[&0].len(), 2);
+        assert!(archive.original_urls[&0][1].expanded_url.is_none());
+
+        let competing = serde_json::json!({"noteTweet":{
+            "noteTweetId":"other", "createdAt":"2026-01-09T15:12:21Z",
+            "core":{"text":format!("{body} Another continuation.")}
+        }});
+        write_part(&data, "note-tweet.js", &serde_json::json!([note, competing]));
+        let ambiguous = parser.parse_tweet_archive().unwrap();
+        assert_eq!(ambiguous.tweets[0].full_text, preview);
+        assert_eq!(ambiguous.tweets[0].urls, archive.original_urls[&0]);
+        assert!(ambiguous.original_urls.is_empty());
     }
 
     #[test]

@@ -110,6 +110,8 @@ Key responsibilities:
 - Handle missing/optional fields gracefully
 - Parallel parsing with rayon for large archives
 
+A uniquely matched long-form Note supplies both its authored body and unambiguous archived URL destinations. The parser snapshots the status's original body and URL entities before enrichment. `storage::notes` reconciles those snapshots against persisted Note variants on every affected import, including imports containing only Notes. Restoring the baseline before matching prevents a previously derived link from becoming status-owned evidence. URL-only changes use the same stored search projection as body changes, updating lexical results and invalidating affected embedding slots transactionally. Schema v17 adds original URL provenance to `archive_note_sources`; migration preserves existing vectors until an import changes their searchable input.
+
 ### search.rs - Tantivy Search Engine
 
 Schema design:

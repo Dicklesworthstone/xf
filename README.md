@@ -1098,7 +1098,9 @@ Each document type has specific fields indexed for search:
 
 #### Tweets
 
-Long-form bodies in `note-tweet.js` and `deleted-note-tweet.js`, including numbered parts, are recovered when a unique creation-time and complete-preview match identifies the original tweet. The restored text is searchable through both keyword indexing and vector chunks while retaining the original tweet ID and metadata. Ambiguous or unmatched notes leave the existing text intact and produce a count-only warning.
+Long-form bodies in `note-tweet.js` and `deleted-note-tweet.js`, including numbered parts, are recovered when a unique creation-time and complete-preview match identifies the original tweet. The restored text is searchable through both keyword indexing and vector chunks while retaining the original tweet ID and metadata. Ambiguous or unmatched notes produce a count-only warning instead of supplying a new body.
+
+Confirmed Notes also contribute unambiguous archived link destinations, including links beyond the status preview. Those destinations appear in URL metadata and the shared input for keyword search, embeddings, and reranking; the restored `full_text` keeps the authored body. Original status URLs are recorded separately, so later conflicting matches or Note revisions can remove derived destinations without losing the status's own links. Reindex an existing archive to recover these Note-only destinations in previously imported tweets. Changes invalidate affected vectors through the normal incremental update path.
 
 | Field | Indexed | Stored | Notes |
 |-------|---------|--------|-------|
