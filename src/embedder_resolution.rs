@@ -34,7 +34,7 @@ use crate::model_registry::{
     EMBEDDER_E5_SMALL, EMBEDDER_HASH_FNV1A_384, EMBEDDER_MINILM_L6_V2, EMBEDDER_NOMIC_V15,
     EMBEDDER_STATIC_MRL_EN_V1, EmbedderConfig, ModelRegistry,
 };
-use crate::storage::{EMBEDDING_PIPELINE_REVISION, Storage};
+use crate::storage::Storage;
 use anyhow::Context as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -797,6 +797,9 @@ pub fn plan_query_embedder_for_model(
 
 /// Only these models changed document instructions or MRL processing. Legacy
 /// indexes from unaffected models retain their existing query behavior.
+/// Retrieval v3 preserves additional document text but shares v2's query
+/// instructions and vector geometry. Such indexes can still be searched while
+/// a later indexing pass repairs their document inputs.
 fn ensure_current_embedding_pipeline(
     storage: &Storage,
     model_id: &str,
@@ -811,7 +814,7 @@ fn ensure_current_embedding_pipeline(
     }
     let revision = storage.get_embedding_pipeline_revision(model_id)?;
     anyhow::ensure!(
-        revision.as_deref() == Some(EMBEDDING_PIPELINE_REVISION),
+        matches!(revision.as_deref(), Some("retrieval-v2" | "retrieval-v3")),
         "The {model_id} index for '{}' uses an incompatible embedding pipeline ({}); \
          rerun 'xf index <archive>' with the same model, dimensions, and tier options \
          before semantic search",
@@ -1899,7 +1902,7 @@ mod tests {
     }
 
     #[test]
-    fn affected_indexes_require_current_publication_before_query_inference() -> anyhow::Result<()> {
+    fn affected_indexes_require_compatible_publication_before_query_inference() -> anyhow::Result<()> {
         for model_id in ["default", "fast", "quality"] {
             for (model, canonical) in [
                 (EMBEDDER_E5_SMALL, EMBEDDER_E5_SMALL),
@@ -1924,8 +1927,16 @@ mod tests {
                 assert!(error.contains(canonical), "{error}");
                 assert!(error.contains("xf index"), "{error}");
 
-                storage.set_meta(&format!("embedding_pipeline.{model_id}"), "legacy-v1")?;
-                assert!(tier_query_config(&storage, model_id, None, None, 2).is_err());
+                for revision in ["legacy-v1", "retrieval-v1", "retrieval-v4", "unknown"] {
+                    storage.set_meta(&format!("embedding_pipeline.{model_id}"), revision)?;
+                    assert!(tier_query_config(&storage, model_id, None, None, 2).is_err());
+                }
+
+                // The document-fidelity upgrade does not change query geometry.
+                storage.set_meta(&format!("embedding_pipeline.{model_id}"), "retrieval-v2")?;
+                let config = tier_query_config(&storage, model_id, None, None, 2)?;
+                assert_eq!(config.model, canonical);
+                assert_eq!(config.dimensions, Some(2));
 
                 let stage = storage.stage_embedding_slot(model_id, false)?;
                 stage.storage().store_embedding_with_model(

@@ -350,7 +350,6 @@ impl EmbeddingPass<'_> {
         model_name: &str,
         dimensions: Option<usize>,
     ) -> anyhow::Result<()> {
-        use crate::canonicalize::canonicalize_for_embedding;
         use crate::embedder::Embedder;
         use crate::model_registry::ModelRegistry;
 
@@ -431,18 +430,17 @@ impl EmbeddingPass<'_> {
                     completed_docs += 1;
                     continue;
                 }
-                let canonical = canonicalize_for_embedding(text);
-                if canonical.is_empty() {
+                if text.trim().is_empty() {
                     completed_docs += 1;
                     continue;
                 }
                 retained.push((doc_id.as_str(), *doc_type, false));
-                let hash = crate::embedding_content_hash(embedder, &canonical);
+                let hash = crate::embedding_content_hash(embedder, text);
                 if stage.whole_document_matches(doc_id, doc_type, &hash)? {
                     completed_docs += 1;
                     continue;
                 }
-                candidates.push((doc_id.clone(), *doc_type, canonical, hash));
+                candidates.push((doc_id.clone(), *doc_type, text.clone(), hash));
             }
 
             stage.record_documents(&retained)?;
@@ -827,6 +825,70 @@ mod tests {
                 assert_eq!(job.status, crate::storage::EmbeddingJobStatus::Completed);
                 assert_eq!((job.completed_docs, job.total_docs), (0, 0));
                 assert_eq!(storage.embedding_count_for_model(&job.model_id)?, 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_preserves_short_code_and_link_inputs_in_each_slot() -> anyhow::Result<()> {
+        use crate::embedder::Embedder;
+        use crate::hash_embedder::HashEmbedder;
+        use crate::model::{GrokMessage, Like};
+        use crate::storage::EmbeddingJobStatus;
+        use crate::vector::{VectorIndex, vector_index_filename};
+
+        let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("archive.db");
+        let mut storage = Storage::open(&db_path)?;
+        let text = format!(
+            "```txt\n{}quasarneedle\n{}```\n[report](https://example.test/orbitaltarget)",
+            "x\n".repeat(20),
+            "y\n".repeat(10)
+        );
+        storage.store_grok_messages(&[GrokMessage {
+            chat_id: "chat".into(),
+            message: text.clone(),
+            sender: "user".into(),
+            created_at: chrono::DateTime::UNIX_EPOCH,
+            grok_mode: None,
+        }])?;
+        storage.store_likes(&[Like {
+            tweet_id: "blank".into(),
+            full_text: Some(" \n\t ".into()),
+            expanded_url: None,
+        }])?;
+        let embedder = HashEmbedder::default();
+        assert!(!crate::document_needs_chunks(&embedder, "chat", "grok", &text)?);
+        let query = embedder.embed("quasarneedle orbitaltarget")?;
+        let legacy = embedder.embed(&crate::canonicalize::canonicalize_for_embedding(&text))?;
+        let legacy_score = crate::embedder::dot_product(&query, &legacy);
+        let expected_hash = crate::embedding_content_hash(&embedder, &text);
+        for two_tier in [false, true] {
+            let slots: &[&str] = if two_tier { &["fast", "quality"] } else { &["default"] };
+            let config = EmbeddingJobConfig {
+                db_path: db_path.clone(),
+                index_path: directory.path().join("index"),
+                two_tier,
+                fast_model: Some("hash".into()),
+                quality_model: Some("hash".into()),
+            };
+            let submission = storage.submit_embedding_jobs(&db_path.to_string_lossy(), slots, 2)?;
+            EmbeddingWorker::process_job(&config, &submission, None)?;
+            for job_id in submission.job_ids {
+                let job = storage.get_embedding_job(job_id)?.unwrap();
+                assert_eq!(job.status, EmbeddingJobStatus::Completed);
+                assert_eq!((job.completed_docs, job.total_docs), (2, 2));
+                assert_eq!(storage.embedding_count_for_model(&job.model_id)?, 1);
+                let index = VectorIndex::load_named(
+                    &config.index_path, vector_index_filename(&job.model_id)?,
+                )?.unwrap();
+                let hits = index.search_top_k(&query, 10, Some(&["grok"]));
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].doc_id, "chat_0_0_user");
+                assert!(hits[0].score > legacy_score);
+                let hashes = storage.load_embedding_hashes_by_doc_for_model(&job.model_id)?;
+                assert_eq!(hashes[&hits[0].doc_id]["grok"], expected_hash);
             }
         }
         Ok(())

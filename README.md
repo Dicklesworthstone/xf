@@ -1179,7 +1179,7 @@ archive. Ordinary `user` and `assistant` IDs stay unchanged.
 
 ### Embedding Strategy
 
-All content is stored and keyword-indexed in full. Post embeddings cover the original text with overlapping chunks, including long-post tails and code blocks. Other content types use the canonicalization pipeline below.
+All content is stored and keyword-indexed in full. Embeddings preserve the complete searchable text of tweets, likes, DMs, Grok messages, and bookmarks. Documents that exceed a model window use overlapping chunks; shorter documents stay on the batched path without dropping code, Markdown link destinations, or brief replies.
 
 Tweet search also includes the authored descriptions of attached images and videos
 when those descriptions are present in the archive. Keyword, semantic, and hybrid
@@ -1206,7 +1206,7 @@ keyword index and reindex the archive to regenerate the affected embeddings.
 | DM | `text` and shared destinations | Full message text and expanded links, including URL-only records |
 | Grok | `message` | Full response text |
 
-Empty or trivial messages (e.g., "OK", "Thanks") are filtered from embeddings but still searchable via keyword search.
+Whitespace-only non-post documents are skipped. Brief replies such as "OK" and "Thanks" remain eligible for both keyword search and embeddings.
 
 ## Security & Privacy
 
@@ -1462,24 +1462,29 @@ Where:
 xf search "productivity tips"
 ```
 
-### Text Canonicalization
+### Document Coverage and Query Canonicalization
 
-Posts use overlapping windows of at most 800 Unicode characters, with 20% overlap.
+Long documents of every archive type use overlapping windows of at most 800 Unicode characters, with 20% overlap.
 FastEmbed models also tokenize each window without truncation and require it to fit
 within 224 tokens (including special tokens), or the model's smaller configured
 limit. The original UTF-8 byte offsets and content hashes are stored with each
-vector. No part of a long post or code block is discarded.
+vector. No part of a long document or code block is discarded.
 
-Semantic search scores each post by its best matching chunk **before** selecting
-the top results. Hybrid search then combines one semantic rank per post with its
-keyword rank. Results retain the original post ID and full text, without duplicates
-or extra fusion votes for long posts. Changed posts replace their complete chunk
-set atomically; unchanged chunk manifests are reused. Build a fresh snapshot using
-new `--db` and `--index` paths with `xf index /path/to/archive --semantic
---sync-embeddings` to replace legacy truncated post vectors while retaining the
-previous snapshot. Synchronous, two-tier, and daemon indexing use this path.
+Semantic search scores each document by its best matching chunk **before** selecting
+the top results. Hybrid search then combines one semantic rank per document with
+its keyword rank. Results retain the original typed identity and full text, without
+duplicates or extra fusion votes for long documents. Changed documents replace
+their complete chunk set atomically; unchanged chunk manifests are reused.
+Synchronous, two-tier, and daemon indexing use this path.
 
-Queries and non-post content retain the normalization pipeline:
+Short documents use their original searchable text for hashing and batch inference.
+Reindex with the same model options to repair embeddings produced by the older
+lossy preprocessing pipeline. The pipeline revision forces a source scan; changed
+input hashes repair affected records while preserving reusable vectors. Subsequent
+unchanged runs reuse the repaired slot. Existing v2 indexes with compatible query
+instructions and vector geometry remain searchable during this upgrade.
+
+Queries retain the normalization pipeline:
 
 1. **Unicode NFC**: Normalize composed characters
 2. **Strip Markdown**: Remove `**bold**`, `*italic*`, `[links](url)`, headers
@@ -1488,7 +1493,7 @@ Queries and non-post content retain the normalization pipeline:
 5. **Filter Low-Signal**: Skip trivial content ("OK", "Thanks", "Done")
 6. **Truncate**: Cap at 2000 characters before model tokenization
 
-This ensures semantically equivalent text produces identical embeddings.
+This normalizes query phrasing without changing the archived document inputs.
 
 ### Model Input Conventions and Upgrades
 
@@ -1784,7 +1789,7 @@ On a typical archive (12,000 tweets, 40,000 likes):
 - Fast hardware conversion on modern CPUs
 
 **6. Content Hashing for Dedup**
-- SHA256 hash of canonicalized text
+- SHA256 hash of complete model-prepared document input
 - Skip re-embedding unchanged content on re-index
 - Incremental updates are fast
 

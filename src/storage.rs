@@ -26,7 +26,7 @@ use tracing::info;
 const SCHEMA_VERSION: i32 = 19;
 
 /// Input preparation and vector geometry used by newly published embeddings.
-pub const EMBEDDING_PIPELINE_REVISION: &str = "retrieval-v2";
+pub const EMBEDDING_PIPELINE_REVISION: &str = "retrieval-v3";
 
 // SQLite default limit on host parameters is usually 999 or 32766.
 // We use a safe batch size to avoid "too many SQL variables" errors.

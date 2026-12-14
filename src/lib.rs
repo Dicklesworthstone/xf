@@ -537,7 +537,6 @@ pub fn generate_two_tier_embeddings(
 /// Panics only if the progress bar template is invalid (a programming error).
 #[allow(clippy::too_many_lines)]
 pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConfig) -> Result<()> {
-    use crate::canonicalize::canonicalize_for_embedding;
     use crate::embedder::Embedder;
     use colored::Colorize;
     use indicatif::{ProgressBar, ProgressStyle};
@@ -634,9 +633,10 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
                 }
                 continue;
             }
-            // Canonicalize text
-            let canonical = canonicalize_for_embedding(text);
-            if canonical.is_empty() {
+            // Preserve the complete source just as the chunked path does.
+            // Canonicalization can discard code lines and Markdown destinations
+            // even when the document fits in one model window.
+            if text.trim().is_empty() {
                 skipped_count += 1;
                 if let Some(ref pb) = pb {
                     pb.inc(1);
@@ -646,7 +646,7 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
 
             // Compute content hash for deduplication
             retained.push((doc_id.as_str(), *doc_type, false));
-            let hash = embedding_content_hash(embedder, &canonical);
+            let hash = embedding_content_hash(embedder, text);
 
             // Skip if this doc already has the same content hash.
             if stage.whole_document_matches(doc_id, doc_type, &hash)? {
@@ -656,7 +656,7 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
                 }
                 continue;
             }
-            candidates.push((doc_id.clone(), *doc_type, canonical, hash));
+            candidates.push((doc_id.clone(), *doc_type, text.clone(), hash));
             if let Some(ref pb) = pb {
                 pb.inc(1);
             }
@@ -1048,7 +1048,6 @@ fn generate_embeddings_for_model(
     config: &EmbeddingConfig,
     model_id: &str,
 ) -> Result<()> {
-    use crate::canonicalize::canonicalize_for_embedding;
     use crate::embedder::Embedder;
     use colored::Colorize;
     use indicatif::{ProgressBar, ProgressStyle};
@@ -1123,8 +1122,7 @@ fn generate_embeddings_for_model(
                 }
                 continue;
             }
-            let canonical = canonicalize_for_embedding(text);
-            if canonical.is_empty() {
+            if text.trim().is_empty() {
                 skipped_count += 1;
                 if let Some(ref pb) = pb {
                     pb.inc(1);
@@ -1132,7 +1130,7 @@ fn generate_embeddings_for_model(
                 continue;
             }
             retained.push((doc_id.as_str(), *doc_type, false));
-            let hash = embedding_content_hash(embedder, &canonical);
+            let hash = embedding_content_hash(embedder, text);
             if stage.whole_document_matches(doc_id, doc_type, &hash)? {
                 skipped_count += 1;
                 if let Some(ref pb) = pb {
@@ -1140,7 +1138,7 @@ fn generate_embeddings_for_model(
                 }
                 continue;
             }
-            candidates.push((doc_id.clone(), *doc_type, canonical, hash));
+            candidates.push((doc_id.clone(), *doc_type, text.clone(), hash));
             if let Some(ref pb) = pb {
                 pb.inc(1);
             }
@@ -1491,6 +1489,148 @@ mod tests {
         let stage = storage.stage_embedding_slot(slot, true)?;
         storage.publish_embedding_slot(stage, slot, name)?;
         assert!(!reusable(name, width)?);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn short_documents_keep_code_and_link_targets_through_rebuilds() -> Result<()> {
+        use crate::{EmbeddingConfig, generate_embeddings_with_config};
+
+        let mut storage = Storage::open_memory()?;
+        let embedder = HashEmbedder::default();
+        let original = format!(
+            "```txt\n{}quasarneedle\n{}```\n[report](https://example.test/oldtarget)",
+            "x\n".repeat(20),
+            "y\n".repeat(10)
+        );
+        let edited = original
+            .replace("quasarneedle", "pulsarneedle")
+            .replace("oldtarget", "newtarget");
+        assert_eq!(original.len(), edited.len());
+        assert_eq!(
+            canonicalize_for_embedding(&original),
+            canonicalize_for_embedding(&edited)
+        );
+        assert!(!canonicalize_for_embedding(&original).contains("quasarneedle"));
+        assert!(!canonicalize_for_embedding(&original).contains("oldtarget"));
+        let config = EmbeddingConfig {
+            show_progress: false,
+            two_tier: true,
+            fast_model: Some("hash".into()),
+            quality_model: Some("hash".into()),
+            ..EmbeddingConfig::default()
+        };
+        let slots = ["default", "fast", "quality"];
+        let mut previous_generations = [None, None, None];
+
+        for (attempt, text) in [&original, &edited, &edited].into_iter().enumerate() {
+            storage.store_likes(&[
+                Like {
+                    tweet_id: "same".into(),
+                    full_text: Some(text.clone()),
+                    expanded_url: None,
+                },
+                Like {
+                    tweet_id: "blank".into(),
+                    full_text: Some(" \n\t ".into()),
+                    expanded_url: None,
+                },
+            ])?;
+            storage.store_dm_conversations(&[DmConversation {
+                conversation_id: "thread".into(),
+                messages: vec![DirectMessage {
+                    id: "same".into(),
+                    conversation_id: "thread".into(),
+                    sender_id: "self".into(),
+                    recipient_id: "other".into(),
+                    text: text.clone(),
+                    created_at: DateTime::UNIX_EPOCH,
+                    urls: Vec::new(),
+                    media_urls: Vec::new(),
+                    media_paths: Default::default(),
+                }],
+            }])?;
+            storage.store_grok_messages(&[GrokMessage {
+                chat_id: "chat".into(),
+                message: text.clone(),
+                sender: "user".into(),
+                created_at: DateTime::UNIX_EPOCH,
+                grok_mode: None,
+            }])?;
+            storage.store_bookmarks(&[crate::model::Bookmark {
+                tweet_id: "same".into(),
+                full_text: Some(text.clone()),
+            }])?;
+            for kind in ["like", "dm", "grok", "bookmark"] {
+                assert!(!super::document_needs_chunks(&embedder, "same", kind, text)?);
+            }
+
+            if attempt == 0 {
+                // Model identity and complete input scans are valid, but these
+                // old vectors contain only the lossy canonicalized body.
+                for (position, slot) in slots.iter().enumerate() {
+                    let stage = storage.stage_embedding_slot(slot, false)?;
+                    let mut documents = storage.embedding_documents();
+                    while let Some(batch) = documents.next_batch()? {
+                        for (id, body, kind) in batch {
+                            let legacy = canonicalize_for_embedding(&body);
+                            if legacy.is_empty() {
+                                continue;
+                            }
+                            let hash = super::embedding_content_hash(&embedder, &legacy);
+                            let vector = embedder.embed_document(&legacy)?;
+                            stage.storage().store_embedding_with_model(
+                                &id, kind, &vector, Some(&hash), slot,
+                            )?;
+                            stage.record_documents(&[(&id, kind, false)])?;
+                        }
+                    }
+                    let stage = stage.finish_scan(documents, embedder.dimension())?;
+                    storage.publish_embedding_slot(stage, slot, embedder.model_name())?;
+                    storage.set_meta(&format!("embedding_pipeline.{slot}"), "retrieval-v2")?;
+                    let key = format!("embedding_complete.{slot}");
+                    let mut complete: serde_json::Value =
+                        serde_json::from_str(&storage.get_meta(&key)?.unwrap())?;
+                    complete["pipeline"] = serde_json::Value::String("retrieval-v2".into());
+                    storage.set_meta(&key, &serde_json::to_string(&complete)?)?;
+                    previous_generations[position] = storage.get_embedding_generation(slot)?;
+                    assert!(storage
+                        .reusable_embedding_slot(slot, embedder.model_name(), embedder.dimension(), None)?
+                        .is_none());
+                }
+            }
+
+            generate_embeddings(&storage, false)?;
+            generate_embeddings_with_config(&storage, &config)?;
+            let expected = embedder.embed_document(text)?;
+            let expected_hash = super::embedding_content_hash(&embedder, text);
+            for (position, slot) in slots.iter().enumerate() {
+                let vectors = storage.load_all_embeddings_filtered(Some(slot))?;
+                let mut kinds: Vec<&str> = vectors.iter().map(|(_, kind, _)| kind.as_str()).collect();
+                kinds.sort_unstable();
+                assert_eq!(kinds, ["bookmark", "dm", "grok", "like"]);
+                let hashes = storage.load_embedding_hashes_by_doc_for_model(slot)?;
+                for (id, kind, vector) in &vectors {
+                    assert_eq!(hashes[id][kind], expected_hash, "{slot} {kind}/{id}");
+                    assert_eq!(vector.len(), expected.len());
+                    assert!(vector.iter().zip(&expected).all(|(actual, expected)| {
+                        (*actual - *expected).abs() < 0.001
+                    }), "{slot} {kind}/{id}: full source must reach inference");
+                }
+                let generation = storage.get_embedding_generation(slot)?;
+                assert!(generation.is_some());
+                if attempt < 2 {
+                    assert_ne!(generation, previous_generations[position]);
+                } else {
+                    assert_eq!(generation, previous_generations[position]);
+                }
+                previous_generations[position] = generation;
+                assert!(storage
+                    .reusable_embedding_slot(slot, embedder.model_name(), embedder.dimension(), None)?
+                    .is_some());
+            }
+        }
         Ok(())
     }
 

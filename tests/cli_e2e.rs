@@ -4257,7 +4257,7 @@ fn bookmark_metadata_revisions_refresh_search_and_all_vector_slots() -> anyhow::
         .find(|(doc_id, kind, _)| doc_id == &bookmark_id && kind == "bookmark")
         .unwrap()
         .2;
-    let expected = HashEmbedder::default().embed(&canonicalize_for_embedding(&initial_text))?;
+    let expected = HashEmbedder::default().embed(&initial_text)?;
     assert_eq!(bookmark_vector.len(), expected.len());
     assert!(
         bookmark_vector
@@ -5188,7 +5188,7 @@ fn shared_link_destinations_flow_through_indexing_search_and_raw_exports() {
                 .find(|(doc_id, doc_type, _)| doc_id == id && doc_type == kind)
                 .unwrap()
                 .2;
-            let expected = embedder.embed(&canonicalize_for_embedding(&text)).unwrap();
+            let expected = embedder.embed(&text).unwrap();
             assert_eq!(vector.len(), expected.len());
             assert!(
                 vector
