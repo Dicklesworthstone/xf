@@ -846,3 +846,162 @@ fn federated_http_uses_one_global_page_and_keeps_overlapping_transcripts_private
     assert!(String::from_utf8_lossy(&output.stderr).contains("Duplicate archive database"));
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn local_inference_refreshes_queries_and_vector_generations_without_restarting_http()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("archive.db");
+    let index = dir.path().join("index");
+    std::fs::create_dir(&index)?;
+    let mut storage = Storage::open(&db)?;
+    let original = "orbital telescope spectroscopy";
+    let retained = "coastal tidepool oystercatcher";
+    let revised = "botanical mycology chanterelle";
+    let like = |id: &str, text: &str| Like {
+        tweet_id: id.into(),
+        full_text: Some(text.into()),
+        expanded_url: None,
+    };
+    storage.store_likes(&[like("mutable", original), like("retained", retained)])?;
+
+    let rebuild = |storage: &Storage, dimension| -> anyhow::Result<()> {
+        xf::generate_embeddings_with_config(
+            storage,
+            &xf::EmbeddingConfig {
+                show_progress: false,
+                model: Some("hash".into()),
+                dimensions: Some(dimension),
+                ..xf::EmbeddingConfig::default()
+            },
+        )?;
+        xf::generate_embeddings_with_config(
+            storage,
+            &xf::EmbeddingConfig {
+                show_progress: false,
+                dimensions: Some(dimension),
+                two_tier: true,
+                fast_model: Some("hash".into()),
+                quality_model: Some("hash".into()),
+                ..xf::EmbeddingConfig::default()
+            },
+        )?;
+        for slot in ["default", "fast", "quality"] {
+            xf::vector::write_vector_index_named(
+                &index,
+                storage,
+                xf::vector::vector_index_filename(slot)?,
+                Some(slot),
+            )?;
+        }
+        storage.set_primary_embedding_model_id("default")?;
+        Ok(())
+    };
+    rebuild(&storage, 128)?;
+
+    let archive_command = || {
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("xf"));
+        command
+            .arg("--db")
+            .arg(&db)
+            .arg("--index")
+            .arg(&index)
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("XF_DAEMON", "false")
+            .env("XF_MODEL", "hash")
+            .env("XF_TWO_TIER_FAST_MODEL", "hash")
+            .env("XF_TWO_TIER_QUALITY_MODEL", "hash")
+            .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "10000")
+            .env("XF_RERANKER", "none")
+            .env_remove("XF_RERANK")
+            .env_remove("XF_DIMS");
+        command
+    };
+    let (_service, address) =
+        start(archive_command().args(["serve", "--port", "0", "--workers", "2"]))?;
+    let modes = [
+        ("mode=semantic", vec!["--mode", "semantic"]),
+        ("mode=hybrid", vec!["--mode", "hybrid"]),
+        ("fast_only=true", vec!["--fast-only"]),
+        ("quality_only=true", vec!["--quality-only"]),
+        ("mode=two-tier", vec!["--mode", "two-tier"]),
+    ];
+    let search = |query: &str, mode: &str, limit| {
+        get(
+            &address,
+            &format!(
+                "/v1/search?q={}&types=like&{mode}&limit={limit}&fields=id,text",
+                query.replace(' ', "+")
+            ),
+            "test-archive",
+        )
+    };
+
+    // Alternating queries must produce their own embeddings on every HTTP
+    // worker, even when all three slots share one model configuration.
+    for (mode, _) in &modes {
+        for (id, text) in [("mutable", original), ("retained", retained)] {
+            assert_eq!(
+                search(text, mode, 1)?,
+                (200, serde_json::json!([{"id": id, "text": text}])),
+                "{mode}: {text}"
+            );
+        }
+    }
+
+    // Leave all mmap files in place while the transaction removes the edited
+    // record's vectors. A cached model must not imply a cached source snapshot.
+    let files: Vec<_> = ["default", "fast", "quality"]
+        .into_iter()
+        .map(|slot| -> anyhow::Result<_> {
+            let filename = xf::vector::vector_index_filename(slot)?;
+            Ok((slot, filename, std::fs::read(index.join(filename))?))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    storage.store_likes(&[like("mutable", revised)])?;
+    for (slot, filename, bytes) in &files {
+        assert_eq!(std::fs::read(index.join(filename))?, *bytes);
+        assert_eq!(storage.embedding_count_for_model(slot)?, 1);
+        assert!(
+            xf::vector::VectorIndex::load_current_named(&index, &storage, filename, slot)?.is_none()
+        );
+    }
+    for (mode, _) in &modes {
+        let (status, rows) = search(original, mode, 20)?;
+        assert_eq!(status, 200, "{mode}: {rows}");
+        assert!(
+            rows.as_array().unwrap().iter().all(|row| row["id"] != "mutable"),
+            "{mode} reused a vector for the previous body: {rows}"
+        );
+    }
+    let (status, rows) = search(revised, "mode=hybrid", 20)?;
+    assert_eq!(status, 200, "{rows}");
+    assert!(rows.as_array().unwrap().iter().any(|row| {
+        row["id"] == "mutable" && row["text"] == revised
+    }));
+
+    // Rebuild at a different width while keeping the same HTTP process alive.
+    // Metadata must select a new query configuration, while source hydration
+    // and every tier read the freshly published vector generations.
+    rebuild(&storage, 256)?;
+    for (mode, cli_flags) in &modes {
+        for (id, text) in [("retained", retained), ("mutable", revised)] {
+            let (status, rows) = search(text, mode, 1)?;
+            assert_eq!(status, 200, "{mode}: {rows}");
+            assert_eq!(rows, serde_json::json!([{"id": id, "text": text}]));
+            let expected = archive_command()
+                .args(["search", text, "--types", "like", "--limit", "1"])
+                .args(cli_flags)
+                .args(["--fields", "id,text", "--format", "json"])
+                .output()?;
+            anyhow::ensure!(
+                expected.status.success(),
+                "{}",
+                String::from_utf8_lossy(&expected.stderr)
+            );
+            assert_eq!(rows, serde_json::from_slice::<Value>(&expected.stdout)?);
+        }
+    }
+    Ok(())
+}

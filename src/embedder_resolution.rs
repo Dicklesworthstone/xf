@@ -66,6 +66,181 @@ struct QueryVectorKey {
     require_daemon: bool,
 }
 
+impl QueryVectorKey {
+    fn new(
+        config: &EmbedderConfig,
+        query: &str,
+        prefer_daemon: bool,
+        require_daemon: bool,
+    ) -> Self {
+        Self {
+            model: ModelRegistry::canonical_name(&config.model)
+                .unwrap_or(&config.model)
+                .to_owned(),
+            dimensions: config.dimensions,
+            cache_dir: config.cache_dir.clone(),
+            query: query.to_owned(),
+            prefer_daemon,
+            require_daemon,
+        }
+    }
+}
+
+impl QueryVectorCache {
+    fn get_or_compute(
+        &self,
+        key: QueryVectorKey,
+        compute: impl FnOnce() -> anyhow::Result<Vec<f32>>,
+    ) -> anyhow::Result<Vec<f32>> {
+        if let Some(vector) = self.vectors.lock().get(&key).cloned() {
+            return Ok(vector);
+        }
+        let vector = compute()?;
+        Ok(self.vectors.lock().entry(key).or_insert(vector).clone())
+    }
+}
+
+/// Maximum distinct local query models retained or loading in one service.
+const QUERY_MODEL_CACHE_CAPACITY: usize = 3;
+
+/// Bounded local-model reuse across requests and independently indexed archives.
+///
+/// Entries contain model configuration and weights, never query text or result
+/// vectors. Callers still resolve each archive's model and validate its embedding
+/// generations. A warm daemon is attempted before leasing or locking any local
+/// model. Different local models load and infer without holding the cache lock.
+#[derive(Default)]
+pub struct QueryInferenceCache {
+    entries: parking_lot::Mutex<Vec<CachedQueryInference>>,
+}
+
+struct CachedQueryInference {
+    key: QueryModelKey,
+    inference: Arc<parking_lot::Mutex<QueryInference>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct QueryModelKey {
+    model: String,
+    dimensions: Option<usize>,
+    cache_dir: Option<std::path::PathBuf>,
+    show_progress: bool,
+}
+
+impl QueryModelKey {
+    fn new(config: &EmbedderConfig) -> Self {
+        Self {
+            model: ModelRegistry::canonical_name(&config.model)
+                .unwrap_or(&config.model)
+                .to_owned(),
+            dimensions: config.dimensions,
+            cache_dir: config.cache_dir.clone(),
+            show_progress: config.show_progress,
+        }
+    }
+}
+
+impl QueryInferenceCache {
+    /// Embed with reusable local weights and optional request-scoped vectors.
+    ///
+    /// At most three distinct local models may be retained or loading. When all
+    /// entries are leased, another model returns an availability error instead
+    /// of starting an unbounded cold load. Only idle entries may be evicted.
+    ///
+    /// # Errors
+    ///
+    /// Returns required-daemon failures, invalid vectors, local loading or
+    /// inference failures, or an error when every local model slot is in use.
+    pub fn embed(
+        &self,
+        config: &EmbedderConfig,
+        text: &str,
+        prefer_daemon: bool,
+        require_daemon: bool,
+        vectors: Option<&QueryVectorCache>,
+    ) -> anyhow::Result<Vec<f32>> {
+        self.embed_with_loader(
+            config,
+            text,
+            prefer_daemon,
+            require_daemon,
+            vectors,
+            |config| ModelRegistry::new().cached_embedder(config),
+        )
+    }
+
+    fn embed_with_loader(
+        &self,
+        config: &EmbedderConfig,
+        text: &str,
+        prefer_daemon: bool,
+        require_daemon: bool,
+        vectors: Option<&QueryVectorCache>,
+        load: impl FnOnce(&EmbedderConfig) -> EmbedderResult<Box<dyn Embedder>>,
+    ) -> anyhow::Result<Vec<f32>> {
+        let compute = || {
+            if let Some(vector) = daemon_query(config, text, prefer_daemon, require_daemon)? {
+                return Ok(vector);
+            }
+            let model = self.lease(config)?;
+            let mut inference = model.lock();
+            inference.embed_locally(text, load)
+        };
+        match vectors {
+            Some(vectors) => vectors.get_or_compute(
+                QueryVectorKey::new(config, text, prefer_daemon, require_daemon),
+                compute,
+            ),
+            None => compute(),
+        }
+    }
+
+    fn lease(
+        &self,
+        config: &EmbedderConfig,
+    ) -> anyhow::Result<Arc<parking_lot::Mutex<QueryInference>>> {
+        let key = QueryModelKey::new(config);
+        let mut entries = self.entries.lock();
+        if let Some(position) = entries.iter().position(|entry| entry.key == key) {
+            let entry = entries.remove(position);
+            let inference = Arc::clone(&entry.inference);
+            entries.push(entry);
+            return Ok(inference);
+        }
+
+        // Only the map owns an idle entry. Waiters hold their own Arc before
+        // acquiring its model lock, so loading, running and queued inference all
+        // prevent eviction and count toward the fixed capacity.
+        let evicted = if entries.len() == QUERY_MODEL_CACHE_CAPACITY {
+            let position = entries
+                .iter()
+                .position(|entry| Arc::strong_count(&entry.inference) == 1)
+                .ok_or_else(|| {
+                    EmbedderError::Unavailable(
+                        "All local query model slots are in use; retry the search".to_owned(),
+                    )
+                })?;
+            Some(entries.remove(position))
+        } else {
+            None
+        };
+        let inference = Arc::new(parking_lot::Mutex::new(QueryInference::new(config.clone())));
+        // Publish the replacement as busy until its predecessor has released
+        // its weights. Another request must not cold-load this entry while the
+        // evicted native model is still being destroyed.
+        let replacing = inference.lock();
+        entries.push(CachedQueryInference {
+            key,
+            inference: Arc::clone(&inference),
+        });
+        drop(entries);
+        // Releasing large model weights must not hold the map lock either.
+        drop(evicted);
+        drop(replacing);
+        Ok(inference)
+    }
+}
+
 /// Inference for a resolved query model. Local weights are loaded on demand and
 /// reused until the caller replaces this handle when the index generation changes.
 pub struct QueryInference {
@@ -106,21 +281,8 @@ impl QueryInference {
         let Some(cache) = cache else {
             return self.embed(text, prefer_daemon, require_daemon);
         };
-        let key = QueryVectorKey {
-            model: ModelRegistry::canonical_name(&self.config.model)
-                .unwrap_or(&self.config.model)
-                .to_owned(),
-            dimensions: self.config.dimensions,
-            cache_dir: self.config.cache_dir.clone(),
-            query: text.to_owned(),
-            prefer_daemon,
-            require_daemon,
-        };
-        if let Some(vector) = cache.vectors.lock().get(&key).cloned() {
-            return Ok(vector);
-        }
-        let vector = self.embed(text, prefer_daemon, require_daemon)?;
-        Ok(cache.vectors.lock().entry(key).or_insert(vector).clone())
+        let key = QueryVectorKey::new(&self.config, text, prefer_daemon, require_daemon);
+        cache.get_or_compute(key, || self.embed(text, prefer_daemon, require_daemon))
     }
 
     /// Embed a single canonical query, optionally using the model daemon.
@@ -135,53 +297,81 @@ impl QueryInference {
         prefer_daemon: bool,
         require_daemon: bool,
     ) -> anyhow::Result<Vec<f32>> {
+        if let Some(vector) = daemon_query(&self.config, text, prefer_daemon, require_daemon)? {
+            return Ok(vector);
+        }
+        self.embed_locally(text, |config| ModelRegistry::new().cached_embedder(config))
+    }
+
+    fn embed_locally(
+        &mut self,
+        text: &str,
+        load: impl FnOnce(&EmbedderConfig) -> EmbedderResult<Box<dyn Embedder>>,
+    ) -> anyhow::Result<Vec<f32>> {
         let dimension = self
             .config
             .dimensions
             .context("Missing query embedding dimension")?;
-        let is_semantic =
-            ModelRegistry::canonical_name(&self.config.model) != Some(EMBEDDER_HASH_FNV1A_384);
-        if (require_daemon || (prefer_daemon && is_semantic))
-            && let Some(mut client) = crate::daemon::DaemonClient::for_inference(require_daemon)?
-        {
-            let attempt = (|| -> anyhow::Result<Vec<f32>> {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                // The daemon's generic Embed request accepts raw model
-                // inputs. Send the same query instruction as local inference.
-                let input = embedding_input(&self.config.model, text, EmbeddingPurpose::Query);
-                let mut vectors = rt.block_on(client.embed(
-                    &[input.as_ref()],
-                    Some(&self.config.model),
-                    Some(dimension),
-                ))?;
-                anyhow::ensure!(
-                    vectors.len() == 1,
-                    "Daemon returned {} query embeddings, expected 1",
-                    vectors.len()
-                );
-                let embedding = vectors.swap_remove(0);
-                validate_query_embedding(&embedding, dimension)?;
-                Ok(embedding)
-            })();
-            match attempt {
-                Ok(vector) => return Ok(vector),
-                Err(err) if require_daemon => {
-                    return Err(err.context("Required daemon query embedding failed"));
-                }
-                Err(err) => tracing::warn!(
-                    "Daemon query embedding unavailable ({err}); trying the local model"
-                ),
-            }
-        }
         let local = match &mut self.local {
             Some(embedder) => embedder,
-            slot @ None => slot.insert(ModelRegistry::new().cached_embedder(&self.config)?),
+            slot @ None => slot.insert(load(&self.config)?),
         };
         let embedding = local.embed_query(text)?;
         validate_query_embedding(&embedding, dimension)?;
         Ok(embedding)
+    }
+}
+
+/// Try a warm or required daemon before taking any local-model cache locks.
+fn daemon_query(
+    config: &EmbedderConfig,
+    text: &str,
+    prefer_daemon: bool,
+    require_daemon: bool,
+) -> anyhow::Result<Option<Vec<f32>>> {
+    let dimension = config
+        .dimensions
+        .context("Missing query embedding dimension")?;
+    let is_semantic =
+        ModelRegistry::canonical_name(&config.model) != Some(EMBEDDER_HASH_FNV1A_384);
+    if !(require_daemon || (prefer_daemon && is_semantic)) {
+        return Ok(None);
+    }
+    let Some(mut client) = crate::daemon::DaemonClient::for_inference(require_daemon)? else {
+        return Ok(None);
+    };
+    let attempt = (|| -> anyhow::Result<Vec<f32>> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        // The daemon's generic Embed request accepts raw model inputs. Send the
+        // same query instruction as local inference exactly once.
+        let input = embedding_input(&config.model, text, EmbeddingPurpose::Query);
+        let mut vectors = rt.block_on(client.embed(
+            &[input.as_ref()],
+            Some(&config.model),
+            Some(dimension),
+        ))?;
+        anyhow::ensure!(
+            vectors.len() == 1,
+            "Daemon returned {} query embeddings, expected 1",
+            vectors.len()
+        );
+        let embedding = vectors.swap_remove(0);
+        validate_query_embedding(&embedding, dimension)?;
+        Ok(embedding)
+    })();
+    match attempt {
+        Ok(vector) => Ok(Some(vector)),
+        Err(error) if require_daemon => {
+            Err(error.context("Required daemon query embedding failed"))
+        }
+        Err(error) => {
+            tracing::warn!(
+                "Daemon query embedding unavailable ({error}); trying the local model"
+            );
+            Ok(None)
+        }
     }
 }
 
@@ -226,6 +416,7 @@ pub struct QualityQuery {
 pub struct QualityQueryCache {
     resources: Option<QualityResources>,
     query_vectors: Option<Arc<QueryVectorCache>>,
+    query_models: Option<Arc<QueryInferenceCache>>,
 }
 
 struct QualityResources {
@@ -257,9 +448,27 @@ impl QualityQuery {
         self,
         vectors: Option<Arc<QueryVectorCache>>,
     ) -> anyhow::Result<Vec<crate::vector::VectorSearchResult>> {
+        self.run_with_resources(vectors, None)
+    }
+
+    /// Run a quality phase with request-local vectors and reusable service models.
+    ///
+    /// Model weights may be shared across requests and archives. The vector
+    /// index and its generation remain owned and validated by this request.
+    ///
+    /// # Errors
+    ///
+    /// Returns errors under the same conditions as [`Self::run`], including
+    /// bounded-cache availability errors when all local models are in use.
+    pub fn run_with_resources(
+        self,
+        vectors: Option<Arc<QueryVectorCache>>,
+        models: Option<Arc<QueryInferenceCache>>,
+    ) -> anyhow::Result<Vec<crate::vector::VectorSearchResult>> {
         self.run_with_cache(&mut QualityQueryCache {
             resources: None,
             query_vectors: vectors,
+            query_models: models,
         })
     }
 
@@ -354,12 +563,22 @@ impl QualityQuery {
         if resources.index.is_empty() || self.query.is_empty() {
             return Ok(Vec::new());
         }
-        let query = resources.inference.embed_with_cache(
-            &self.query,
-            self.prefer_daemon,
-            self.require_daemon,
-            cache.query_vectors.as_deref(),
-        )?;
+        let query = if let Some(models) = &cache.query_models {
+            models.embed(
+                &resources.inference.config,
+                &self.query,
+                self.prefer_daemon,
+                self.require_daemon,
+                cache.query_vectors.as_deref(),
+            )?
+        } else {
+            resources.inference.embed_with_cache(
+                &self.query,
+                self.prefer_daemon,
+                self.require_daemon,
+                cache.query_vectors.as_deref(),
+            )?
+        };
         self.ensure_current(storage)?;
         Ok(resources.index.search_top_k_in_ids(
             &query,
@@ -777,6 +996,318 @@ fn resolve_plan(
 mod tests {
     use super::*;
 
+    fn query_cache_config(dimension: usize) -> EmbedderConfig {
+        let mut config = EmbedderConfig::new("hash");
+        config.dimensions = Some(dimension);
+        config
+    }
+
+    fn counted_cache_query(
+        cache: &QueryInferenceCache,
+        config: &EmbedderConfig,
+        query: &str,
+        vectors: Option<&QueryVectorCache>,
+        loads: &std::sync::atomic::AtomicUsize,
+        calls: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> anyhow::Result<Vec<f32>> {
+        cache.embed_with_loader(config, query, false, false, vectors, |config| {
+            loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(CountingQualityEmbedder {
+                calls: Arc::clone(calls),
+                inner: HashEmbedder::new(config.dimensions.unwrap()),
+            }))
+        })
+    }
+
+    #[test]
+    fn model_cache_reuses_aliases_without_retaining_request_vectors() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = QueryInferenceCache::default();
+        let loads = AtomicUsize::new(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut config = query_cache_config(16);
+        let first = counted_cache_query(&cache, &config, "first", None, &loads, &calls)?;
+        let second = counted_cache_query(&cache, &config, "second", None, &loads, &calls)?;
+        assert_ne!(first, second);
+        config.model = "fnv1a".into();
+        assert_eq!(
+            counted_cache_query(&cache, &config, "first", None, &loads, &calls)?,
+            first
+        );
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let vectors = QueryVectorCache::default();
+        for _ in 0..2 {
+            counted_cache_query(&cache, &config, "private query", Some(&vectors), &loads, &calls)?;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        drop(vectors);
+        let next_request = QueryVectorCache::default();
+        counted_cache_query(
+            &cache, &config, "private query", Some(&next_request), &loads, &calls,
+        )?;
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(cache.entries.lock().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn model_cache_keys_configuration_and_evicts_idle_models_in_lru_order() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = QueryInferenceCache::default();
+        let loads = AtomicUsize::new(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let query = |config: &EmbedderConfig| {
+            counted_cache_query(&cache, config, "query", None, &loads, &calls)
+        };
+        for dimension in [8, 16, 32, 8, 64, 32] {
+            assert_eq!(query(&query_cache_config(dimension))?.len(), dimension);
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 4);
+        // Dimension 16 was the least recently used idle model.
+        query(&query_cache_config(16))?;
+        assert_eq!(loads.load(Ordering::SeqCst), 5);
+
+        let mut config = query_cache_config(16);
+        config.cache_dir = Some("separate-model-directory".into());
+        query(&config)?;
+        assert_eq!(loads.load(Ordering::SeqCst), 6);
+        config.model = "fnv1a".into();
+        query(&config)?;
+        assert_eq!(loads.load(Ordering::SeqCst), 6);
+        config.show_progress = !config.show_progress;
+        query(&config)?;
+        assert_eq!(loads.load(Ordering::SeqCst), 7);
+        assert_eq!(cache.entries.lock().len(), QUERY_MODEL_CACHE_CAPACITY);
+        Ok(())
+    }
+
+    #[test]
+    fn model_cache_never_evicts_leased_models_or_loads_beyond_capacity() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = QueryInferenceCache::default();
+        let loads = AtomicUsize::new(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut leases = Vec::new();
+        for dimension in [8, 16, 32] {
+            leases.push(cache.lease(&query_cache_config(dimension))?);
+        }
+        let error = counted_cache_query(
+            &cache, &query_cache_config(64), "query", None, &loads, &calls,
+        ).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<EmbedderError>(),
+            Some(EmbedderError::Unavailable(reason)) if reason.contains("slots are in use")
+        ));
+        assert_eq!(loads.load(Ordering::SeqCst), 0);
+
+        // A requested model already present in the cache remains usable.
+        counted_cache_query(&cache, &query_cache_config(8), "query", None, &loads, &calls)?;
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        drop(leases.pop());
+        counted_cache_query(&cache, &query_cache_config(64), "query", None, &loads, &calls)?;
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.entries.lock().len(), QUERY_MODEL_CACHE_CAPACITY);
+        Ok(())
+    }
+
+    #[test]
+    fn model_cache_retries_failed_loads_and_rejects_invalid_vectors() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = QueryInferenceCache::default();
+        let config = query_cache_config(16);
+        let vectors = QueryVectorCache::default();
+        let error = cache.embed_with_loader(
+            &config,
+            "query",
+            false,
+            false,
+            Some(&vectors),
+            |_| Err(EmbedderError::Unavailable("weights not installed".into())),
+        ).unwrap_err();
+        assert!(error.to_string().contains("weights not installed"));
+        assert!(vectors.vectors.lock().is_empty());
+        assert!(cache.lease(&config)?.lock().local.is_none());
+        let loads = AtomicUsize::new(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        counted_cache_query(&cache, &config, "query", Some(&vectors), &loads, &calls)?;
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        let other = query_cache_config(32);
+        let error = cache.embed_with_loader(
+            &other,
+            "query",
+            false,
+            false,
+            Some(&vectors),
+            |_| Ok(Box::new(HashEmbedder::new(8))),
+        ).unwrap_err();
+        assert!(error.to_string().contains("dimension mismatch"));
+        assert_eq!(vectors.vectors.lock().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn model_cache_deduplicates_cold_loads_without_blocking_another_model() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let cache = QueryInferenceCache::default();
+        let loads = AtomicUsize::new(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let (started, entered) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let (finished, independent) = mpsc::channel();
+            let cache = &cache;
+            let loads = &loads;
+            let first_calls = Arc::clone(&calls);
+            let slow = scope.spawn(move || {
+                cache.embed_with_loader(
+                    &query_cache_config(8),
+                    "first",
+                    false,
+                    false,
+                    None,
+                    |config| {
+                        loads.fetch_add(1, Ordering::SeqCst);
+                        started.send(()).unwrap();
+                        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(Box::new(CountingQualityEmbedder {
+                            calls: first_calls,
+                            inner: HashEmbedder::new(config.dimensions.unwrap()),
+                        }))
+                    },
+                )
+            });
+            entered.recv_timeout(Duration::from_secs(5))?;
+            let same_calls = Arc::clone(&calls);
+            let same_model = scope.spawn(move || {
+                counted_cache_query(
+                    cache, &query_cache_config(8), "second", None, loads, &same_calls,
+                )
+            });
+            let other_calls = Arc::clone(&calls);
+            scope.spawn(move || {
+                let result = counted_cache_query(
+                    cache, &query_cache_config(16), "third", None, loads, &other_calls,
+                );
+                let _ = finished.send(result);
+            });
+            let other_result = independent.recv_timeout(Duration::from_secs(2));
+            // Always release the blocked loader before asserting on the other
+            // model, so a regression cannot strand scoped worker threads.
+            release.send(())?;
+            assert_eq!(other_result??.len(), 16);
+            assert_eq!(slow.join().unwrap()?.len(), 8);
+            assert_eq!(same_model.join().unwrap()?.len(), 8);
+            Ok(())
+        })?;
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn model_retirement_releases_the_map_but_blocks_replacement_loading() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct RetiringEmbedder {
+            inner: HashEmbedder,
+            retiring: mpsc::Sender<()>,
+            release: parking_lot::Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl Embedder for RetiringEmbedder {
+            fn embed(&self, text: &str) -> EmbedderResult<Vec<f32>> {
+                self.inner.embed(text)
+            }
+
+            fn dimension(&self) -> usize {
+                self.inner.dimension()
+            }
+
+            fn id(&self) -> &str {
+                self.inner.id()
+            }
+
+            fn is_semantic(&self) -> bool {
+                false
+            }
+        }
+
+        impl Drop for RetiringEmbedder {
+            fn drop(&mut self) {
+                let _ = self.retiring.send(());
+                let _ = self.release.lock().recv_timeout(Duration::from_secs(5));
+            }
+        }
+
+        let cache = QueryInferenceCache::default();
+        let (retiring, entered) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        cache.embed_with_loader(
+            &query_cache_config(8), "query", false, false, None,
+            |_| Ok(Box::new(RetiringEmbedder {
+                inner: HashEmbedder::new(8),
+                retiring,
+                release: parking_lot::Mutex::new(wait),
+            })),
+        )?;
+        for dimension in [16, 32] {
+            cache.embed(&query_cache_config(dimension), "query", false, false, None)?;
+        }
+        let loads = AtomicUsize::new(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let cache = &cache;
+            let loads = &loads;
+            let first_calls = Arc::clone(&calls);
+            let replacement = scope.spawn(move || {
+                counted_cache_query(
+                    cache, &query_cache_config(64), "first", None, loads, &first_calls,
+                )
+            });
+            entered.recv_timeout(Duration::from_secs(5))?;
+            let (independent, completed) = mpsc::channel();
+            scope.spawn(move || {
+                let result = cache.embed(&query_cache_config(32), "query", false, false, None);
+                let _ = independent.send(result);
+            });
+            let independent_result = completed.recv_timeout(Duration::from_secs(2));
+            let (started, waiting) = mpsc::channel();
+            let (finished, answer) = mpsc::channel();
+            let next_calls = Arc::clone(&calls);
+            scope.spawn(move || {
+                let _ = started.send(());
+                let result = counted_cache_query(
+                    cache, &query_cache_config(64), "second", None, loads, &next_calls,
+                );
+                let _ = finished.send(result);
+            });
+            waiting.recv_timeout(Duration::from_secs(2))?;
+            let premature = answer.recv_timeout(Duration::from_millis(25));
+            release.send(())?;
+            assert_eq!(independent_result??.len(), 32);
+            assert!(matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)));
+            assert_eq!(replacement.join().unwrap()?.len(), 64);
+            assert_eq!(answer.recv_timeout(Duration::from_secs(5))??.len(), 64);
+            Ok(())
+        })?;
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
     #[test]
     fn shared_query_vectors_cache_only_success_and_separate_inference_policies() -> anyhow::Result<()> {
         let shared = QueryVectorCache::default();
@@ -897,6 +1428,45 @@ mod tests {
             generation: storage.get_embedding_generation("quality")?,
         };
         Ok((dir, storage, request))
+    }
+
+    #[test]
+    fn quality_queries_share_model_weights_but_recheck_archive_generations() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_dir, storage, mut request) = quality_query_fixture()?;
+        let models = Arc::new(QueryInferenceCache::default());
+        let loads = AtomicUsize::new(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        counted_cache_query(
+            &models, &query_cache_config(16), "warmup", None, &loads, &calls,
+        )?;
+        for _ in 0..2 {
+            let hits = request.clone().run_with_resources(None, Some(Arc::clone(&models)))?;
+            assert_eq!(hits[0].doc_id, "dm-match");
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let vector = HashEmbedder::new(16).embed("needle")?;
+        let opposite: Vec<_> = vector.iter().map(|value| -*value).collect();
+        storage.store_embedding_with_model("dm-match", "dm", &opposite, None, "quality")?;
+        storage.store_embedding_with_model("shared", "dm", &vector, None, "quality")?;
+        let error = request.clone().run_with_resources(None, Some(Arc::clone(&models))).unwrap_err();
+        assert!(error.to_string().contains("Quality embeddings changed"));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Archive contents changed, but the query model remains valid. Its
+        // weights can stay warm while the new request loads the new vectors.
+        request.generation = storage.get_embedding_generation("quality")?;
+        let hits = request.clone().run_with_resources(None, Some(Arc::clone(&models)))?;
+        assert_eq!(hits[0].doc_id, "shared");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        request.dimensions = Some(8);
+        let error = request.run_with_resources(None, Some(models)).unwrap_err();
+        assert!(error.to_string().contains("do not match the quality index dimension"));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        Ok(())
     }
 
     #[test]

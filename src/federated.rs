@@ -2,7 +2,7 @@
 
 use super::{
     Cli, Config, ConversationContext, Output, OutputFormat, SearchDates, SearchGenerations,
-    SearchResult, SearchTarget, SortOrder, Storage, build_context, collect_search_page,
+    SearchResources, SearchResult, SearchTarget, SortOrder, Storage, build_context, collect_search_page,
     engagement_score, filter_results_fields, print_context_text, print_result, search_limit,
 };
 use anyhow::{Context, Result, ensure};
@@ -15,7 +15,6 @@ use std::{
 };
 use xf::cli::{SearchAllArgs, SearchArgs};
 use xf::embedder_resolution::QueryVectorCache;
-use xf::quality_deadline::QualityRefiner;
 
 #[derive(Serialize)]
 struct Archive {
@@ -140,7 +139,7 @@ fn collect(
     output: &Output,
     config: &Config,
     limit: usize,
-    quality_refiner: &QualityRefiner,
+    resources: &SearchResources,
 ) -> Result<Page> {
     let window = query
         .offset
@@ -160,7 +159,7 @@ fn collect(
             dates: Some(dates),
             query_vectors: Some(Arc::clone(&query_vectors)),
         };
-        let page = collect_search_page(cli, query, output, target, config.clone(), quality_refiner)
+        let page = collect_search_page(cli, query, output, target, config.clone(), resources)
             .with_context(|| format!("Search failed for archive {}", database.display()))?;
         let identity = if let Some(manifest) = page.storage.get_archive_info()? {
             Some((manifest.account_id, manifest.username))
@@ -239,7 +238,7 @@ pub(super) fn search_json(
     query: &SearchArgs,
     output: &Output,
     config: &Config,
-    quality_refiner: &QualityRefiner,
+    resources: &SearchResources,
 ) -> Result<Vec<u8>> {
     let page = collect(
         archives,
@@ -248,7 +247,7 @@ pub(super) fn search_json(
         output,
         config,
         query.limit,
-        quality_refiner,
+        resources,
     )?;
     Ok(match &page.rows {
         Rows::Hits(hits) => serde_json::to_vec(&page.result_rows(hits, query.fields.as_deref())?)?,
@@ -267,7 +266,7 @@ pub(super) fn run(cli: &Cli, args: &SearchAllArgs, output: &Output) -> Result<()
         output,
         &config,
         search_limit(query, &config),
-        &QualityRefiner::default(),
+        &SearchResources::default(),
     )?;
     let selected = match &page.rows {
         Rows::Hits(hits) => hits,

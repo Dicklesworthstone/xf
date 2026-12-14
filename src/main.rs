@@ -30,7 +30,7 @@ use xf::cli;
 use xf::config::Config;
 use xf::date_parser;
 use xf::embedder::Embedder;
-use xf::embedder_resolution::{QualityQuery, QueryInference, QueryVectorCache};
+use xf::embedder_resolution::{QualityQuery, QueryInferenceCache, QueryVectorCache};
 use xf::hybrid::{self, SearchMode};
 use xf::model_registry::{EmbedderConfig, ModelRegistry};
 use xf::output::{
@@ -1828,6 +1828,14 @@ fn index_archive(
     })
 }
 
+/// Resources reused by one command or one persistent search worker.
+/// HTTP workers keep independent quality permits while sharing local models.
+#[derive(Default)]
+struct SearchResources {
+    quality_refiner: QualityRefiner,
+    query_models: Arc<QueryInferenceCache>,
+}
+
 struct SearchTarget {
     db_path: PathBuf,
     index_path: PathBuf,
@@ -1916,8 +1924,12 @@ fn collect_search_page(
     output: &Output,
     target: SearchTarget,
     mut config: Config,
-    quality_refiner: &QualityRefiner,
+    resources: &SearchResources,
 ) -> Result<SearchPage> {
+    let SearchResources {
+        quality_refiner,
+        query_models,
+    } = resources;
     let SearchTarget { db_path, index_path, offset, limit: effective_limit, single_archive, dates, query_vectors } = target;
     let cache = VectorIndexCache::new();
 
@@ -2220,7 +2232,8 @@ fn collect_search_page(
     };
 
     let embed_query = |model: EmbedderConfig, text: &str| -> Result<Vec<f32>> {
-        QueryInference::new(model).embed_with_cache(
+        query_models.embed(
+            &model,
             text,
             !args.no_daemon && config.semantic.daemon,
             args.daemon,
@@ -2643,9 +2656,12 @@ fn collect_search_page(
                     };
                     let mut initial_shown = false;
                     let quality_vectors = query_vectors.clone();
+                    let quality_models = Arc::clone(query_models);
                     let quality_result = quality_refiner.refine(
                         policy,
-                        move || quality_query.run_with_query_vectors(quality_vectors),
+                        move || {
+                            quality_query.run_with_resources(quality_vectors, Some(quality_models))
+                        },
                         || {
                             // Validate before publishing either phase. A worker
                             // never owns stdout or a mutable result snapshot.
@@ -2821,7 +2837,7 @@ fn cmd_search(cli: &Cli, args: &cli::SearchArgs, output: &Output) -> Result<()> 
         query_vectors: None,
     };
     let SearchPage { results, contexts, elapsed: search_elapsed, refinement_note, .. } =
-        collect_search_page(cli, args, output, target, config.clone(), &QualityRefiner::default())?;
+        collect_search_page(cli, args, output, target, config.clone(), &SearchResources::default())?;
 
     if results.is_empty() {
         match cli.format {

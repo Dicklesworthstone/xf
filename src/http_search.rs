@@ -7,9 +7,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use url::Url;
+use xf::embedder_resolution::QueryInferenceCache;
 
 use super::{
-    Cli, Commands, Config, OutFmt, Output, QualityRefiner, SearchDates, SearchTarget, Verbosity,
+    Cli, Commands, Config, OutFmt, Output, QualityRefiner, SearchDates, SearchResources, SearchTarget,
+    Verbosity,
     collect_search_page, get_db_path, get_index_path,
 };
 
@@ -453,6 +455,9 @@ pub(super) fn run(
         .map_err(anyhow::Error::from_boxed).context("Bind archive search API")?;
     let config = Config::load();
     let archives = Arc::new(archives);
+    // Share a bounded set of local query models across workers. Archive data
+    // and vector generations are still read afresh for every request.
+    let query_models = Arc::new(QueryInferenceCache::default());
     let pool = SearchPool::new(workers, move || {
         let db_path = db_path.clone();
         let index_path = index_path.clone();
@@ -461,14 +466,17 @@ pub(super) fn run(
         let output = Output::new(OutFmt::Json).with_verbosity(Verbosity::Quiet);
         // One refiner per worker bounds unfinished optional quality work even
         // when repeated requests time out while models are still loading.
-        let refiner = QualityRefiner::default();
+        let resources = SearchResources {
+            quality_refiner: QualityRefiner::default(),
+            query_models: Arc::clone(&query_models),
+        };
         move |cli: Cli| -> Result<Vec<u8>> {
             let Some(Commands::Search(args)) = &cli.command else {
                 unreachable!()
             };
             if let Some(archives) = archives.as_ref() {
                 return super::federated::search_json(
-                    archives, &cli, args, &output, &config, &refiner,
+                    archives, &cli, args, &output, &config, &resources,
                 );
             }
             let target = SearchTarget {
@@ -480,7 +488,7 @@ pub(super) fn run(
                 dates: Some(SearchDates::resolve(args, false)?),
                 query_vectors: None,
             };
-            let page = collect_search_page(&cli, args, &output, target, config.clone(), &refiner)?;
+            let page = collect_search_page(&cli, args, &output, target, config.clone(), &resources)?;
             Ok(match page.contexts {
                 Some(contexts) => serde_json::to_vec(&contexts)?,
                 None => match args.fields.as_deref() {

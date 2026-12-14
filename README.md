@@ -1021,6 +1021,8 @@ curl --get http://127.0.0.1:8787/v1/search \
 
 The server runs up to two searches concurrently by default, so a slow model query can leave another worker available for other clients. Use `--workers N` to choose 1–16 workers. The queue holds at most another `N` searches; further requests receive JSON status `503` with `Retry-After: 1` and can retry after capacity becomes available. Authentication failures, invalid request parameters, and browser preflights are handled immediately even while all search workers are occupied.
 
+Semantic searches reuse locally loaded query models across requests and workers, including optional quality refinement and searches across multiple archives. The server retains at most three local model configurations, evicting idle models when another is needed. It still tries the configured daemon first and reads current archive and vector generations on every request. Search responses and query embeddings are not cached across requests.
+
 For a browser application, allow its exact origin when starting the server. Repeat `--allow-origin` for additional applications:
 
 ```bash

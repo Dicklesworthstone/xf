@@ -288,4 +288,6 @@ rayon provides 3-4x speedup on typical multi-core systems.
 
 `xf serve` exposes the CLI search engine through an authenticated loopback HTTP endpoint. Each request opens the configured archive and verifies the generations it used before returning JSON.
 
-`xf search-all` combines pages from independently indexed accounts and identifies the source archive for each result.
+HTTP workers share a bounded cache of lazy query inference handles, keyed by canonical model, dimensions, and model cache directory. Local weights survive successive requests, including successful work whose optional quality deadline expired. Daemon inference runs before acquiring a local model handle. Model loading and local inference hold only the selected handle's lock; unrelated models can progress independently. Only idle handles can be evicted, and a full cache of active handles rejects another local configuration instead of exceeding the bound. The cache retains no query text or query vectors across requests; source data and vector indexes are reopened and checked for every search.
+
+`xf search-all` combines pages from independently indexed accounts and identifies the source archive for each result. Its sources share query model handles and a separate query-vector cache scoped to that single search.
