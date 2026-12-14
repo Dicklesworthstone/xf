@@ -1846,6 +1846,7 @@ fn index_archive(
 struct SearchResources {
     quality_refiner: QualityRefiner,
     query_models: Arc<QueryInferenceCache>,
+    rerankers: Arc<xf::rerank_step::QueryRerankerCache>,
 }
 
 struct SearchTarget {
@@ -1941,6 +1942,7 @@ fn collect_search_page(
     let SearchResources {
         quality_refiner,
         query_models,
+        rerankers,
     } = resources;
     let SearchTarget { db_path, index_path, offset, limit: effective_limit, single_archive, dates, query_vectors } = target;
     let cache = VectorIndexCache::new();
@@ -2177,7 +2179,7 @@ fn collect_search_page(
     let mut reranker = xf::rerank_step::QueryReranker::configured(
         &config.semantic, args.rerank, args.reranker.as_deref(),
         (args.rerank_top != 100).then_some(args.rerank_top),
-    );
+    ).map(|reranker| reranker.with_cache(Arc::clone(rerankers)));
     let rerank_enabled = reranker.is_some();
     let limit_target = effective_limit.saturating_add(offset);
     let retrieval_target = reranker.as_ref().map_or(limit_target, |r| limit_target.max(r.top_k()));

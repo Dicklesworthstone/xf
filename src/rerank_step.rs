@@ -13,6 +13,7 @@
 use crate::model::SearchResult;
 use crate::model_registry::ModelRegistry;
 use crate::reranker::{Reranker, RerankerError, RerankerResult};
+use std::sync::Arc;
 
 /// Default number of candidates to rerank.
 const DEFAULT_TOP_K_RERANK: usize = 100;
@@ -20,12 +21,111 @@ const DEFAULT_TOP_K_RERANK: usize = 100;
 /// Minimum candidates required before reranking is performed.
 const DEFAULT_MIN_CANDIDATES: usize = 5;
 
+/// The supported enabled rerankers fit within one bounded local cache.
+const RERANKER_CACHE_CAPACITY: usize = 3;
+
+type RerankerHandle = Arc<parking_lot::Mutex<Option<Box<dyn Reranker>>>>;
+
+struct CachedReranker {
+    model: String,
+    handle: RerankerHandle,
+}
+
+/// Reuse local reranker weights across searches and archives.
+///
+/// Entries retain models only. Query text, document bodies, scores and candidate
+/// limits belong to each request. A model loads once while concurrent requests
+/// wait on its handle. Loading and inference never hold the cache lock.
+#[derive(Default)]
+pub struct QueryRerankerCache {
+    entries: parking_lot::Mutex<Vec<CachedReranker>>,
+}
+
+impl QueryRerankerCache {
+    fn lease(&self, model: &str) -> RerankerResult<RerankerHandle> {
+        let model = ModelRegistry::canonical_reranker_name(model).unwrap_or(model);
+        let mut entries = self.entries.lock();
+        if let Some(position) = entries.iter().position(|entry| entry.model == model) {
+            let entry = entries.remove(position);
+            let handle = Arc::clone(&entry.handle);
+            entries.push(entry);
+            return Ok(handle);
+        }
+
+        // Loading, running and waiting callers all keep a lease. Evicting only
+        // idle handles keeps accepted requests valid and bounds native models.
+        let evicted = if entries.len() == RERANKER_CACHE_CAPACITY {
+            let position = entries
+                .iter()
+                .position(|entry| Arc::strong_count(&entry.handle) == 1)
+                .ok_or_else(|| {
+                    RerankerError::Unavailable(
+                        "All local reranker slots are in use; retry the search".to_owned(),
+                    )
+                })?;
+            Some(entries.remove(position))
+        } else {
+            None
+        };
+        let handle = Arc::new(parking_lot::Mutex::new(None));
+        // Another caller may find this handle as soon as the map lock is
+        // released. Its load must wait for the retired model to release memory.
+        let replacing = handle.lock();
+        entries.push(CachedReranker {
+            model: model.to_owned(),
+            handle: Arc::clone(&handle),
+        });
+        drop(entries);
+        drop(evicted);
+        drop(replacing);
+        Ok(handle)
+    }
+
+    fn load_with(
+        &self,
+        model: &str,
+        load: impl FnOnce(&str) -> RerankerResult<Option<Box<dyn Reranker>>>,
+    ) -> RerankerResult<RerankerHandle> {
+        let handle = self.lease(model)?;
+        let mut local = handle.lock();
+        if local.is_none() {
+            // Do not retain a failed load or a hash fallback. The next request
+            // can use newly installed weights without restarting the service.
+            *local = load(ModelRegistry::canonical_reranker_name(model).unwrap_or(model))?;
+        }
+        drop(local);
+        Ok(handle)
+    }
+
+    fn score_with_loader(
+        &self,
+        model: &str,
+        query: &str,
+        documents: &[&str],
+        load: impl FnOnce(&str) -> RerankerResult<Option<Box<dyn Reranker>>>,
+    ) -> RerankerResult<Vec<f32>> {
+        let handle = match self.load_with(model, load) {
+            Ok(handle) => handle,
+            Err(RerankerError::Unavailable(reason)) => {
+                tracing::warn!(model, %reason, "Using deterministic hash reranking");
+                return RerankStep::score(&crate::reranker::HashReranker::new(), query, documents);
+            }
+            Err(error) => return Err(error),
+        };
+        let local = handle.lock();
+        local.as_deref().map_or_else(
+            || RerankStep::score(&crate::reranker::HashReranker::new(), query, documents),
+            |reranker| RerankStep::score(reranker, query, documents),
+        )
+    }
+}
+
 /// Query-time reranking shared by CLI searches and interactive sessions.
 /// Prefer a warm daemon and retain a successfully loaded local model across queries.
 pub struct QueryReranker {
     model: String,
     top_k: usize,
-    local: Option<RerankStep>,
+    cache: Arc<QueryRerankerCache>,
 }
 
 impl QueryReranker {
@@ -54,8 +154,16 @@ impl QueryReranker {
         (top_k > 0).then(|| Self {
             model: name.into(),
             top_k,
-            local: None,
+            cache: Arc::new(QueryRerankerCache::default()),
         })
+    }
+
+    /// Share local weights with other requests while keeping this request's
+    /// candidate bound and inference policy independent.
+    #[must_use]
+    pub fn with_cache(mut self, cache: Arc<QueryRerankerCache>) -> Self {
+        self.cache = cache;
+        self
     }
 
     #[must_use]
@@ -74,6 +182,42 @@ impl QueryReranker {
         rows: &mut [SearchResult],
         prefer_daemon: bool,
         require_daemon: bool,
+    ) -> anyhow::Result<()> {
+        self.rerank_with_local_scorer(query, rows, prefer_daemon, require_daemon, |documents| {
+            // Resolve user input before cache admission. A full cache must
+            // never turn an unknown model into a successful hash fallback.
+            let model = ModelRegistry::canonical_reranker_name(&self.model).ok_or_else(|| {
+                RerankerError::InvalidInput(format!("unknown reranker: {}", self.model))
+            })?;
+            self.cache
+                .score_with_loader(model, query, documents, |name| {
+                    ModelRegistry::new().reranker_by_name(name)
+                })
+        })
+    }
+
+    #[cfg(test)]
+    fn rerank_with_loader(
+        &self,
+        query: &str,
+        rows: &mut [SearchResult],
+        prefer_daemon: bool,
+        require_daemon: bool,
+        load: impl FnOnce(&str) -> RerankerResult<Option<Box<dyn Reranker>>>,
+    ) -> anyhow::Result<()> {
+        self.rerank_with_local_scorer(query, rows, prefer_daemon, require_daemon, |documents| {
+            self.cache
+                .score_with_loader(&self.model, query, documents, load)
+        })
+    }
+
+    fn rerank_with_local_scorer(
+        &self,
+        query: &str,
+        rows: &mut [SearchResult],
+        prefer_daemon: bool,
+        require_daemon: bool,
+        score: impl FnOnce(&[&str]) -> RerankerResult<Vec<f32>>,
     ) -> anyhow::Result<()> {
         let count = self.top_k.min(rows.len());
         if count == 0 {
@@ -100,31 +244,9 @@ impl QueryReranker {
                 ),
             }
         }
-        let local = if let Some(step) = &self.local {
-            step
-        } else {
-            let loaded = match RerankStep::new(&ModelRegistry::new(), &self.model) {
-                Ok(step) => step,
-                Err(RerankerError::Unavailable(reason)) => {
-                    tracing::warn!(model = %self.model, %reason, "Using deterministic hash reranking");
-                    None
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let Some(loaded) = loaded else {
-                // A later shell query can pick up newly installed weights.
-                return Ok(RerankStep::with_reranker(Box::new(
-                    crate::reranker::HashReranker::new(),
-                ))
-                .with_top_k(self.top_k)
-                .with_min_candidates(1)
-                .rerank(query, rows)?);
-            };
-            self.local
-                .insert(loaded.with_top_k(self.top_k).with_min_candidates(1))
-        };
-        local.rerank(query, rows)?;
-        Ok(())
+        let texts: Vec<&str> = rows[..count].iter().map(|row| row.text.as_str()).collect();
+        let scores = score(&texts)?;
+        Ok(RerankStep::apply_scores(rows, count, &scores)?)
     }
 }
 
@@ -221,16 +343,20 @@ impl RerankStep {
             .iter()
             .map(|r| r.text.as_str())
             .collect();
+        let scores = Self::score(self.reranker.as_ref(), query, &texts)?;
+        Self::apply_scores(candidates, rerank_count, &scores)
+    }
 
+    fn score(reranker: &dyn Reranker, query: &str, texts: &[&str]) -> RerankerResult<Vec<f32>> {
         tracing::info!(
             query = query,
-            candidates = rerank_count,
-            model = self.reranker.model_name(),
+            candidates = texts.len(),
+            model = reranker.model_name(),
             "Reranking candidates"
         );
 
         let start = std::time::Instant::now();
-        let scores = self.reranker.rerank(query, &texts)?;
+        let scores = reranker.rerank(query, texts)?;
         let elapsed = start.elapsed();
 
         // Calculate score statistics for logging
@@ -247,7 +373,7 @@ impl RerankStep {
             "Reranking complete"
         );
 
-        Self::apply_scores(candidates, rerank_count, &scores)
+        Ok(scores)
     }
 
     /// Apply pre-computed reranker scores (e.g. from daemon) and sort the top `rerank_count` candidates.
@@ -299,6 +425,7 @@ mod tests {
     use crate::model::SearchResultType;
     use chrono::Utc;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Mock reranker for testing that returns predetermined scores.
     struct MockReranker {
@@ -351,6 +478,349 @@ mod tests {
             metadata: serde_json::Value::Null,
             rerank_score: None,
         }
+    }
+
+    fn query_reranker(cache: &Arc<QueryRerankerCache>, model: &str, top_k: usize) -> QueryReranker {
+        QueryReranker::configured(
+            &crate::config::SemanticConfig::default(),
+            true,
+            Some(model),
+            Some(top_k),
+        )
+        .unwrap()
+        .with_cache(Arc::clone(cache))
+    }
+
+    fn sample_rows() -> Vec<SearchResult> {
+        vec![
+            make_result("weather", "weather forecast", 0.9),
+            make_result("rust", "rust programming", 0.8),
+            make_result("memory", "memory safety", 0.7),
+        ]
+    }
+
+    fn counted_query(
+        cache: &Arc<QueryRerankerCache>,
+        model: &str,
+        loads: &AtomicUsize,
+    ) -> anyhow::Result<Vec<SearchResult>> {
+        let reranker = query_reranker(cache, model, 3);
+        let mut rows = sample_rows();
+        reranker.rerank_with_loader("rust", &mut rows, false, false, |_| {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(Box::new(crate::reranker::HashReranker::new())))
+        })?;
+        assert_eq!(rows[0].id, "rust");
+        Ok(rows)
+    }
+
+    #[test]
+    fn shared_rerankers_reuse_aliases_with_fresh_queries_documents_and_limits() -> anyhow::Result<()>
+    {
+        let cache = Arc::new(QueryRerankerCache::default());
+        let loads = AtomicUsize::new(0);
+        for (model, query, top_k, winner) in [
+            ("hash", "rust", 2, "rust"),
+            ("lexical", "weather", 3, "weather"),
+            ("HASH-RERANKER", "memory", 3, "memory"),
+        ] {
+            let reranker = query_reranker(&cache, model, top_k);
+            let mut rows = sample_rows();
+            reranker.rerank_with_loader(query, &mut rows, false, false, |name| {
+                assert_eq!(name, "hash-reranker");
+                loads.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(Box::new(crate::reranker::HashReranker::new())))
+            })?;
+            assert_eq!(rows[0].id, winner);
+            assert_eq!(
+                rows.iter().filter(|row| row.rerank_score.is_some()).count(),
+                top_k
+            );
+        }
+        let reranker = query_reranker(&cache, "hash", 2);
+        let mut rows = vec![
+            make_result("same-id", "weather forecast", 0.9),
+            make_result("same-id", "rust programming", 0.8),
+        ];
+        rows[1].result_type = SearchResultType::Like;
+        reranker.rerank_with_loader("rust", &mut rows, false, false, |_| {
+            panic!("warm alias should reuse its model")
+        })?;
+        assert_eq!(rows[0].result_type, SearchResultType::Like);
+        // A new archive or updated record may reuse an ID with different text.
+        rows[0].text = "weather report".to_owned();
+        rows[1].text = "rust compiler".to_owned();
+        reranker.rerank_with_loader("rust", &mut rows, false, false, |_| {
+            panic!("document changes must not reload weights")
+        })?;
+        assert_eq!(rows[0].result_type, SearchResultType::Tweet);
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_rerankers_retry_load_failures_without_caching_fallbacks() -> anyhow::Result<()> {
+        let cache = Arc::new(QueryRerankerCache::default());
+        let reranker = query_reranker(&cache, "flashrank", 3);
+        let mut rows = sample_rows();
+        reranker.rerank_with_loader("rust", &mut rows, false, false, |_| {
+            Err(RerankerError::Unavailable("not installed yet".into()))
+        })?;
+        assert_eq!(rows[0].id, "rust");
+        rows = sample_rows();
+        let original = serde_json::to_value(&rows)?;
+        let error = reranker.rerank_with_loader("rust", &mut rows, false, false, |_| {
+            Err(RerankerError::Internal("invalid model data".into()))
+        });
+        assert!(error.is_err());
+        assert_eq!(serde_json::to_value(&rows)?, original);
+        let loads = AtomicUsize::new(0);
+        counted_query(&cache, "flashrank-nano", &loads)?;
+        counted_query(&cache, "flashrank/ms-marco-nano", &loads)?;
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        let empty = query_reranker(&cache, "unavailable-model", 10);
+        empty.rerank_with_loader("rust", &mut [], false, false, |_| {
+            panic!("empty results must not initialize a reranker")
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_reranker_stays_an_error_when_every_cache_slot_is_in_use() -> anyhow::Result<()> {
+        let cache = Arc::new(QueryRerankerCache::default());
+        let _leases = ["hash", "flashrank", "mxbai-rerank-xsmall"]
+            .into_iter()
+            .map(|model| cache.lease(model))
+            .collect::<RerankerResult<Vec<_>>>()?;
+        let mut reranker = query_reranker(&cache, "flashrank-typo", 3);
+        let mut rows = sample_rows();
+        let original = serde_json::to_value(&rows)?;
+        let error = reranker
+            .rerank("rust", &mut rows, false, false)
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<RerankerError>(),
+            Some(RerankerError::InvalidInput(message))
+                if message == "unknown reranker: flashrank-typo"
+        ));
+        assert_eq!(serde_json::to_value(&rows)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_rerankers_reject_invalid_scores_before_mutating_rows() -> anyhow::Result<()> {
+        for scores in [
+            vec![],
+            vec![0.5],
+            vec![0.5, f32::NAN],
+            vec![0.5, f32::INFINITY],
+        ] {
+            let cache = Arc::new(QueryRerankerCache::default());
+            let reranker = query_reranker(&cache, "hash", 2);
+            let mut rows = sample_rows();
+            let original = serde_json::to_value(&rows)?;
+            let result = reranker.rerank_with_loader("rust", &mut rows, false, false, |_| {
+                Ok(Some(Box::new(MockReranker::with_scores(scores))))
+            });
+            assert!(result.is_err());
+            assert_eq!(serde_json::to_value(&rows)?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_rerankers_load_once_while_other_models_progress() -> anyhow::Result<()> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let cache = Arc::new(QueryRerankerCache::default());
+        let loads = AtomicUsize::new(0);
+        let (started, entered) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (finished, independent) = mpsc::channel();
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let cache = &cache;
+            let loads = &loads;
+            let first = scope.spawn(move || -> anyhow::Result<_> {
+                let reranker = query_reranker(cache, "flashrank", 3);
+                let mut rows = sample_rows();
+                reranker.rerank_with_loader("rust", &mut rows, false, false, |_| {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    let _ = started.send(());
+                    wait.recv_timeout(Duration::from_secs(5))
+                        .map_err(|e| RerankerError::Internal(e.to_string()))?;
+                    Ok(Some(Box::new(crate::reranker::HashReranker::new())))
+                })?;
+                Ok(rows)
+            });
+            entered.recv_timeout(Duration::from_secs(5))?;
+            let same = scope.spawn(move || counted_query(cache, "flashrank-nano", loads));
+            scope.spawn(move || {
+                let _ = finished.send(counted_query(cache, "hash", loads));
+            });
+            let other = independent.recv_timeout(Duration::from_secs(2));
+            // Release the loader before asserting so a failure cannot strand
+            // scoped threads. Every wait is bounded even during unwinding.
+            release.send(())?;
+            assert_eq!(other??[0].id, "rust");
+            assert_eq!(first.join().unwrap()?[0].id, "rust");
+            assert_eq!(same.join().unwrap()?[0].id, "rust");
+            Ok(())
+        })?;
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_rerankers_bound_loading_and_evict_only_idle_models() -> anyhow::Result<()> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let cache = Arc::new(QueryRerankerCache::default());
+        let loads = AtomicUsize::new(0);
+        let names = ["hash", "flashrank", "mxbai-rerank-xsmall"];
+        let (started, entered) = mpsc::channel();
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let mut releases = Vec::new();
+            let mut pending = Vec::new();
+            for name in names {
+                let cache = &cache;
+                let loads = &loads;
+                let started = started.clone();
+                let (release, wait) = mpsc::channel();
+                releases.push(release);
+                pending.push(scope.spawn(move || -> anyhow::Result<_> {
+                    let reranker = query_reranker(cache, name, 3);
+                    let mut rows = sample_rows();
+                    reranker.rerank_with_loader("rust", &mut rows, false, false, |_| {
+                        loads.fetch_add(1, Ordering::SeqCst);
+                        let _ = started.send(());
+                        wait.recv_timeout(Duration::from_secs(5))
+                            .map_err(|e| RerankerError::Internal(e.to_string()))?;
+                        Ok(Some(Box::new(crate::reranker::HashReranker::new())))
+                    })?;
+                    Ok(rows)
+                }));
+            }
+            for _ in names {
+                entered.recv_timeout(Duration::from_secs(5))?;
+            }
+            let overflow = query_reranker(&cache, "additional-model", 3);
+            let mut rows = sample_rows();
+            let result = overflow.rerank_with_loader("rust", &mut rows, false, false, |_| {
+                panic!("a fourth concurrent load must not exceed capacity")
+            });
+            for release in releases {
+                let _ = release.send(());
+            }
+            result?;
+            assert_eq!(
+                rows[0].id, "rust",
+                "unavailable local capacity uses hash fallback"
+            );
+            for request in pending {
+                assert_eq!(request.join().unwrap()?[0].id, "rust");
+            }
+            Ok(())
+        })?;
+        // Refresh in a known order, then retire the least recently used idle
+        // model. Queries for the other models continue using their warm weights.
+        for name in names {
+            counted_query(&cache, name, &loads)?;
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 3);
+        counted_query(&cache, "additional-model", &loads)?;
+        counted_query(&cache, "mxbai-rerank-xsmall", &loads)?;
+        assert_eq!(loads.load(Ordering::SeqCst), 4);
+        counted_query(&cache, "hash", &loads)?;
+        assert_eq!(loads.load(Ordering::SeqCst), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn retiring_reranker_releases_the_cache_before_replacement_loads() -> anyhow::Result<()> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct RetiringReranker {
+            inner: crate::reranker::HashReranker,
+            started: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl Reranker for RetiringReranker {
+            fn rerank(&self, query: &str, documents: &[&str]) -> RerankerResult<Vec<f32>> {
+                self.inner.rerank(query, documents)
+            }
+
+            fn model_name(&self) -> &str {
+                self.inner.model_name()
+            }
+
+            fn max_length(&self) -> usize {
+                self.inner.max_length()
+            }
+        }
+
+        impl Drop for RetiringReranker {
+            fn drop(&mut self) {
+                let _ = self.started.send(());
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            }
+        }
+
+        let cache = Arc::new(QueryRerankerCache::default());
+        let loads = AtomicUsize::new(0);
+        let (retiring, entered) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        query_reranker(&cache, "hash", 3).rerank_with_loader(
+            "rust",
+            &mut sample_rows(),
+            false,
+            false,
+            |_| {
+                Ok(Some(Box::new(RetiringReranker {
+                    inner: crate::reranker::HashReranker::new(),
+                    started: retiring,
+                    release: Mutex::new(wait),
+                })))
+            },
+        )?;
+        for name in ["flashrank", "mxbai-rerank-xsmall"] {
+            counted_query(&cache, name, &loads)?;
+        }
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let cache = &cache;
+            let loads = &loads;
+            let replacing = scope.spawn(move || counted_query(cache, "replacement-model", loads));
+            entered.recv_timeout(Duration::from_secs(5))?;
+            let (done, independent) = mpsc::channel();
+            scope.spawn(move || {
+                let _ = done.send(counted_query(cache, "flashrank", loads));
+            });
+            let (started, waiting) = mpsc::channel();
+            let (finished, answer) = mpsc::channel();
+            scope.spawn(move || {
+                let _ = started.send(());
+                let _ = finished.send(counted_query(cache, "replacement-model", loads));
+            });
+            waiting.recv_timeout(Duration::from_secs(2))?;
+            let other = independent.recv_timeout(Duration::from_secs(2));
+            let premature = answer.recv_timeout(Duration::from_millis(25));
+            release.send(())?;
+            assert_eq!(other??[0].id, "rust");
+            assert!(matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)));
+            assert_eq!(replacing.join().unwrap()?[0].id, "rust");
+            assert_eq!(answer.recv_timeout(Duration::from_secs(5))??[0].id, "rust");
+            Ok(())
+        })?;
+        assert_eq!(loads.load(Ordering::SeqCst), 3);
+        Ok(())
     }
 
     #[test]

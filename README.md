@@ -1030,6 +1030,8 @@ The server runs up to two searches concurrently by default, so a slow model quer
 
 Semantic searches reuse locally loaded query models across requests and workers, including optional quality refinement and searches across multiple archives. The server retains at most three local model configurations, evicting idle models when another is needed. It still tries the configured daemon first and reads current archive and vector generations on every request. Search responses and query embeddings are not cached across requests.
 
+Reranking also shares local weights across HTTP workers and multi-archive searches. Up to three reranker models remain available, and simultaneous requests for the same model share its initial load. Every request scores its current query and document text independently. The configured daemon is still tried first; unavailable local weights can be installed and picked up by a later request without restarting the server.
+
 For a browser application, allow its exact origin when starting the server. Repeat `--allow-origin` for additional applications:
 
 ```bash
