@@ -914,7 +914,7 @@ fn local_inference_refreshes_queries_and_vector_generations_without_restarting_h
             .env("XF_TWO_TIER_FAST_MODEL", "hash")
             .env("XF_TWO_TIER_QUALITY_MODEL", "hash")
             .env("XF_TWO_TIER_QUALITY_TIMEOUT_MS", "10000")
-            .env("XF_RERANKER", "none")
+            .env("XF_RERANKER", "hash-reranker")
             .env_remove("XF_RERANK")
             .env_remove("XF_DIMS");
         command
@@ -924,6 +924,14 @@ fn local_inference_refreshes_queries_and_vector_generations_without_restarting_h
     let modes = [
         ("mode=semantic", vec!["--mode", "semantic"]),
         ("mode=hybrid", vec!["--mode", "hybrid"]),
+        (
+            "mode=semantic&rerank=true",
+            vec!["--mode", "semantic", "--rerank"],
+        ),
+        (
+            "mode=hybrid&rerank=true",
+            vec!["--mode", "hybrid", "--rerank"],
+        ),
         ("fast_only=true", vec!["--fast-only"]),
         ("quality_only=true", vec!["--quality-only"]),
         ("mode=two-tier", vec!["--mode", "two-tier"]),
@@ -940,7 +948,8 @@ fn local_inference_refreshes_queries_and_vector_generations_without_restarting_h
     };
 
     // Alternating queries must produce their own embeddings on every HTTP
-    // worker, even when all three slots share one model configuration.
+    // worker, even when all three slots share one model configuration. Local
+    // reranking must also score the current query after reusing model weights.
     for (mode, _) in &modes {
         for (id, text) in [("mutable", original), ("retained", retained)] {
             assert_eq!(
@@ -952,7 +961,7 @@ fn local_inference_refreshes_queries_and_vector_generations_without_restarting_h
     }
 
     // Leave all mmap files in place while the transaction removes the edited
-    // record's vectors. A cached model must not imply a cached source snapshot.
+    // record's vectors. Reusable resources must select the new generation.
     let files: Vec<_> = ["default", "fast", "quality"]
         .into_iter()
         .map(|slot| -> anyhow::Result<_> {

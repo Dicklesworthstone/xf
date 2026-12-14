@@ -6,11 +6,13 @@
 
 use crate::embedder::dot_product_simd;
 use crate::storage::Storage;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use fmmap::{MmapFile, MmapFileExt};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::str;
+use std::sync::Arc;
 
 const VECTOR_INDEX_MAGIC: [u8; 4] = *b"XFVI";
 const VECTOR_INDEX_VERSION: u16 = 2;
@@ -1094,6 +1096,264 @@ impl VectorIndex {
     }
 }
 
+/// Immutable vectors and their source identity for one published model slot.
+///
+/// Callers retain this handle for a request and verify its generation again
+/// before publishing results. Counts are computed once when the index loads.
+pub struct VectorSnapshot {
+    identity: SnapshotIdentity,
+    index: VectorIndex,
+    type_counts: HashMap<String, usize>,
+}
+
+impl VectorSnapshot {
+    #[must_use]
+    pub const fn index(&self) -> &VectorIndex {
+        &self.index
+    }
+
+    #[must_use]
+    pub const fn type_counts(&self) -> &HashMap<String, usize> {
+        &self.type_counts
+    }
+
+    #[must_use]
+    pub fn generation(&self) -> Option<&str> {
+        self.identity.generation.as_deref()
+    }
+
+    /// Verify that this request still observes the snapshot's source and slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the source differs, its generation changed, or the
+    /// source identity cannot be read. Check again after scoring and hydration.
+    pub fn ensure_current(&self, storage: &Storage) -> Result<()> {
+        self.identity.ensure_current(storage)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SnapshotIdentity {
+    database: Option<PathBuf>,
+    model_id: String,
+    generation: Option<String>,
+}
+
+impl SnapshotIdentity {
+    fn resolve(storage: &Storage, model_id: &str) -> Result<Self> {
+        // Validate the slot even when there is no file to open.
+        vector_index_filename(model_id)?;
+        let generation = storage.get_embedding_generation(model_id)?;
+        if let Some(value) = &generation {
+            ensure!(
+                value.len() == 32 && value.as_bytes().iter().all(u8::is_ascii_hexdigit),
+                "invalid embedding generation for slot '{model_id}'"
+            );
+        }
+        Ok(Self {
+            database: Self::database_path(storage)?,
+            model_id: model_id.to_owned(),
+            generation,
+        })
+    }
+
+    fn database_path(storage: &Storage) -> Result<Option<PathBuf>> {
+        storage
+            .connection()
+            .path()
+            .filter(|path| !path.is_empty())
+            .map(|path| {
+                Path::new(path)
+                    .canonicalize()
+                    .context("Resolve vector snapshot archive path")
+            })
+            .transpose()
+    }
+
+    fn ensure_current(&self, storage: &Storage) -> Result<()> {
+        ensure!(
+            Self::database_path(storage)? == self.database,
+            "Vector snapshot belongs to another archive"
+        );
+        ensure!(
+            storage.get_embedding_generation(&self.model_id)? == self.generation,
+            "Embedding generation for '{}' changed; retry with current vectors and model",
+            self.model_id
+        );
+        Ok(())
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct SnapshotKey {
+    identity: SnapshotIdentity,
+    index_path: Option<PathBuf>,
+}
+
+impl SnapshotKey {
+    fn new(identity: &SnapshotIdentity, index_path: Option<&Path>) -> Result<Option<Self>> {
+        // Memory databases have no durable source identity. Legacy slots have
+        // no publication identity. Neither can safely share a retained index.
+        if identity.database.is_none() || identity.generation.is_none() {
+            return Ok(None);
+        }
+        let index_path = index_path
+            .map(|path| path.canonicalize().or_else(|_| std::path::absolute(path)))
+            .transpose()
+            .context("Resolve vector snapshot index path")?;
+        Ok(Some(Self {
+            identity: identity.clone(),
+            index_path,
+        }))
+    }
+}
+
+struct CachedVectorSnapshot {
+    key: SnapshotKey,
+    snapshot: Arc<parking_lot::Mutex<Option<Arc<VectorSnapshot>>>>,
+}
+
+impl CachedVectorSnapshot {
+    fn is_idle(&self) -> bool {
+        // Loading callers and waiters lease the entry itself. Searches retain
+        // the finished snapshot, so both kinds of active work prevent eviction.
+        Arc::strong_count(&self.snapshot) == 1
+            && self.snapshot.try_lock().is_some_and(|snapshot| {
+                snapshot
+                    .as_ref()
+                    .is_none_or(|snapshot| Arc::strong_count(snapshot) == 1)
+            })
+    }
+}
+
+/// Bounded reuse of published vectors across requests and archive sources.
+///
+/// Loading is coordinated per source, slot, generation, and index directory.
+/// No cache-wide lock is held while mapping files, reading SQLite vectors,
+/// scoring, or releasing retired indexes. At most twelve snapshots may be
+/// retained or loading; requests already using a snapshot keep it pinned.
+pub struct VectorSnapshotCache {
+    entries: parking_lot::Mutex<Vec<CachedVectorSnapshot>>,
+    capacity: usize,
+}
+
+impl Default for VectorSnapshotCache {
+    fn default() -> Self {
+        Self {
+            entries: parking_lot::Mutex::new(Vec::new()),
+            capacity: 12,
+        }
+    }
+}
+
+impl VectorSnapshotCache {
+    /// Load or reuse the current vector generation without caching query data.
+    ///
+    /// An absent or stale vector file falls back to the same SQLite slot, and
+    /// that successful fallback is reusable too. In-memory databases and slots
+    /// without a generation are loaded independently on every call.
+    ///
+    /// # Errors
+    ///
+    /// Returns source or vector-loading errors, generation changes, or an
+    /// availability error when every retained snapshot is currently in use.
+    pub fn load(
+        &self,
+        storage: &Storage,
+        index_path: Option<&Path>,
+        model_id: &str,
+    ) -> Result<Arc<VectorSnapshot>> {
+        self.load_with_loader(storage, index_path, model_id, |storage, path, slot| {
+            path.map_or_else(
+                || VectorIndex::load_from_storage_for_model(storage, slot),
+                |path| VectorIndex::load_from_file_or_storage_for_model(path, storage, slot),
+            )
+        })
+    }
+
+    fn load_with_loader(
+        &self,
+        storage: &Storage,
+        index_path: Option<&Path>,
+        model_id: &str,
+        loader: impl FnOnce(&Storage, Option<&Path>, &str) -> Result<VectorIndex>,
+    ) -> Result<Arc<VectorSnapshot>> {
+        let identity = SnapshotIdentity::resolve(storage, model_id)?;
+        let key = SnapshotKey::new(&identity, index_path)?;
+        let load = || {
+            identity.ensure_current(storage)?;
+            let index = loader(storage, index_path, model_id)?;
+            let type_counts = index.type_counts();
+            identity.ensure_current(storage)?;
+            Ok(Arc::new(VectorSnapshot {
+                identity,
+                index,
+                type_counts,
+            }))
+        };
+        let Some(key) = key else {
+            return load();
+        };
+        let entry = self.lease(key)?;
+        let mut retained = entry.lock();
+        if let Some(snapshot) = retained.as_ref() {
+            snapshot.ensure_current(storage)?;
+            return Ok(Arc::clone(snapshot));
+        }
+        let snapshot = load()?;
+        *retained = Some(Arc::clone(&snapshot));
+        Ok(snapshot)
+    }
+
+    fn lease(
+        &self,
+        key: SnapshotKey,
+    ) -> Result<Arc<parking_lot::Mutex<Option<Arc<VectorSnapshot>>>>> {
+        let mut entries = self.entries.lock();
+        let mut retired = Vec::new();
+        for position in (0..entries.len()).rev() {
+            let entry = &entries[position];
+            if entry.key.identity.database == key.identity.database
+                && entry.key.identity.model_id == key.identity.model_id
+                && entry.key.identity.generation != key.identity.generation
+                && entry.key.index_path == key.index_path
+                && entry.is_idle()
+            {
+                retired.push(entries.remove(position));
+            }
+        }
+        if let Some(position) = entries.iter().position(|entry| entry.key == key) {
+            let entry = entries.remove(position);
+            let snapshot = Arc::clone(&entry.snapshot);
+            entries.push(entry);
+            drop(entries);
+            drop(retired);
+            return Ok(snapshot);
+        }
+        if entries.len() == self.capacity {
+            let Some(position) = entries.iter().position(CachedVectorSnapshot::is_idle) else {
+                drop(entries);
+                drop(retired);
+                anyhow::bail!("All vector snapshot cache slots are in use; retry the search");
+            };
+            retired.push(entries.remove(position));
+        }
+        let snapshot = Arc::new(parking_lot::Mutex::new(None));
+        // Do not let a waiter initialize the replacement until the retired
+        // index is released, even though destruction runs outside the map lock.
+        let replacing = snapshot.lock();
+        entries.push(CachedVectorSnapshot {
+            key,
+            snapshot: Arc::clone(&snapshot),
+        });
+        drop(entries);
+        drop(retired);
+        drop(replacing);
+        Ok(snapshot)
+    }
+}
+
 /// In-memory vector index for fast similarity search.
 pub struct InMemoryVectorIndex {
     /// All stored vectors with their metadata.
@@ -1388,6 +1648,307 @@ impl InMemoryVectorIndex {
 mod tests {
     use super::*;
     use crate::embedder::l2_normalize;
+
+    fn counted_snapshot(
+        cache: &VectorSnapshotCache,
+        storage: &Storage,
+        path: Option<&Path>,
+        slot: &str,
+        loads: &std::sync::atomic::AtomicUsize,
+    ) -> Result<Arc<VectorSnapshot>> {
+        cache.load_with_loader(storage, path, slot, |storage, path, slot| {
+            loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            path.map_or_else(
+                || VectorIndex::load_from_storage_for_model(storage, slot),
+                |path| VectorIndex::load_from_file_or_storage_for_model(path, storage, slot),
+            )
+        })
+    }
+
+    #[test]
+    fn snapshot_cache_reuses_file_generations_and_keeps_queries_and_types_separate() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir()?;
+        let database = dir.path().join("archive.db");
+        let storage = Storage::open(&database)?;
+        let cache = VectorSnapshotCache::default();
+        let loads = AtomicUsize::new(0);
+        for slot in ["default", "fast", "quality"] {
+            storage.store_embedding_with_model("same-id", "tweet", &[1.0, 0.0], None, slot)?;
+            storage.store_embedding_with_model("same-id", "like", &[0.0, 1.0], None, slot)?;
+            write_vector_index_named(
+                dir.path(),
+                &storage,
+                vector_index_filename(slot)?,
+                Some(slot),
+            )?;
+            let first = counted_snapshot(&cache, &storage, Some(dir.path()), slot, &loads)?;
+            assert!(matches!(first.index(), VectorIndex::Mmap(_)));
+            let reader = Storage::open_existing(dir.path().join(".").join("archive.db"))?;
+            let second = counted_snapshot(&cache, &reader, Some(dir.path()), slot, &loads)?;
+            assert!(Arc::ptr_eq(&first, &second));
+            assert_eq!(first.type_counts().get("tweet"), Some(&1));
+            assert_eq!(first.type_counts().get("like"), Some(&1));
+            assert_eq!(
+                first.index().search_top_k(&[1.0, 0.0], 1, None)[0].doc_type,
+                "tweet"
+            );
+            assert_eq!(
+                second.index().search_top_k(&[0.0, 1.0], 1, None)[0].doc_type,
+                "like"
+            );
+            second.ensure_current(&reader)?;
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_cache_refreshes_same_count_dimensions_and_reuses_sqlite_fallback() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path().join("archive.db"))?;
+        storage.store_embedding("status", "tweet", &[1.0, 0.0], None)?;
+        write_vector_index(dir.path(), &storage)?;
+        let cache = VectorSnapshotCache::default();
+        let loads = AtomicUsize::new(0);
+        let old = counted_snapshot(&cache, &storage, Some(dir.path()), "default", &loads)?;
+        storage.store_embedding("status", "tweet", &[0.0, 1.0, 0.0], None)?;
+        assert!(old.ensure_current(&storage).is_err());
+        let current = counted_snapshot(&cache, &storage, Some(dir.path()), "default", &loads)?;
+        assert!(!Arc::ptr_eq(&old, &current));
+        assert!(matches!(current.index(), VectorIndex::InMemory(_)));
+        assert_eq!(old.index().len(), current.index().len());
+        assert_eq!(current.index().dimension(), 3);
+        assert_eq!(
+            current.index().search_top_k(&[0.0, 1.0, 0.0], 1, None)[0].doc_id,
+            "status"
+        );
+        let again = counted_snapshot(&cache, &storage, Some(dir.path()), "default", &loads)?;
+        assert!(Arc::ptr_eq(&current, &again));
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+
+        // Publishing a matching file does not change these immutable vectors.
+        write_vector_index(dir.path(), &storage)?;
+        let repaired = counted_snapshot(&cache, &storage, Some(dir.path()), "default", &loads)?;
+        assert!(Arc::ptr_eq(&current, &repaired));
+        storage.set_embedding_model("default", "hash-fnv1a-384")?;
+        assert!(current.ensure_current(&storage).is_err());
+        let relabeled = counted_snapshot(&cache, &storage, Some(dir.path()), "default", &loads)?;
+        assert!(!Arc::ptr_eq(&current, &relabeled));
+        assert_eq!(loads.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_cache_separates_archives_and_slots_with_equal_generation_strings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = Storage::open(dir.path().join("first.db"))?;
+        let second = Storage::open(dir.path().join("second.db"))?;
+        first.store_embedding("first-account", "tweet", &[1.0, 0.0], None)?;
+        second.store_embedding("second-account", "dm", &[0.0, 1.0], None)?;
+        first.store_embedding_with_model("fast-only", "like", &[0.0, 1.0], None, "fast")?;
+        let generation = "a".repeat(32);
+        for storage in [&first, &second] {
+            storage.set_meta("embedding_generation.default", &generation)?;
+        }
+        first.set_meta("embedding_generation.fast", &generation)?;
+        let cache = VectorSnapshotCache::default();
+        let a = cache.load(&first, None, "default")?;
+        let b = cache.load(&second, None, "default")?;
+        let fast = cache.load(&first, None, "fast")?;
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &fast));
+        assert_eq!(
+            a.index().search_top_k(&[1.0, 0.0], 1, None)[0].doc_id,
+            "first-account"
+        );
+        assert_eq!(
+            b.index().search_top_k(&[0.0, 1.0], 1, None)[0].doc_id,
+            "second-account"
+        );
+        assert_eq!(
+            fast.index().search_top_k(&[0.0, 1.0], 1, None)[0].doc_id,
+            "fast-only"
+        );
+        assert!(a.ensure_current(&second).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_cache_never_retains_memory_databases_or_unversioned_slots() -> Result<()> {
+        let cache = VectorSnapshotCache::default();
+        let memory = Storage::open_memory()?;
+        memory.store_embedding("memory", "tweet", &[1.0], None)?;
+        let first = cache.load(&memory, None, "default")?;
+        let second = cache.load(&memory, None, "default")?;
+        assert!(!Arc::ptr_eq(&first, &second));
+
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path().join("legacy.db"))?;
+        storage.store_embedding("legacy", "tweet", &[1.0], None)?;
+        storage.connection().execute(
+            "DELETE FROM meta WHERE key = 'embedding_generation.default'",
+            [],
+        )?;
+        let first = cache.load(&storage, None, "default")?;
+        let second = cache.load(&storage, None, "default")?;
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(cache.entries.lock().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_cache_pins_active_reads_and_evicts_only_idle_lru_entries() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path().join("archive.db"))?;
+        for slot in ["default", "fast", "quality"] {
+            storage.store_embedding_with_model(slot, "tweet", &[1.0], None, slot)?;
+        }
+        let cache = VectorSnapshotCache {
+            capacity: 2,
+            ..VectorSnapshotCache::default()
+        };
+        let loads = AtomicUsize::new(0);
+        let first = counted_snapshot(&cache, &storage, None, "default", &loads)?;
+        let second = counted_snapshot(&cache, &storage, None, "fast", &loads)?;
+        assert!(counted_snapshot(&cache, &storage, None, "quality", &loads).is_err());
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        let first_weak = Arc::downgrade(&first);
+        let second_weak = Arc::downgrade(&second);
+        drop(first);
+        drop(second);
+        drop(counted_snapshot(&cache, &storage, None, "default", &loads)?);
+        let third = counted_snapshot(&cache, &storage, None, "quality", &loads)?;
+        assert!(first_weak.upgrade().is_some());
+        assert!(second_weak.upgrade().is_none());
+        assert_eq!(cache.entries.lock().len(), 2);
+        assert_eq!(loads.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            third.index().search_top_k(&[1.0], 1, None)[0].doc_id,
+            "quality"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_cache_retires_idle_old_generations_before_reaching_capacity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path().join("archive.db"))?;
+        let cache = VectorSnapshotCache::default();
+        let mut retired = Vec::new();
+        for dimension in 1..=5 {
+            storage.store_embedding("status", "tweet", &vec![1.0; dimension], None)?;
+            let snapshot = cache.load(&storage, None, "default")?;
+            assert_eq!(snapshot.index().dimension(), dimension);
+            assert_eq!(cache.entries.lock().len(), 1);
+            assert!(
+                retired
+                    .iter()
+                    .all(|old: &std::sync::Weak<VectorSnapshot>| old.upgrade().is_none())
+            );
+            retired.push(Arc::downgrade(&snapshot));
+        }
+
+        // A request may still be scoring an old generation when another
+        // request selects its replacement. Retire that old snapshot on a
+        // later cache hit as soon as the earlier request releases its handle.
+        let pinned = cache.load(&storage, None, "default")?;
+        let pinned_weak = Arc::downgrade(&pinned);
+        storage.store_embedding("status", "tweet", &[1.0, 0.0], None)?;
+        let current = cache.load(&storage, None, "default")?;
+        assert_eq!(cache.entries.lock().len(), 2);
+        assert!(pinned_weak.upgrade().is_some());
+        drop(pinned);
+        let reused = cache.load(&storage, None, "default")?;
+        assert!(Arc::ptr_eq(&current, &reused));
+        assert_eq!(cache.entries.lock().len(), 1);
+        assert!(pinned_weak.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_cache_retries_failed_loads_and_rejects_mid_load_publication() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path().join("archive.db"))?;
+        storage.store_embedding("status", "tweet", &[1.0, 0.0], None)?;
+        let cache = VectorSnapshotCache::default();
+        let failed = cache.load_with_loader(&storage, None, "default", |_, _, _| {
+            anyhow::bail!("Transient vector read failure")
+        });
+        assert!(failed.is_err());
+        let changed = cache.load_with_loader(&storage, None, "default", |storage, _, slot| {
+            let index = VectorIndex::load_from_storage_for_model(storage, slot)?;
+            storage.store_embedding("status", "tweet", &[0.0, 1.0, 0.0], None)?;
+            Ok(index)
+        });
+        assert!(changed.is_err());
+        let current = cache.load(&storage, None, "default")?;
+        assert_eq!(current.index().dimension(), 3);
+        current.ensure_current(&storage)?;
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_cache_coordinates_cold_loads_without_blocking_another_slot() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("archive.db");
+        let storage = Storage::open(&path)?;
+        storage.store_embedding("primary", "tweet", &[1.0, 0.0], None)?;
+        storage.store_embedding_with_model("fast", "tweet", &[0.0, 1.0], None, "fast")?;
+        let cache = VectorSnapshotCache::default();
+        let loads = AtomicUsize::new(0);
+        std::thread::scope(|scope| -> Result<()> {
+            let cache = &cache;
+            let loads = &loads;
+            let path = &path;
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let first = scope.spawn(move || -> Result<_> {
+                let storage = Storage::open_existing(path)?;
+                cache.load_with_loader(&storage, None, "default", |storage, _, slot| {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    entered_tx.send(())?;
+                    release_rx.recv_timeout(Duration::from_secs(10))?;
+                    VectorIndex::load_from_storage_for_model(storage, slot)
+                })
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5))?;
+            let second = scope.spawn(move || -> Result<_> {
+                let storage = Storage::open_existing(path)?;
+                counted_snapshot(cache, &storage, None, "default", loads)
+            });
+            let (other_tx, other_rx) = mpsc::channel();
+            let other = scope.spawn(move || -> Result<_> {
+                let storage = Storage::open_existing(path)?;
+                let result = counted_snapshot(cache, &storage, None, "fast", loads);
+                other_tx.send(result.is_ok())?;
+                result
+            });
+            let independently_finished = other_rx.recv_timeout(Duration::from_secs(5));
+            // Always release the first loader before making assertions or joining.
+            release_tx.send(())?;
+            let first = first.join().expect("primary loader panicked")?;
+            let second = second.join().expect("same-key loader panicked")?;
+            let other = other.join().expect("other-slot loader panicked")?;
+            assert!(independently_finished?);
+            assert!(Arc::ptr_eq(&first, &second));
+            assert_eq!(loads.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                other.index().search_top_k(&[0.0, 1.0], 1, None)[0].doc_id,
+                "fast"
+            );
+            Ok(())
+        })
+    }
 
     #[test]
     fn tied_cutoff_uses_document_identity_in_all_backends() -> Result<()> {

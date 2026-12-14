@@ -417,13 +417,14 @@ pub struct QualityQueryCache {
     resources: Option<QualityResources>,
     query_vectors: Option<Arc<QueryVectorCache>>,
     query_models: Option<Arc<QueryInferenceCache>>,
+    vector_snapshots: Arc<crate::vector::VectorSnapshotCache>,
 }
 
 struct QualityResources {
     db_path: std::path::PathBuf,
     index_path: Option<std::path::PathBuf>,
     generation: Option<String>,
-    index: crate::vector::VectorIndex,
+    snapshot: Arc<crate::vector::VectorSnapshot>,
     inference: QueryInference,
 }
 
@@ -448,27 +449,29 @@ impl QualityQuery {
         self,
         vectors: Option<Arc<QueryVectorCache>>,
     ) -> anyhow::Result<Vec<crate::vector::VectorSearchResult>> {
-        self.run_with_resources(vectors, None)
+        self.run_with_resources(vectors, None, None)
     }
 
     /// Run a quality phase with request-local vectors and reusable service models.
     ///
-    /// Model weights may be shared across requests and archives. The vector
-    /// index and its generation remain owned and validated by this request.
+    /// Model weights and immutable vector snapshots may be reused. Each source
+    /// retains its own snapshot and validates its generation for this request.
     ///
     /// # Errors
     ///
     /// Returns errors under the same conditions as [`Self::run`], including
-    /// bounded-cache availability errors when all local models are in use.
+    /// bounded-cache availability errors when all retained resources are in use.
     pub fn run_with_resources(
         self,
         vectors: Option<Arc<QueryVectorCache>>,
         models: Option<Arc<QueryInferenceCache>>,
+        snapshots: Option<Arc<crate::vector::VectorSnapshotCache>>,
     ) -> anyhow::Result<Vec<crate::vector::VectorSearchResult>> {
         self.run_with_cache(&mut QualityQueryCache {
             resources: None,
             query_vectors: vectors,
             query_models: models,
+            vector_snapshots: snapshots.unwrap_or_default(),
         })
     }
 
@@ -515,21 +518,26 @@ impl QualityQuery {
         cache: &mut QualityQueryCache,
     ) -> anyhow::Result<Vec<crate::vector::VectorSearchResult>> {
         let loaded = if cache.resources.is_none() {
-            Some(if let Some(path) = &self.index_path {
-                crate::vector::VectorIndex::load_from_file_or_storage_for_model(
-                    path, storage, "quality",
-                )?
-            } else {
-                crate::vector::VectorIndex::load_from_storage_for_model(storage, "quality")?
-            })
+            Some(
+                cache
+                    .vector_snapshots
+                    .load(storage, self.index_path.as_deref(), "quality")?,
+            )
         } else {
             None
         };
         self.ensure_current(storage)?;
-        let index = loaded
+        let snapshot = loaded
             .as_ref()
-            .or_else(|| cache.resources.as_ref().map(|resources| &resources.index))
+            .or_else(|| {
+                cache
+                    .resources
+                    .as_ref()
+                    .map(|resources| &resources.snapshot)
+            })
             .context("Quality vector index unavailable during refinement")?;
+        snapshot.ensure_current(storage)?;
+        let index = snapshot.index();
         let dimension = index.dimension();
         anyhow::ensure!(
             self.dimensions
@@ -543,12 +551,12 @@ impl QualityQuery {
             self.shared_model.as_deref(),
             dimension,
         )?;
-        if let Some(index) = loaded {
+        if let Some(snapshot) = loaded {
             cache.resources = Some(QualityResources {
                 db_path: self.db_path.clone(),
                 index_path: self.index_path.clone(),
                 generation: self.generation.clone(),
-                index,
+                snapshot,
                 inference: QueryInference::new(config),
             });
         } else if let Some(resources) = &mut cache.resources
@@ -560,7 +568,7 @@ impl QualityQuery {
             .resources
             .as_mut()
             .context("Quality resources unavailable")?;
-        if resources.index.is_empty() || self.query.is_empty() {
+        if resources.snapshot.index().is_empty() || self.query.is_empty() {
             return Ok(Vec::new());
         }
         let query = if let Some(models) = &cache.query_models {
@@ -580,12 +588,15 @@ impl QualityQuery {
             )?
         };
         self.ensure_current(storage)?;
-        Ok(resources.index.search_top_k_in_ids(
+        resources.snapshot.ensure_current(storage)?;
+        let hits = resources.snapshot.index().search_top_k_in_ids(
             &query,
             self.candidates,
             self.doc_types.as_deref(),
             self.doc_ids.as_deref(),
-        ))
+        );
+        resources.snapshot.ensure_current(storage)?;
+        Ok(hits)
     }
 
     fn ensure_current(&self, storage: &Storage) -> anyhow::Result<()> {
@@ -1436,13 +1447,23 @@ mod tests {
 
         let (_dir, storage, mut request) = quality_query_fixture()?;
         let models = Arc::new(QueryInferenceCache::default());
+        let snapshots = Arc::new(crate::vector::VectorSnapshotCache::default());
         let loads = AtomicUsize::new(0);
         let calls = Arc::new(AtomicUsize::new(0));
         counted_cache_query(
-            &models, &query_cache_config(16), "warmup", None, &loads, &calls,
+            &models,
+            &query_cache_config(16),
+            "warmup",
+            None,
+            &loads,
+            &calls,
         )?;
         for _ in 0..2 {
-            let hits = request.clone().run_with_resources(None, Some(Arc::clone(&models)))?;
+            let hits = request.clone().run_with_resources(
+                None,
+                Some(Arc::clone(&models)),
+                Some(Arc::clone(&snapshots)),
+            )?;
             assert_eq!(hits[0].doc_id, "dm-match");
         }
         assert_eq!(loads.load(Ordering::SeqCst), 1);
@@ -1452,20 +1473,76 @@ mod tests {
         let opposite: Vec<_> = vector.iter().map(|value| -*value).collect();
         storage.store_embedding_with_model("dm-match", "dm", &opposite, None, "quality")?;
         storage.store_embedding_with_model("shared", "dm", &vector, None, "quality")?;
-        let error = request.clone().run_with_resources(None, Some(Arc::clone(&models))).unwrap_err();
+        let error = request
+            .clone()
+            .run_with_resources(
+                None,
+                Some(Arc::clone(&models)),
+                Some(Arc::clone(&snapshots)),
+            )
+            .unwrap_err();
         assert!(error.to_string().contains("Quality embeddings changed"));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
 
         // Archive contents changed, but the query model remains valid. Its
         // weights can stay warm while the new request loads the new vectors.
         request.generation = storage.get_embedding_generation("quality")?;
-        let hits = request.clone().run_with_resources(None, Some(Arc::clone(&models)))?;
+        let hits = request.clone().run_with_resources(
+            None,
+            Some(Arc::clone(&models)),
+            Some(Arc::clone(&snapshots)),
+        )?;
         assert_eq!(hits[0].doc_id, "shared");
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         request.dimensions = Some(8);
-        let error = request.run_with_resources(None, Some(models)).unwrap_err();
-        assert!(error.to_string().contains("do not match the quality index dimension"));
+        let error = request
+            .run_with_resources(None, Some(models), Some(snapshots))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("do not match the quality index dimension")
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn quality_callers_share_vector_snapshots_without_sharing_query_filters() -> anyhow::Result<()>
+    {
+        let (_dir, storage, mut request) = quality_query_fixture()?;
+        let snapshots = Arc::new(crate::vector::VectorSnapshotCache::default());
+        let mut first = QualityQueryCache {
+            vector_snapshots: Arc::clone(&snapshots),
+            ..QualityQueryCache::default()
+        };
+        let mut second = QualityQueryCache {
+            vector_snapshots: snapshots,
+            ..QualityQueryCache::default()
+        };
+        assert_eq!(request.run_with_cache(&mut first)?[0].doc_id, "dm-match");
+        let mut restricted = request.clone();
+        restricted.doc_ids = Some(Arc::new(HashSet::from(["shared".to_owned()])));
+        let restricted_hits = restricted.run_with_cache(&mut second)?;
+        assert_eq!(restricted_hits[0].doc_id, "shared");
+        assert_eq!(restricted_hits[0].doc_type, "dm");
+        assert!(Arc::ptr_eq(
+            &first.resources.as_ref().unwrap().snapshot,
+            &second.resources.as_ref().unwrap().snapshot,
+        ));
+
+        let old = Arc::clone(&second.resources.as_ref().unwrap().snapshot);
+        let vector = HashEmbedder::new(16).embed("needle")?;
+        storage.store_embedding_with_model("shared", "dm", &vector, None, "quality")?;
+        assert!(request.run_with_cache(&mut first).is_err());
+        assert!(first.resources.is_none());
+        assert!(old.ensure_current(&storage).is_err());
+        request.generation = storage.get_embedding_generation("quality")?;
+        request.run_with_cache(&mut first)?;
+        assert!(!Arc::ptr_eq(
+            &old,
+            &first.resources.as_ref().unwrap().snapshot
+        ));
         Ok(())
     }
 
@@ -1559,7 +1636,7 @@ mod tests {
         let resources = cache.resources.as_mut().unwrap();
         resources.inference.local = Some(Box::new(CountingQualityEmbedder {
             calls: std::sync::Arc::clone(&calls),
-            inner: HashEmbedder::new(resources.index.dimension()),
+            inner: HashEmbedder::new(resources.snapshot.index().dimension()),
         }));
         calls
     }

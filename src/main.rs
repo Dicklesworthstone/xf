@@ -43,8 +43,9 @@ use xf::search;
 use xf::search_results::apply_search_filters;
 use xf::stats_analytics::{self, ContentStats, EngagementStats, TemporalStats};
 use xf::vector::{
-    VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_QUALITY_FILENAME, VectorIndex, vector_index_filename,
-    write_primary_vector_index, write_vector_index_named,
+    VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_QUALITY_FILENAME, VectorIndex, VectorSnapshot,
+    VectorSnapshotCache, vector_index_filename, write_primary_vector_index,
+    write_vector_index_named,
 };
 use xf::{
     ArchiveParser, ArchiveStats, CONTENT_DIVIDER_WIDTH, Cli, Commands, DataType, ExportFormat,
@@ -57,19 +58,25 @@ use xf::{
 
 /// Cache container for the `VectorIndex`.
 struct VectorIndexCache {
-    index: OnceLock<VectorIndex>,
+    index: OnceLock<Arc<VectorSnapshot>>,
     meta: OnceLock<CacheMeta>,
     init_lock: Mutex<()>,
     /// Fast-tier index for two-tier search.
-    fast_index: OnceLock<Option<VectorIndex>>,
+    fast_index: OnceLock<Option<Arc<VectorSnapshot>>>,
     fast_meta: OnceLock<CacheMeta>,
     /// Quality-tier index for two-tier search.
-    quality_index: OnceLock<Option<VectorIndex>>,
+    quality_index: OnceLock<Option<Arc<VectorSnapshot>>>,
     quality_meta: OnceLock<CacheMeta>,
+    snapshots: Arc<VectorSnapshotCache>,
 }
 
 impl VectorIndexCache {
-    const fn new() -> Self {
+    #[cfg(test)]
+    fn new() -> Self {
+        Self::with_snapshots(Arc::default())
+    }
+
+    fn with_snapshots(snapshots: Arc<VectorSnapshotCache>) -> Self {
         Self {
             index: OnceLock::new(),
             meta: OnceLock::new(),
@@ -78,6 +85,7 @@ impl VectorIndexCache {
             fast_meta: OnceLock::new(),
             quality_index: OnceLock::new(),
             quality_meta: OnceLock::new(),
+            snapshots,
         }
     }
 
@@ -87,7 +95,7 @@ impl VectorIndexCache {
 
     #[cfg(test)]
     fn index(&self) -> Option<&VectorIndex> {
-        self.index.get()
+        self.index.get().map(|snapshot| snapshot.index())
     }
 
     fn ensure_current(&self, storage: &Storage, db_path: &Path) -> Result<()> {
@@ -101,13 +109,22 @@ impl VectorIndexCache {
 
     fn current_meta(&self, storage: &Storage, index: &VectorIndex) -> Result<&CacheMeta> {
         let entries = [
-            (self.index.get(), self.meta.get()),
             (
-                self.fast_index.get().and_then(Option::as_ref),
+                self.index.get().map(|snapshot| snapshot.index()),
+                self.meta.get(),
+            ),
+            (
+                self.fast_index
+                    .get()
+                    .and_then(Option::as_ref)
+                    .map(|snapshot| snapshot.index()),
                 self.fast_meta.get(),
             ),
             (
-                self.quality_index.get().and_then(Option::as_ref),
+                self.quality_index
+                    .get()
+                    .and_then(Option::as_ref)
+                    .map(|snapshot| snapshot.index()),
                 self.quality_meta.get(),
             ),
         ];
@@ -131,7 +148,7 @@ impl VectorIndexCache {
     ) -> Result<(&'a VectorIndex, bool)> {
         if let Some(index) = self.index.get() {
             self.ensure_current(storage, db_path)?;
-            return Ok((index, false));
+            return Ok((index.index(), false));
         }
 
         let _guard = self
@@ -140,22 +157,21 @@ impl VectorIndexCache {
             .map_err(|err| anyhow::anyhow!("lock vector index initialization: {err}"))?;
         if let Some(index) = self.index.get() {
             self.ensure_current(storage, db_path)?;
-            return Ok((index, false));
+            return Ok((index.index(), false));
         }
 
-        info!("Loading VectorIndex (first search)...");
+        info!("Selecting current vector snapshot...");
         let start = Instant::now();
 
         // Keep the selected slot with the cached vectors so a later publication
         // cannot make their query embedder resolve from a different slot.
         let model_id = storage.primary_embedding_model_id()?;
         let generation = storage.get_embedding_generation(&model_id)?;
-        let index =
-            VectorIndex::load_from_file_or_storage_for_model(index_path, storage, &model_id)?;
+        let index = self.snapshots.load(storage, Some(index_path), &model_id)?;
 
         // Collect stats for staleness checking
-        let type_counts = index.type_counts();
-        let embedding_count = index.len();
+        let type_counts = index.type_counts().clone();
+        let embedding_count = index.index().len();
 
         let db_mtime = db_path
             .metadata()
@@ -176,14 +192,14 @@ impl VectorIndexCache {
 
         let _ = self.index.set(index);
         info!(
-            "VectorIndex loaded: {} embeddings in {:?}",
+            "Vector snapshot selected: {} embeddings in {:?}",
             embedding_count,
             start.elapsed()
         );
 
         self.index
             .get()
-            .map(|idx| (idx, true))
+            .map(|snapshot| (snapshot.index(), true))
             .ok_or_else(|| anyhow::anyhow!("VectorIndex cache not initialized"))
     }
 
@@ -217,30 +233,31 @@ impl VectorIndexCache {
                 .get()
                 .context("Missing tier cache metadata")?
                 .ensure_generation(storage)?;
-            return Ok(index.as_ref());
+            return Ok(index.as_ref().map(|snapshot| snapshot.index()));
         }
 
         let generation = storage.get_embedding_generation(model_id)?;
         let index = if storage.embedding_count_for_model(model_id)? > 0 {
-            Some(VectorIndex::load_from_file_or_storage_for_model(
-                index_path, storage, model_id,
-            )?)
+            Some(self.snapshots.load(storage, Some(index_path), model_id)?)
         } else {
             None
         };
         let meta = CacheMeta {
             db_mtime: SystemTime::UNIX_EPOCH,
-            embedding_count: index.as_ref().map_or(0, VectorIndex::len),
+            embedding_count: index.as_ref().map_or(0, |snapshot| snapshot.index().len()),
             type_counts: index
                 .as_ref()
-                .map_or_else(HashMap::new, VectorIndex::type_counts),
+                .map_or_else(HashMap::new, |snapshot| snapshot.type_counts().clone()),
             model_id: model_id.to_string(),
             generation,
         };
         meta.ensure_generation(storage)?;
         let _ = metadata.set(meta);
         let _ = cache.set(index);
-        Ok(cache.get().and_then(Option::as_ref))
+        Ok(cache
+            .get()
+            .and_then(Option::as_ref)
+            .map(|snapshot| snapshot.index()))
     }
 }
 
@@ -1847,6 +1864,7 @@ struct SearchResources {
     quality_refiner: QualityRefiner,
     query_models: Arc<QueryInferenceCache>,
     rerankers: Arc<xf::rerank_step::QueryRerankerCache>,
+    vector_snapshots: Arc<VectorSnapshotCache>,
 }
 
 struct SearchTarget {
@@ -1943,9 +1961,10 @@ fn collect_search_page(
         quality_refiner,
         query_models,
         rerankers,
+        vector_snapshots,
     } = resources;
     let SearchTarget { db_path, index_path, offset, limit: effective_limit, single_archive, dates, query_vectors } = target;
-    let cache = VectorIndexCache::new();
+    let cache = VectorIndexCache::with_snapshots(Arc::clone(vector_snapshots));
 
     // Determine effective search mode and blend factor from CLI flags
     let effective_mode = if args.fast_only || args.quality_only || args.blend_factor.is_some() {
@@ -2671,10 +2690,15 @@ fn collect_search_page(
                     let mut initial_shown = false;
                     let quality_vectors = query_vectors.clone();
                     let quality_models = Arc::clone(query_models);
+                    let quality_snapshots = Arc::clone(vector_snapshots);
                     let quality_result = quality_refiner.refine(
                         policy,
                         move || {
-                            quality_query.run_with_resources(quality_vectors, Some(quality_models))
+                            quality_query.run_with_resources(
+                                quality_vectors,
+                                Some(quality_models),
+                                Some(quality_snapshots),
+                            )
                         },
                         || {
                             // Validate before publishing either phase. A worker
@@ -6625,6 +6649,40 @@ mod cache_tests {
 
     fn store_sample_embedding(storage: &Storage, doc_id: &str) -> Result<()> {
         storage.store_embedding(doc_id, "tweet", &[0.1, 0.2], None)
+    }
+
+    #[test]
+    fn independent_search_requests_reuse_current_snapshots_for_every_slot() -> Result<()> {
+        let (_dir, db_path, index_path, storage) = create_storage()?;
+        for slot in ["default", "fast", "quality"] {
+            storage.store_embedding_with_model(slot, "tweet", &[1.0, 0.0], None, slot)?;
+        }
+        let snapshots = Arc::new(xf::vector::VectorSnapshotCache::default());
+        let first = VectorIndexCache::with_snapshots(Arc::clone(&snapshots));
+        let second = VectorIndexCache::with_snapshots(Arc::clone(&snapshots));
+        let primary = first.load(&storage, &db_path, &index_path)?.0;
+        let reused = second.load(&storage, &db_path, &index_path)?.0;
+        assert!(std::ptr::eq(primary, reused));
+        for slot in ["fast", "quality"] {
+            let a = first.load_tier(&storage, &index_path, slot)?.unwrap();
+            let b = second.load_tier(&storage, &index_path, slot)?.unwrap();
+            assert!(std::ptr::eq(a, b));
+            let shared = snapshots.load(&storage, Some(&index_path), slot)?;
+            assert!(std::ptr::eq(a, shared.index()));
+        }
+
+        storage.store_embedding("default", "tweet", &[0.0, 1.0, 0.0], None)?;
+        assert!(first.current_meta(&storage, primary).is_err());
+        let next = VectorIndexCache::with_snapshots(snapshots);
+        let refreshed = next.load(&storage, &db_path, &index_path)?.0;
+        assert!(!std::ptr::eq(primary, refreshed));
+        assert_eq!(refreshed.dimension(), 3);
+        let fast = next.load_fast(&storage, &index_path)?.unwrap();
+        assert!(std::ptr::eq(
+            fast,
+            first.load_fast(&storage, &index_path)?.unwrap()
+        ));
+        Ok(())
     }
 
     #[test]

@@ -455,10 +455,11 @@ pub(super) fn run(
         .map_err(anyhow::Error::from_boxed).context("Bind archive search API")?;
     let config = Config::load();
     let archives = Arc::new(archives);
-    // Share a bounded set of local query models across workers. Archive data
-    // and vector generations are still read afresh for every request.
+    // Share bounded local models and immutable vector snapshots across workers.
+    // Source data and generation identities are still read for every request.
     let query_models = Arc::new(QueryInferenceCache::default());
     let rerankers = Arc::new(xf::rerank_step::QueryRerankerCache::default());
+    let vector_snapshots = Arc::new(xf::vector::VectorSnapshotCache::default());
     let pool = SearchPool::new(workers, move || {
         let db_path = db_path.clone();
         let index_path = index_path.clone();
@@ -471,6 +472,7 @@ pub(super) fn run(
             quality_refiner: QualityRefiner::default(),
             query_models: Arc::clone(&query_models),
             rerankers: Arc::clone(&rerankers),
+            vector_snapshots: Arc::clone(&vector_snapshots),
         };
         move |cli: Cli| -> Result<Vec<u8>> {
             let Some(Commands::Search(args)) = &cli.command else {
