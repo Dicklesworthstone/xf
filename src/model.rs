@@ -479,7 +479,9 @@ pub struct Like {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bookmark {
     pub tweet_id: String,
-    /// Full text from cross-referencing with tweets.js, if available
+    /// Searchable text resolved from a local tweet (including its descriptions,
+    /// destinations, and referenced posts), or from an archived like. Bookmark
+    /// files contain IDs; the source tweet's authored `full_text` stays unchanged.
     pub full_text: Option<String>,
 }
 

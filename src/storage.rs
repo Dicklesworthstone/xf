@@ -83,6 +83,30 @@ fn stored_tweet_searchable_text(
     }
 }
 
+/// Resolve one bookmark's local sources without confusing an absent source
+/// with an explicitly emptied record. Every caller uses the same tweet input
+/// as lexical search and embeddings, then falls back to archived like text.
+fn stored_bookmark_source(row: &rusqlite::Row<'_>) -> rusqlite::Result<(bool, Option<String>)> {
+    let body: Option<String> = row.get("tweet_body")?;
+    let has_tweet = body.is_some();
+    if let Some(body) = body {
+        let text = stored_tweet_searchable_text(
+            body,
+            row.get::<_, Option<String>>("tweet_media")?.as_deref(),
+            row.get::<_, Option<String>>("tweet_urls")?.as_deref(),
+            row.get::<_, Option<String>>("tweet_references")?.as_deref(),
+        );
+        if !text.is_empty() {
+            return Ok((true, Some(text)));
+        }
+    }
+    let has_like = row.get::<_, Option<String>>("like_id")?.is_some();
+    let text = row
+        .get::<_, Option<String>>("like_body")?
+        .filter(|text| !text.is_empty());
+    Ok((has_tweet || has_like, text))
+}
+
 fn stored_dm_searchable_text(body: String, urls_json: Option<&str>) -> String {
     let urls = stored_urls(urls_json);
     match dm_searchable_text(&body, &urls) {
@@ -4792,31 +4816,38 @@ impl Storage {
         self.collect_records(Bookmark::LIST_QUERY, limit)
     }
 
-    /// Find retained bookmarks whose preferred tweet or like text has changed.
-    /// A partial archive may update those sources without including bookmark IDs.
+    /// Find retained bookmarks whose preferred local search input has changed.
+    /// A partial archive can revise URLs, attachment descriptions, or referenced
+    /// posts without changing the outer body or including any bookmark IDs.
     pub fn changed_bookmark_texts(&self) -> Result<Vec<Bookmark>> {
         let mut stmt = self.conn.prepare(
-            "WITH resolved AS (
-                SELECT b.tweet_id, b.full_text AS previous,
-                       coalesce(nullif(t.full_text, ''), nullif(l.full_text, '')) AS current
-                FROM bookmarks b
-                LEFT JOIN tweets t ON t.id = b.tweet_id
-                LEFT JOIN likes l ON l.tweet_id = b.tweet_id
-                WHERE t.id IS NOT NULL OR l.tweet_id IS NOT NULL
-             )
-             SELECT tweet_id, current FROM resolved WHERE previous IS NOT current",
+            "SELECT b.tweet_id, b.full_text AS previous,
+                    t.full_text AS tweet_body, t.media_json AS tweet_media,
+                    t.urls_json AS tweet_urls, t.referenced_tweets_json AS tweet_references,
+                    l.tweet_id AS like_id, l.full_text AS like_body
+             FROM bookmarks b
+             LEFT JOIN tweets t ON t.id = b.tweet_id
+             LEFT JOIN likes l ON l.tweet_id = b.tweet_id
+             WHERE t.id IS NOT NULL OR l.tweet_id IS NOT NULL",
         )?;
-        let bookmarks = stmt.query_map([], |row| {
-            Ok(Bookmark {
-                tweet_id: row.get(0)?,
-                full_text: row.get(1)?,
-            })
-        })?;
-        Ok(bookmarks.collect::<rusqlite::Result<_>>()?)
+        let mut rows = stmt.query([])?;
+        let mut changed = Vec::new();
+        while let Some(row) = rows.next()? {
+            let (_, current) = stored_bookmark_source(row)?;
+            if row.get::<_, Option<String>>("previous")? != current {
+                changed.push(Bookmark {
+                    tweet_id: row.get(0)?,
+                    full_text: current,
+                });
+            }
+        }
+        Ok(changed)
     }
 
-    /// Resolve ID-only bookmarks from the selected account's stored tweets and likes.
-    /// Reuse one indexed lookup per ID without loading unrelated archive text.
+    /// Resolve bookmarks from the selected account's stored tweets and likes.
+    /// Available local sources replace prefilled lookup text with their current
+    /// search input. With no source, keep an explicit incoming value or recover
+    /// the retained bookmark. Reuse one indexed lookup per ID.
     pub fn hydrate_bookmarks(&self, bookmarks: &mut [Bookmark]) -> Result<()> {
         if bookmarks.is_empty() {
             return Ok(());
@@ -4830,19 +4861,31 @@ impl Storage {
             .transpose()?;
         {
             let mut lookup = self.conn.prepare_cached(
-                "SELECT CASE WHEN t.id IS NULL AND l.tweet_id IS NULL
-                        THEN nullif(b.full_text, '')
-                        ELSE coalesce(nullif(t.full_text, ''), nullif(l.full_text, ''))
-                    END
+                "SELECT t.full_text AS tweet_body, t.media_json AS tweet_media,
+                        t.urls_json AS tweet_urls, t.referenced_tweets_json AS tweet_references,
+                        l.tweet_id AS like_id, l.full_text AS like_body,
+                        b.full_text AS retained_text
                  FROM (SELECT ?1 AS id) input
                  LEFT JOIN tweets t ON t.id = input.id
                  LEFT JOIN likes l ON l.tweet_id = input.id
                  LEFT JOIN bookmarks b ON b.tweet_id = input.id",
             )?;
             for bookmark in bookmarks {
-                if bookmark.full_text.is_none() {
-                    bookmark.full_text =
-                        lookup.query_row([&bookmark.tweet_id], |row| row.get(0))?;
+                let recover_retained = bookmark.full_text.is_none();
+                let (has_source, text) = lookup.query_row([&bookmark.tweet_id], |row| {
+                    let (has_source, text) = stored_bookmark_source(row)?;
+                    if !has_source && recover_retained {
+                        Ok((
+                            false,
+                            row.get::<_, Option<String>>("retained_text")?
+                                .filter(|text| !text.is_empty()),
+                        ))
+                    } else {
+                        Ok((has_source, text))
+                    }
+                })?;
+                if has_source || recover_retained {
+                    bookmark.full_text = text;
                 }
             }
         }
@@ -4852,40 +4895,32 @@ impl Storage {
         Ok(())
     }
 
-    /// Load a map of `tweet_id -> full_text` from stored tweets and likes.
+    /// Load bookmark search inputs from stored tweets and likes. Tweet bodies,
+    /// authored descriptions, shared URLs, and referenced posts use the same
+    /// projection as direct bookmark hydration.
     ///
     /// # Errors
     ///
     /// Returns an error if the database query fails.
     pub fn load_tweet_text_lookup(&self) -> Result<HashMap<String, String>> {
         let mut lookup = HashMap::new();
-
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, full_text FROM tweets WHERE full_text != ''")?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (id, text) = row?;
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.full_text AS tweet_body, t.media_json AS tweet_media,
+                    t.urls_json AS tweet_urls, t.referenced_tweets_json AS tweet_references,
+                    l.tweet_id AS like_id, l.full_text AS like_body
+             FROM tweets t LEFT JOIN likes l ON l.tweet_id = t.id
+             UNION ALL
+             SELECT l.tweet_id, NULL, NULL, NULL, NULL, l.tweet_id, l.full_text
+             FROM likes l LEFT JOIN tweets t ON t.id = l.tweet_id WHERE t.id IS NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let (_, text) = stored_bookmark_source(row)?;
+            if let Some(text) = text {
+                let id = row.get(0)?;
                 lookup.insert(id, text);
             }
         }
-
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT tweet_id, full_text FROM likes WHERE full_text IS NOT NULL AND full_text != ''",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (id, text) = row?;
-                lookup.entry(id).or_insert(text);
-            }
-        }
-
         Ok(lookup)
     }
 
@@ -12495,6 +12530,286 @@ mod tests {
         assert!(storage.get_tweet("legacy").is_err());
         assert!(storage.get_search_results_by_ids(&[crate::search::DocLookup { id: "legacy", doc_type: Some("tweet") }]).is_err());
         assert!(storage.rebuild_fts_tables().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bookmark_hydration_uses_the_complete_local_search_input() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut tweet = tweet_with_description("shared", "My authored body", "auroralimage");
+        tweet
+            .urls
+            .push(shared_url("https://example.test/expandedarticle"));
+        tweet
+            .referenced_tweets
+            .push(serde_json::from_value(serde_json::json!({
+                "kind": "quote", "id": "quoted", "full_text": "quoteddiscovery"
+            }))?);
+        storage.store_tweets(std::slice::from_ref(&tweet))?;
+        storage.store_likes(&[create_test_like("shared", Some("lower priority like"))])?;
+        let projection = tweet.searchable_text().into_owned();
+
+        // Repair bookmarks stored before richer tweet inputs were searchable,
+        // including callers that already filled the parser's plain-text lookup.
+        let mut incoming = vec![Bookmark {
+            tweet_id: "shared".into(),
+            full_text: Some(tweet.full_text.clone()),
+        }];
+        storage.store_bookmarks(&incoming)?;
+        let changed = storage.changed_bookmark_texts()?;
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].full_text.as_deref(), Some(projection.as_str()));
+        storage.hydrate_bookmarks(&mut incoming)?;
+        assert_eq!(incoming, changed);
+        assert_eq!(storage.store_changed_bookmarks(&mut incoming)?, 1);
+        assert!(storage.changed_bookmark_texts()?.is_empty());
+        assert_eq!(
+            storage.load_tweet_text_lookup()?.get("shared"),
+            Some(&projection)
+        );
+
+        for needle in ["auroralimage", "expandedarticle", "quoteddiscovery"] {
+            let hits = storage.search_fts(needle, Some(&[crate::search::DocType::Bookmark]), 5)?;
+            assert_eq!(hits.len(), 1, "{needle}");
+            assert_eq!(hits[0].id, "bm_shared");
+            assert_eq!(hits[0].text, projection);
+            let hydrated =
+                storage.get_search_results_by_ids(&[crate::search::DocLookup::with_type(
+                    "bm_shared",
+                    "bookmark",
+                )])?;
+            assert_eq!(hydrated[0].as_ref().unwrap().text, projection);
+        }
+        storage.rebuild_fts_tables()?;
+        assert_eq!(storage.search_bookmarks("quoteddiscovery", 5)?, changed);
+        let mut documents = storage.embedding_documents();
+        let mut bookmark_input = None;
+        while let Some(batch) = documents.next_batch()? {
+            for (id, text, kind) in batch {
+                if id == "bm_shared" && kind == "bookmark" {
+                    bookmark_input = Some(text);
+                }
+            }
+        }
+        assert_eq!(bookmark_input.as_deref(), Some(projection.as_str()));
+        assert_eq!(
+            storage.get_tweet("shared")?.unwrap().full_text,
+            tweet.full_text
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bookmark_hydration_distinguishes_missing_sources_from_empty_sources() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        storage.store_tweets(&[
+            tweet_with_description("media-only", "", "attachmentneedle"),
+            create_test_tweet("like-fallback", ""),
+            create_test_tweet("empty", ""),
+        ])?;
+        storage.store_likes(&[
+            create_test_like("media-only", Some("a less complete like")),
+            create_test_like("like-fallback", Some("likedneedle")),
+            create_test_like("like-only", Some("independentlike")),
+            create_test_like("empty", Some("")),
+        ])?;
+        storage.store_bookmarks(&[Bookmark {
+            tweet_id: "orphan".into(),
+            full_text: Some("retainedneedle".into()),
+        }])?;
+        let mut bookmarks: Vec<_> = ["media-only", "like-fallback", "like-only", "empty"]
+            .into_iter()
+            .map(|id| Bookmark {
+                tweet_id: id.into(),
+                full_text: Some("stale lookup".into()),
+            })
+            .chain(["orphan", "unknown"].into_iter().map(|id| Bookmark {
+                tweet_id: id.into(),
+                full_text: None,
+            }))
+            .collect();
+        storage.hydrate_bookmarks(&mut bookmarks)?;
+        let expected = [
+            Some("attachmentneedle"),
+            Some("likedneedle"),
+            Some("independentlike"),
+            None,
+            Some("retainedneedle"),
+            None,
+        ];
+        for (bookmark, expected) in bookmarks.iter().zip(expected) {
+            assert_eq!(
+                bookmark.full_text.as_deref(),
+                expected,
+                "{}",
+                bookmark.tweet_id
+            );
+        }
+        storage.store_bookmarks(&bookmarks)?;
+        assert!(storage.changed_bookmark_texts()?.is_empty());
+        let lookup = storage.load_tweet_text_lookup()?;
+        for bookmark in &bookmarks[..4] {
+            assert_eq!(lookup.get(&bookmark.tweet_id), bookmark.full_text.as_ref());
+        }
+        for explicit in ["new incoming text", ""] {
+            let mut incoming = [Bookmark {
+                tweet_id: "orphan".into(),
+                full_text: Some(explicit.into()),
+            }];
+            storage.hydrate_bookmarks(&mut incoming)?;
+            assert_eq!(incoming[0].full_text.as_deref(), Some(explicit));
+        }
+
+        // An explicit source removal retracts the derived body instead of
+        // resurrecting the retained bookmark's older value.
+        storage.store_likes(&[create_test_like("like-fallback", None)])?;
+        let changed = storage.changed_bookmark_texts()?;
+        assert_eq!(
+            changed,
+            [Bookmark {
+                tweet_id: "like-fallback".into(),
+                full_text: None
+            }]
+        );
+        let mut incoming = [Bookmark {
+            tweet_id: "like-fallback".into(),
+            full_text: Some("stale lookup".into()),
+        }];
+        storage.hydrate_bookmarks(&mut incoming)?;
+        assert_eq!(incoming.as_slice(), changed.as_slice());
+
+        let mut another_account = Storage::open_memory()?;
+        another_account.store_tweets(&[create_test_tweet("unknown", "other account content")])?;
+        let mut missing = [Bookmark {
+            tweet_id: "unknown".into(),
+            full_text: None,
+        }];
+        storage.hydrate_bookmarks(&mut missing)?;
+        assert!(missing[0].full_text.is_none());
+        another_account.hydrate_bookmarks(&mut missing)?;
+        assert_eq!(
+            missing[0].full_text.as_deref(),
+            Some("other account content")
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bookmark_projection_edits_roll_back_and_invalidate_only_their_typed_vectors() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut tweet = tweet_with_description("shared", "Unchanged authored body", "oldaltneedle");
+        tweet
+            .urls
+            .push(shared_url("https://example.test/oldlinkneedle"));
+        tweet
+            .referenced_tweets
+            .push(serde_json::from_value(serde_json::json!({
+                "kind": "retweet", "id": "original", "full_text": "oldreferenceneedle"
+            }))?);
+        tweet.is_retweet = true;
+        storage.store_tweets(std::slice::from_ref(&tweet))?;
+        let mut bookmarks = vec![Bookmark {
+            tweet_id: "shared".into(),
+            full_text: None,
+        }];
+        storage.hydrate_bookmarks(&mut bookmarks)?;
+        storage.store_bookmarks(&bookmarks)?;
+        // An unrelated type deliberately shares the bookmark's vector ID.
+        storage.store_likes(&[create_test_like("bm_shared", Some("independent like"))])?;
+        let slots = ["default", "fast", "quality"];
+        for slot in slots {
+            storage.store_embedding_with_model("bm_shared", "bookmark", &[1.0, 0.0], None, slot)?;
+            storage.store_embedding_with_model("bm_shared", "like", &[0.0, 1.0], None, slot)?;
+        }
+        let generations = slots
+            .iter()
+            .map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<Vec<_>>>()?;
+        let lexical = storage.lexical_generation()?;
+        let mut revised = tweet.clone();
+        revised.media[0].alt_text = Some("newaltneedle".into());
+        revised.urls[0].expanded_url = Some("https://example.test/newlinkneedle".into());
+        revised.referenced_tweets[0].full_text = Some("newreferenceneedle".into());
+
+        let failure = storage.with_archive_transaction(|storage| -> Result<()> {
+            storage.store_tweets(std::slice::from_ref(&revised))?;
+            let changed = storage.changed_bookmark_texts()?;
+            assert_eq!(changed.len(), 1);
+            storage.store_bookmarks(&changed)?;
+            anyhow::bail!("abort derived bookmark update")
+        });
+        assert!(
+            failure
+                .unwrap_err()
+                .to_string()
+                .contains("abort derived bookmark update")
+        );
+        assert_eq!(storage.get_tweet("shared")?, Some(tweet));
+        assert_eq!(storage.get_all_bookmarks(None)?, bookmarks);
+        assert_eq!(storage.lexical_generation()?, lexical);
+        for (slot, generation) in slots.iter().zip(&generations) {
+            assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+            assert_eq!(storage.embedding_count_for_model(slot)?, 2);
+        }
+        storage.with_archive_transaction(|storage| {
+            storage.store_tweets(std::slice::from_ref(&revised))?;
+            let changed = storage.changed_bookmark_texts()?;
+            storage.store_bookmarks(&changed)?;
+            Ok(())
+        })?;
+        for (previous, current) in [
+            ("oldaltneedle", "newaltneedle"),
+            ("oldlinkneedle", "newlinkneedle"),
+            ("oldreferenceneedle", "newreferenceneedle"),
+        ] {
+            assert!(storage.search_bookmarks(previous, 5)?.is_empty());
+            let hits = storage.search_bookmarks(current, 5)?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                hits[0].full_text.as_deref(),
+                Some(revised.searchable_text().as_ref())
+            );
+        }
+        for (slot, generation) in slots.iter().zip(&generations) {
+            assert_ne!(&storage.get_embedding_generation(slot)?, generation);
+            assert_eq!(
+                storage.load_all_embeddings_filtered(Some(slot))?,
+                [("bm_shared".into(), "like".into(), vec![0.0, 1.0]),]
+            );
+            storage.store_embedding_with_model("bm_shared", "bookmark", &[1.0, 0.0], None, slot)?;
+        }
+
+        let generations = slots
+            .iter()
+            .map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<Vec<_>>>()?;
+        let lexical = storage.lexical_generation()?;
+        let mut sparse = revised.clone();
+        sparse.media.clear();
+        sparse.urls.clear();
+        sparse.referenced_tweets.clear();
+        assert!(
+            storage
+                .store_changed_tweet_archive(TweetArchive {
+                    tweets: vec![sparse],
+                    ..TweetArchive::default()
+                })?
+                .is_empty()
+        );
+        assert!(storage.changed_bookmark_texts()?.is_empty());
+        let mut sparse_bookmarks = vec![Bookmark {
+            tweet_id: "shared".into(),
+            full_text: None,
+        }];
+        storage.hydrate_bookmarks(&mut sparse_bookmarks)?;
+        assert_eq!(storage.store_changed_bookmarks(&mut sparse_bookmarks)?, 0);
+        assert!(sparse_bookmarks.is_empty());
+        assert_eq!(storage.lexical_generation()?, lexical);
+        for (slot, generation) in slots.iter().zip(&generations) {
+            assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+            assert_eq!(storage.embedding_count_for_model(slot)?, 2);
+        }
         Ok(())
     }
 

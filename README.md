@@ -533,6 +533,15 @@ searchable across partial exports; real text revisions still invalidate their
 old embeddings. `--force` starts a new archive and does not recover values from
 the cleared database.
 
+Bookmarks resolve their text from the selected account's stored posts, with
+liked-post text as a fallback. Their derived `full_text` includes the same
+expanded links, attachment descriptions, and attributed quoted or retweeted
+content used when searching the source post. The source tweet's authored
+`full_text` stays unchanged. Partial imports refresh retained bookmarks even
+when no bookmark file is supplied, so a changed link or referenced body updates
+keyword results and invalidates the bookmark's old vectors. Reindex an existing
+archive to enrich bookmarks imported by an earlier version.
+
 Overlapping copies of the same tweet revision also retain known reply parents
 and recipient metadata when a later export omits them. Thread navigation,
 reply filters, and exports keep those relationships. Explicit conflicting
