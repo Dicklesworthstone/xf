@@ -780,6 +780,8 @@ Browse indexed records (`tweets`, `likes`, `dms`, `conversations`, `bookmarks`, 
 
 `xf list conversations` shows the latest archived group name and all participants seen in messages or membership events, including former members. Use `xf list conversations --participant 42 --limit 5` to list the five most recent conversations containing that exact archived user ID. Groups with only membership or rename events have a message count of zero. Re-index your archive to add these details to an existing database.
 
+DM records preserve the original `media_urls` and a `media_paths` mapping from each matched URL to its attachment inside the archive, such as `data/direct_messages_media/123-photo.jpg` or `data/direct_messages_group_media/456-clip.mp4`. Conversation context in search and the shell, plus HTML and Markdown transcripts, shows the local path when available and the original URL otherwise. JSON and CSV exports retain both. Paths are relative to the archive that contained the attachment. Re-index to recover these mappings from an existing archive; `xf index archive.zip --only dm` reads the packaged filenames without unpacking the media.
+
 ```bash
 xf list tweets --limit 20
 xf list bookmarks --limit 20

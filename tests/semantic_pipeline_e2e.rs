@@ -106,6 +106,7 @@ mod long_archive_documents {
                 created_at,
                 urls: Vec::new(),
                 media_urls: Vec::new(),
+                media_paths: Default::default(),
             }],
         };
         let grok = GrokMessage {

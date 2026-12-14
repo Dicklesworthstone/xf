@@ -748,6 +748,7 @@ fn federated_http_uses_one_global_page_and_keeps_overlapping_transcripts_private
                 created_at: format!("2025-01-{day:02}T12:00:00Z").parse()?,
                 urls: Vec::new(),
                 media_urls: Vec::new(),
+                media_paths: Default::default(),
             })
         })
         .collect::<anyhow::Result<_>>()?;

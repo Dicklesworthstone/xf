@@ -2753,6 +2753,10 @@ impl ReplSession {
                         message.id,
                         message.text
                     )?;
+                    for url in &message.media_urls {
+                        let location = message.media_paths.get(url).unwrap_or(url);
+                        writeln!(out, "  Attachment: {location}")?;
+                    }
                 }
                 PromptContext::InConversation(conversation.to_string())
             }
@@ -4836,7 +4840,15 @@ mod tests {
             created_at: DateTime::from_timestamp(day * 86400, 0).unwrap(),
             text: text.into(),
             urls: Vec::new(),
-            media_urls: Vec::new(),
+            media_urls: vec![
+                "https://media.example/photo.jpg".into(),
+                "https://media.example/missing.mp4".into(),
+            ],
+            media_paths: [(
+                "https://media.example/photo.jpg".into(),
+                "data/direct_messages_media/42-photo.jpg".into(),
+            )]
+            .into(),
         };
         storage.store_dm_conversations(&[DmConversation {
             conversation_id: "chat".into(),
@@ -4862,6 +4874,9 @@ mod tests {
         session.run_context(Some(dm_pos + 1), &mut output)?;
         let transcript = String::from_utf8(output)?;
         assert!(transcript.contains("Conversation chat"));
+        assert!(transcript.contains("Attachment: data/direct_messages_media/42-photo.jpg"));
+        assert!(transcript.contains("Attachment: https://media.example/missing.mp4"));
+        assert!(!transcript.contains("Attachment: https://media.example/photo.jpg"));
         assert!(transcript.contains("> 1970-01-03T00:00:00+00:00  a → b  [same-id]"));
         assert!(transcript.find("yesterday").unwrap() < transcript.find("needle dm").unwrap());
         assert!(transcript.find("needle dm").unwrap() < transcript.find("tomorrow").unwrap());
@@ -5406,6 +5421,7 @@ mod tests {
                 sender_id: "assistant".into(), recipient_id: "recipient".into(),
                 text: "needle".into(), created_at: selected[0].created_at,
                 urls: vec![], media_urls: vec![],
+                media_paths: Default::default(),
             }],
         };
         storage.store_grok_messages(&messages)?;
@@ -5532,6 +5548,7 @@ mod tests {
                     created_at: Utc::now(),
                     urls: Vec::new(),
                     media_urls: Vec::new(),
+                    media_paths: Default::default(),
                 }],
             })
             .collect();
@@ -6563,6 +6580,7 @@ mod tests {
                     .with_timezone(&Utc),
                     urls: Vec::new(),
                     media_urls: Vec::new(),
+                    media_paths: Default::default(),
                 })
                 .collect(),
         };
@@ -6700,6 +6718,7 @@ mod tests {
                 created_at: Utc::now(),
                 urls: Vec::new(),
                 media_urls: Vec::new(),
+                media_paths: Default::default(),
             }],
         }).collect();
         let group = |id: &str| DmGroupDetails {

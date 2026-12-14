@@ -1657,6 +1657,7 @@ fn grok_chat_and_sender_search_restricts_all_modes_before_pagination() {
             id: selected[0].search_document_id(), conversation_id: chat.into(),
             sender_id: role.into(), recipient_id: "recipient".into(), text: "needle".into(),
             created_at: selected[0].created_at, urls: vec![], media_urls: vec![],
+            media_paths: Default::default(),
         }],
     };
     let mut store = Storage::open(&db).unwrap();
@@ -5666,6 +5667,180 @@ fn test_structured_logging_writes_to_xf_log_file() {
         second_content.starts_with(&first_content),
         "existing log entries must be preserved in append mode"
     );
+}
+
+#[test]
+fn dm_only_import_preserves_offline_attachments_in_search_context_and_exports() {
+    use std::io::Write;
+
+    let remote = "https://ton.twitter.com/dm/501/photo.jpg?token=archived";
+    let missing = "https://ton.twitter.com/dm/501/missing.mp4";
+    let group_remote = "https://ton.twitter.com/dm/502/clip.mp4";
+    let direct = serde_json::json!([{"dmConversation": {
+        "conversationId": "100-200", "messages": [{"messageCreate": {
+            "id": "501", "senderId": "100", "recipientId": "200",
+            "createdAt": "2025-01-02T12:00:00Z", "text": "offlineattachment direct",
+            "mediaUrls": [remote, missing]
+        }}]
+    }}]);
+    let group = serde_json::json!([{"dmConversation": {
+        "conversationId": "group-room", "messages": [{"messageCreate": {
+            "id": "502", "senderId": "100",
+            "createdAt": "2025-01-03T12:00:00Z", "text": "offlineattachment group",
+            "mediaUrls": [group_remote]
+        }}]
+    }}]);
+    let (_archive, archive_path) = create_test_archive(
+        None,
+        None,
+        None,
+        None,
+        Some(&format!("window.YTD.direct_messages.part0 = {direct};")),
+    );
+    fs::write(
+        archive_path.join("data/direct-messages-group.js"),
+        format!("window.YTD.direct_messages_group.part0 = {group};"),
+    )
+    .unwrap();
+    let paths = [
+        "data/direct_messages_media/501-photo.jpg",
+        "data/direct_messages_group_media/502-clip.mp4",
+        // A file in another collection must not be attributed to this message.
+        "data/tweets_media/501-missing.mp4",
+        "data/direct_messages_group_media/501-missing.mp4",
+    ];
+    for relative in paths {
+        let file = archive_path.join(relative);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, b"archived attachment bytes").unwrap();
+    }
+    let destination = TempDir::new().unwrap();
+    let zip_path = destination.path().join("archive.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for relative in [
+        "data/manifest.js",
+        "data/direct-messages.js",
+        "data/direct-messages-group.js",
+    ]
+    .into_iter()
+    .chain(paths)
+    {
+        zip.start_file(format!("wrapped/{relative}"), options)
+            .unwrap();
+        zip.write_all(&fs::read(archive_path.join(relative)).unwrap())
+            .unwrap();
+    }
+    zip.finish().unwrap();
+
+    for (name, source) in [("directory", &archive_path), ("zip", &zip_path)] {
+        let db = destination.path().join(format!("{name}.db"));
+        let index = db.with_extension("index");
+        xf_cmd_with_isolated_models(&db, &index)
+            .arg("index")
+            .arg(source)
+            .args(["--only", "dm", "--no-embeddings"])
+            .assert()
+            .success();
+        let storage = Storage::open_existing(&db).unwrap();
+        let direct = storage.get_conversation_messages("100-200").unwrap();
+        assert_eq!(direct[0].media_urls, [remote, missing]);
+        assert_eq!(direct[0].media_paths.len(), 1);
+        assert_eq!(direct[0].media_paths[remote], paths[0]);
+        assert_eq!(
+            storage.get_conversation_messages("group-room").unwrap()[0].media_paths[group_remote],
+            paths[1]
+        );
+
+        for (room, url, local) in [
+            ("100-200", remote, paths[0]),
+            ("group-room", group_remote, paths[1]),
+        ] {
+            let output = xf_cmd_with_isolated_models(&db, &index)
+                .args([
+                    "search",
+                    "offlineattachment",
+                    "--mode",
+                    "lexical",
+                    "--conversation",
+                    room,
+                    "--format",
+                    "json",
+                ])
+                .output()
+                .unwrap();
+            let hits = parse_search_results(&output);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].metadata["media_paths"][url], local);
+            let output = xf_cmd_with_isolated_models(&db, &index)
+                .args([
+                    "search",
+                    "offlineattachment",
+                    "--mode",
+                    "lexical",
+                    "--conversation",
+                    room,
+                    "--context",
+                    "--format",
+                    "json",
+                ])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            let contexts: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(contexts[0]["messages"][0]["media_paths"][url], local);
+            xf_cmd_with_isolated_models(&db, &index)
+                .args([
+                    "search",
+                    "offlineattachment",
+                    "--mode",
+                    "lexical",
+                    "--conversation",
+                    room,
+                    "--context",
+                ])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(format!("Attachment: {local}")));
+            let output = xf_cmd_with_isolated_models(&db, &index)
+                .args(["export", "dms", "--conversation", room, "--format", "json"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            let transcript: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(transcript[0]["media_paths"][url], local);
+            xf_cmd_with_isolated_models(&db, &index)
+                .args(["export", "dms", "--conversation", room, "--format", "csv"])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(local));
+            xf_cmd_with_isolated_models(&db, &index)
+                .args(["export", "dms", "--conversation", room, "--report", "html"])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(format!(
+                    "<dt>Attachment</dt><dd>{local}</dd>"
+                )));
+        }
+        xf_cmd_with_isolated_models(&db, &index)
+            .args([
+                "search",
+                "offlineattachment",
+                "--mode",
+                "lexical",
+                "--conversation",
+                "100-200",
+                "--context",
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!("Attachment: {missing}")));
+    }
 }
 
 #[test]

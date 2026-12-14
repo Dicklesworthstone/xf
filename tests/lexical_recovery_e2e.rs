@@ -334,6 +334,7 @@ fn doctor_rebuilds_a_missing_index_from_all_retained_document_types() -> Result<
                 created_at: tweet.created_at,
                 urls: Vec::new(),
                 media_urls: Vec::new(),
+                media_paths: Default::default(),
             })
             .collect(),
     }])?;

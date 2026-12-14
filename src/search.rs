@@ -775,6 +775,8 @@ impl SearchEngine {
                 "sender_id": msg.sender_id,
                 "recipient_id": msg.recipient_id,
                 "urls": msg.urls,
+                "media_urls": msg.media_urls,
+                "media_paths": msg.media_paths,
             });
 
             writer.add_document(doc!(
@@ -1860,6 +1862,7 @@ mod tests {
                 created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
                 urls: Vec::new(),
                 media_urls: Vec::new(),
+                media_paths: Default::default(),
             }],
         })
         .collect();
@@ -2069,6 +2072,11 @@ mod tests {
                 display_url: Some("displayonlymarker".into()),
             }],
             media_urls: vec!["https://cdn.test/mediasonlymarker.jpg".into()],
+            media_paths: [(
+                "https://cdn.test/mediasonlymarker.jpg".into(),
+                "data/direct_messages_media/shared-mediasonlymarker.jpg".into(),
+            )]
+            .into(),
         };
         let conversation = |message: DirectMessage| DmConversation {
             conversation_id: message.conversation_id.clone(),
@@ -2407,6 +2415,7 @@ mod tests {
                 created_at: Utc::now(),
                 urls: Vec::new(),
                 media_urls: Vec::new(),
+                media_paths: Default::default(),
             }],
         }];
         let grok = [create_test_grok_message("prefix-chat", &text)];
@@ -2651,6 +2660,7 @@ mod tests {
                     created_at: Utc::now(),
                     urls: vec![],
                     media_urls: vec![],
+                    media_paths: Default::default(),
                 },
                 DirectMessage {
                     id: "dm2".to_string(),
@@ -2661,6 +2671,7 @@ mod tests {
                     created_at: Utc::now(),
                     urls: vec![],
                     media_urls: vec![],
+                    media_paths: Default::default(),
                 },
             ],
         }];
@@ -3195,6 +3206,7 @@ mod tests {
             created_at: DateTime::from_timestamp(second, 0).unwrap(),
             urls: vec![],
             media_urls: vec![],
+            media_paths: Default::default(),
         };
         engine.index_stored_dms(
             &mut writer,

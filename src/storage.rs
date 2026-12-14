@@ -23,7 +23,7 @@ use std::path::Path;
 use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf};
 use tracing::info;
 
-const SCHEMA_VERSION: i32 = 18;
+const SCHEMA_VERSION: i32 = 19;
 
 /// Input preparation and vector geometry used by newly published embeddings.
 pub const EMBEDDING_PIPELINE_REVISION: &str = "retrieval-v2";
@@ -816,6 +816,9 @@ impl Storage {
             }
             if current_version < 18 {
                 self.migrate_v18_tweet_references()?;
+            }
+            if current_version < 19 {
+                self.migrate_v19_dm_media_paths()?;
             }
             self.set_schema_version(SCHEMA_VERSION)?;
         }
@@ -1828,6 +1831,21 @@ impl Storage {
         Ok(())
     }
 
+    /// Media paths are presentation metadata recovered from a subsequent import.
+    /// Existing searchable text and embeddings remain valid during this upgrade.
+    fn migrate_v19_dm_media_paths(&self) -> Result<()> {
+        if self
+            .conn
+            .prepare("SELECT media_paths_json FROM direct_messages LIMIT 0")
+            .is_err()
+        {
+            self.conn.execute(
+                "ALTER TABLE direct_messages ADD COLUMN media_paths_json TEXT NOT NULL DEFAULT '{}'", [],
+            )?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn create_schema(&self) -> Result<()> {
         self.conn.execute_batch(
@@ -1938,6 +1956,7 @@ impl Storage {
                 created_at TEXT NOT NULL,
                 urls_json TEXT,
                 media_urls_json TEXT,
+                media_paths_json TEXT NOT NULL DEFAULT '{}',
                 FOREIGN KEY (conversation_id) REFERENCES dm_conversations(conversation_id)
             );
             CREATE INDEX IF NOT EXISTS idx_dm_conversation ON direct_messages(conversation_id);
@@ -2799,18 +2818,18 @@ impl Storage {
             let mut msg_stmt = tx.prepare(
                 r"
                 INSERT INTO direct_messages
-                (id, conversation_id, sender_id, recipient_id, text, created_at, urls_json, media_urls_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (id, conversation_id, sender_id, recipient_id, text, created_at, urls_json, media_urls_json, media_paths_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
-                    (conversation_id, sender_id, recipient_id, text, created_at, urls_json, media_urls_json) =
+                    (conversation_id, sender_id, recipient_id, text, created_at, urls_json, media_urls_json, media_paths_json) =
                     (excluded.conversation_id, excluded.sender_id, excluded.recipient_id,
-                     excluded.text, excluded.created_at, excluded.urls_json, excluded.media_urls_json)
+                     excluded.text, excluded.created_at, excluded.urls_json, excluded.media_urls_json, excluded.media_paths_json)
                 ",
             )?;
 
             let mut previous_stmt = tx.prepare(
                 "SELECT id, conversation_id, sender_id, recipient_id, text, created_at,
-                        urls_json, media_urls_json FROM direct_messages WHERE id = ?",
+                        urls_json, media_urls_json, media_paths_json FROM direct_messages WHERE id = ?",
             )?;
             let mut changed_ids = HashSet::new();
             let mut invalidate = tx.prepare(
@@ -2887,6 +2906,7 @@ impl Storage {
                         msg.created_at.to_rfc3339(),
                         serde_json::to_string(&msg.urls)?,
                         serde_json::to_string(&msg.media_urls)?,
+                        serde_json::to_string(&msg.media_paths)?,
                     ])?;
                     changed_ids.insert(incoming.id.as_str());
                     if let Some(message) = recovered {
@@ -3966,7 +3986,7 @@ impl Storage {
     ) -> Result<Vec<DirectMessage>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT dm.id, dm.conversation_id, dm.sender_id, dm.recipient_id, dm.text,
-                    dm.created_at, dm.urls_json, dm.media_urls_json
+                    dm.created_at, dm.urls_json, dm.media_urls_json, dm.media_paths_json
              FROM fts_dms fts JOIN direct_messages dm ON dm.id = fts.dm_id
              WHERE fts.text MATCH ?1 AND (?2 IS NULL OR dm.conversation_id = ?2)
                AND (?3 IS NULL OR dm.sender_id = ?3)
@@ -4356,7 +4376,7 @@ impl Storage {
                     };
                     let mut stmt = self.conn.prepare_cached(&format!(
                         "SELECT id, conversation_id, sender_id, recipient_id, text,
-                                created_at, urls_json, media_urls_json FROM direct_messages
+                                created_at, urls_json, media_urls_json, media_paths_json FROM direct_messages
                          WHERE {predicate} AND (?4 IS NULL OR conversation_id IN (SELECT value FROM json_each(?4)))
                          ORDER BY created_at DESC, id ASC LIMIT ?3"
                     ))?;
@@ -4368,7 +4388,7 @@ impl Storage {
                 }
                 FtsQuery::Empty => Vec::new(),
                 FtsQuery::Text { expression, excluded: true } => self.collect_query(
-                    "SELECT id, conversation_id, sender_id, recipient_id, text, created_at, urls_json, media_urls_json
+                    "SELECT id, conversation_id, sender_id, recipient_id, text, created_at, urls_json, media_urls_json, media_paths_json
                      FROM direct_messages WHERE (?2 IS NULL OR conversation_id = ?2)
                        AND (?3 IS NULL OR sender_id = ?3)
                        AND (?5 IS NULL OR conversation_id IN (SELECT value FROM json_each(?5)))
@@ -4395,6 +4415,8 @@ impl Storage {
                         "sender_id": dm.sender_id,
                         "recipient_id": dm.recipient_id,
                         "urls": dm.urls,
+                        "media_urls": dm.media_urls,
+                        "media_paths": dm.media_paths,
                     }),
                     rerank_score: None,
                 });
@@ -4509,7 +4531,8 @@ impl Storage {
                 json_object('expanded_url', expanded_url) FROM likes
                 WHERE tweet_id IN (SELECT value FROM json_each(?)) AND full_text <> ''"),
             (DocType::DirectMessage, SearchResultType::DirectMessage, "SELECT id, text, created_at,
-                json_object('conversation_id', conversation_id, 'sender_id', sender_id, 'recipient_id', recipient_id), urls_json
+                json_object('conversation_id', conversation_id, 'sender_id', sender_id, 'recipient_id', recipient_id),
+                urls_json, media_urls_json, media_paths_json
                 FROM direct_messages WHERE id IN (SELECT value FROM json_each(?))"),
             (DocType::Bookmark, SearchResultType::Bookmark, "SELECT 'bm_' || tweet_id, full_text, NULL,
                 json_object('tweet_id', tweet_id) FROM bookmarks
@@ -4564,6 +4587,15 @@ impl Storage {
                         let urls = stored_urls(row.get::<_, Option<String>>(4)?.as_deref());
                         let text = dm_searchable_text(&body, &urls).into_owned();
                         metadata["urls"] = serde_json::to_value(urls)?;
+                        let media_urls: Vec<String> = row.get::<_, Option<String>>(5)?
+                            .and_then(|json| serde_json::from_str(&json).ok())
+                            .unwrap_or_default();
+                        let media_paths: std::collections::BTreeMap<String, String> =
+                            row.get::<_, Option<String>>(6)?
+                                .and_then(|json| serde_json::from_str(&json).ok())
+                                .unwrap_or_default();
+                        metadata["media_urls"] = serde_json::to_value(media_urls)?;
+                        metadata["media_paths"] = serde_json::to_value(media_paths)?;
                         text
                     } else {
                         row.get(1)?
@@ -6901,6 +6933,7 @@ mod tests {
             created_at: Utc::now(),
             urls: vec![],
             media_urls: vec![],
+            media_paths: Default::default(),
         }
     }
 
@@ -8744,6 +8777,7 @@ mod tests {
                     created_at: later_time,
                     urls: vec![],
                     media_urls: vec![],
+                    media_paths: Default::default(),
                 },
                 DirectMessage {
                     id: "dm1".to_string(),
@@ -8754,6 +8788,7 @@ mod tests {
                     created_at: base_time,
                     urls: vec![],
                     media_urls: vec![],
+                    media_paths: Default::default(),
                 },
             ],
         };
@@ -8809,6 +8844,7 @@ mod tests {
                     .with_timezone(&Utc),
                 urls: vec![],
                 media_urls: vec![],
+                media_paths: Default::default(),
             }],
         };
 
@@ -8846,6 +8882,7 @@ mod tests {
                     "https://pbs.twimg.com/media/abc.jpg".to_string(),
                     "https://pbs.twimg.com/media/def.png".to_string(),
                 ],
+                media_paths: [("https://pbs.twimg.com/media/abc.jpg".into(), "data/direct_messages_media/dm_rich-abc.jpg".into())].into(),
             }],
         };
 
@@ -8865,6 +8902,11 @@ mod tests {
         assert_eq!(msg.media_urls.len(), 2);
         assert_eq!(msg.media_urls[0], "https://pbs.twimg.com/media/abc.jpg");
         assert_eq!(msg.media_urls[1], "https://pbs.twimg.com/media/def.png");
+        assert_eq!(
+            msg.media_paths[&msg.media_urls[0]],
+            "data/direct_messages_media/dm_rich-abc.jpg"
+        );
+        assert!(!msg.media_paths.contains_key(&msg.media_urls[1]));
     }
 
     #[test]
@@ -8888,6 +8930,7 @@ mod tests {
                     created_at: same_time,
                     urls: vec![],
                     media_urls: vec![],
+                    media_paths: Default::default(),
                 },
                 DirectMessage {
                     id: "dm_a".to_string(),
@@ -8898,6 +8941,7 @@ mod tests {
                     created_at: same_time,
                     urls: vec![],
                     media_urls: vec![],
+                    media_paths: Default::default(),
                 },
             ],
         };
@@ -12344,6 +12388,136 @@ mod tests {
         assert_eq!(storage.ensure_lexical_generation()?, generation);
         assert_eq!(storage.search_dms("retainedlink", 5)?.len(), 1);
         assert_eq!(storage.search_grok("original", 5)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dm_media_paths_refresh_metadata_preserve_vectors_and_survive_sparse_imports() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let url = "https://ton.twitter.com/dm/photo.jpg?download=1";
+        let path = "data/direct_messages_media/saved-photo.jpg";
+        let mut original = create_test_dm("saved", "Retained photo message");
+        original.media_urls.push(url.into());
+        let mut archive = dm_archive_for_test(vec![original.clone()]);
+        storage.store_changed_dm_archive(&mut archive)?;
+        let slots = ["default", "fast", "quality"];
+        for slot in slots {
+            storage.store_embedding_with_model("saved", "dm", &[1.0, 0.0], None, slot)?;
+        }
+        let lexical = storage.ensure_lexical_generation()?;
+        let vectors = slots
+            .iter()
+            .map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut resolved = original.clone();
+        resolved.media_paths.insert(url.into(), path.into());
+        let mut archive = dm_archive_for_test(vec![resolved.clone()]);
+        assert_eq!(storage.store_changed_dm_archive(&mut archive)?, 1);
+        assert_eq!(archive.conversations[0].messages, [resolved.clone()]);
+        let updated = storage.ensure_lexical_generation()?;
+        assert_ne!(updated, lexical);
+        assert_eq!(
+            Storage::embedding_source_id(&updated),
+            Storage::embedding_source_id(&lexical)
+        );
+        assert_eq!(storage.get_all_dms(None)?, [resolved.clone()]);
+        assert_eq!(
+            storage.get_conversation_messages("test_conv")?,
+            [resolved.clone()]
+        );
+        assert_eq!(storage.search_dms("Retained", 10)?, [resolved.clone()]);
+        let hydrated = storage
+            .get_search_results_by_ids(&[crate::search::DocLookup::with_type("saved", "dm")])?;
+        for query in ["Retained", "", "* -absent"] {
+            let hits =
+                storage.search_fts(query, Some(&[crate::search::DocType::DirectMessage]), 10)?;
+            assert_eq!(hits[0].metadata["media_paths"][url], path);
+            assert_eq!(hits[0].metadata["media_urls"], serde_json::json!([url]));
+            assert_eq!(hits[0].metadata, hydrated[0].as_ref().unwrap().metadata);
+        }
+
+        let mut sparse = original.clone();
+        sparse.text.clear();
+        sparse.media_urls.clear();
+        let mut sparse = dm_archive_for_test(vec![sparse]);
+        assert_eq!(storage.store_changed_dm_archive(&mut sparse)?, 0);
+        assert!(sparse.conversations.is_empty());
+        assert_eq!(storage.ensure_lexical_generation()?, updated);
+        assert_eq!(storage.get_all_dms(None)?, [resolved.clone()]);
+
+        let mut another_source = resolved.clone();
+        another_source.media_paths.insert(
+            url.into(),
+            "data/direct_messages_media/saved-new-photo.jpg".into(),
+        );
+        let failed = storage.with_archive_transaction(|storage| -> Result<()> {
+            let mut incoming = dm_archive_for_test(vec![another_source]);
+            storage.store_changed_dm_archive(&mut incoming)?;
+            anyhow::bail!("injected archive failure")
+        });
+        assert!(
+            failed
+                .unwrap_err()
+                .to_string()
+                .contains("injected archive failure")
+        );
+        assert_eq!(storage.get_all_dms(None)?, [resolved]);
+        assert_eq!(storage.ensure_lexical_generation()?, updated);
+        for (slot, generation) in slots.iter().zip(&vectors) {
+            assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+            assert_eq!(storage.embedding_count_for_model(slot)?, 1);
+        }
+
+        // A real message revision cannot inherit another revision's attachment paths.
+        let mut revision = original;
+        revision.text = "Revised message".into();
+        let mut revised = dm_archive_for_test(vec![revision]);
+        storage.store_changed_dm_archive(&mut revised)?;
+        assert!(storage.get_all_dms(None)?[0].media_paths.is_empty());
+        for slot in slots {
+            assert_eq!(storage.embedding_count_for_model(slot)?, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dm_media_schema_upgrade_is_atomic_and_keeps_existing_search_and_vectors() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut original = create_test_dm("legacy", "Retained message");
+        original
+            .media_urls
+            .push("https://ton.twitter.com/dm/photo.jpg".into());
+        storage.store_dm_archive(&dm_archive_for_test(vec![original.clone()]))?;
+        storage.store_embedding_with_model("legacy", "dm", &[1.0, 0.0], None, "default")?;
+        let lexical = storage.ensure_lexical_generation()?;
+        let vectors = storage.get_embedding_generation("default")?;
+        storage.conn.execute(
+            "ALTER TABLE direct_messages DROP COLUMN media_paths_json",
+            [],
+        )?;
+        storage.set_schema_version(18)?;
+        storage.conn.execute_batch(
+            "CREATE TRIGGER fail_upgrade BEFORE INSERT ON meta
+             WHEN NEW.key = 'schema_version' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )?;
+        assert!(storage.migrate().is_err());
+        assert_eq!(storage.get_schema_version()?, 18);
+        assert!(
+            storage
+                .conn
+                .prepare("SELECT media_paths_json FROM direct_messages")
+                .is_err()
+        );
+        storage.conn.execute_batch("DROP TRIGGER fail_upgrade")?;
+        storage.migrate()?;
+        assert_eq!(storage.get_schema_version()?, SCHEMA_VERSION);
+        assert_eq!(storage.get_all_dms(None)?, [original.clone()]);
+        assert_eq!(storage.search_dms("Retained", 10)?, [original]);
+        assert_eq!(storage.ensure_lexical_generation()?, lexical);
+        assert_eq!(storage.get_embedding_generation("default")?, vectors);
+        assert_eq!(storage.embedding_count_for_model("default")?, 1);
+        storage.migrate()?;
         Ok(())
     }
 

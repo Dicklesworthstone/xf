@@ -42,6 +42,7 @@ fn fixture(path: &Path, name: &str, first_day: u32) {
             .unwrap(),
             urls: vec![],
             media_urls: vec![],
+            media_paths: Default::default(),
         })
         .collect();
     storage
@@ -71,6 +72,7 @@ fn global_page_orders_subsecond_hits_from_independently_ranked_sources() {
                 created_at: timestamp.parse().unwrap(),
                 urls: vec![],
                 media_urls: vec![],
+                media_paths: Default::default(),
             }],
         };
         storage.store_dm_conversations(std::slice::from_ref(&room)).unwrap();

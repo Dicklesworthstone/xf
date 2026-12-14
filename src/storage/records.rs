@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::Row;
 
 const DM_TRANSCRIPT_QUERY: &str = "SELECT id, conversation_id, sender_id, recipient_id, text,
-    created_at, urls_json, media_urls_json FROM direct_messages
+    created_at, urls_json, media_urls_json, media_paths_json FROM direct_messages
     WHERE conversation_id = ? ORDER BY created_at ASC, id ASC LIMIT ?";
 const GROK_TRANSCRIPT_QUERY: &str = "SELECT chat_id, message, sender, created_at, grok_mode
     FROM grok_messages WHERE chat_id = ?
@@ -426,7 +426,7 @@ impl ArchiveRecord for DirectMessage {
     const TRANSCRIPT_QUERY: Option<&'static str> = Some(DM_TRANSCRIPT_QUERY);
 
     const LIST_QUERY: &'static str = r"SELECT id, conversation_id, sender_id, recipient_id, text,
-                   created_at, urls_json, media_urls_json
+                   created_at, urls_json, media_urls_json, media_paths_json
                 FROM direct_messages ORDER BY created_at DESC LIMIT ?";
 
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
@@ -439,6 +439,10 @@ impl ArchiveRecord for DirectMessage {
             created_at: parse_rfc3339_or_epoch(row.get::<_, Option<String>>(5)?),
             urls: read_array(row, 6)?,
             media_urls: read_array(row, 7)?,
+            media_paths: row
+                .get::<_, Option<String>>(8)?
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
         })
     }
 }

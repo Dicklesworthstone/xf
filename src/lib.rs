@@ -2424,6 +2424,7 @@ mod tests {
             created_at: base,
             urls: Vec::new(),
             media_urls: Vec::new(),
+            media_paths: Default::default(),
         };
         storage.store_dm_conversations(&[DmConversation {
             conversation_id: "conv1".to_string(),

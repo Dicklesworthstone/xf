@@ -1158,7 +1158,7 @@ fn zip_data_directory(
 /// Stage the parser's JS inputs in a private directory for this invocation.
 fn unpack_index_data(
     zip_path: &Path,
-    index_tweet_media: bool,
+    index_media: bool,
 ) -> Result<(tempfile::TempDir, xf::parser::TweetMediaFiles)> {
     let file = File::open(zip_path)
         .with_context(|| format!("Failed to open ZIP '{}'", zip_path.display()))?;
@@ -1178,7 +1178,7 @@ fn unpack_index_data(
             continue;
         }
         let Ok(relative) = path.strip_prefix(&data_dir) else { continue };
-        if index_tweet_media {
+        if index_media {
             media_files.register(relative);
         }
         let selected = if grailbird {
@@ -1443,8 +1443,8 @@ fn index_archive(
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
     {
-        let index_tweet_media = data_types.contains(&DataType::Tweet);
-        let (dir, files) = unpack_index_data(raw_archive_path, index_tweet_media)?;
+        let index_media = data_types.contains(&DataType::Tweet) || data_types.contains(&DataType::Dm);
+        let (dir, files) = unpack_index_data(raw_archive_path, index_media)?;
         (Some(dir), Some(files))
     } else {
         (None, None)
@@ -3140,6 +3140,7 @@ enum ContextContent {
         created_at: DateTime<Utc>,
         urls: Vec<TweetUrl>,
         media_urls: Vec<String>,
+        media_paths: std::collections::BTreeMap<String, String>,
     },
     Grok(xf::GrokMessage),
 }
@@ -3183,6 +3184,7 @@ fn build_context(results: &[SearchResult], storage: &Storage) -> Result<Vec<Conv
                     created_at: msg.created_at,
                     urls: msg.urls,
                     media_urls: msg.media_urls,
+                    media_paths: msg.media_paths,
                 })
             })?,
             ConversationId::Grok(chat) => storage.visit_grok_conversation_messages(chat, None, |msg| {
@@ -3319,6 +3321,17 @@ fn print_context_text(
             }
             if let ContextContent::Tweet { tweet } = &message.content {
                 xf::tweet_card::TweetCard::new(tweet).render_references(output);
+            }
+            if let ContextContent::Dm {
+                media_urls,
+                media_paths,
+                ..
+            } = &message.content
+            {
+                for url in media_urls {
+                    let location = media_paths.get(url).unwrap_or(url);
+                    output.print_data(&format!("  Attachment: {location}"));
+                }
             }
             output.print("");
         }

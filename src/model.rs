@@ -540,6 +540,10 @@ pub struct DirectMessage {
     pub created_at: DateTime<Utc>,
     pub urls: Vec<TweetUrl>,
     pub media_urls: Vec<String>,
+    /// Exact archived media URL to an existing file relative to its source
+    /// archive root. Missing files keep their remote URL without a path entry.
+    #[serde(default)]
+    pub media_paths: std::collections::BTreeMap<String, String>,
 }
 
 impl DirectMessage {
@@ -577,6 +581,15 @@ impl DirectMessage {
         for url in other.media_urls {
             if !self.media_urls.contains(&url) {
                 self.media_urls.push(url);
+                changed = true;
+            }
+        }
+        for (url, path) in other.media_paths {
+            if self.media_urls.contains(&url)
+                && let std::collections::btree_map::Entry::Vacant(entry) =
+                    self.media_paths.entry(url)
+            {
+                entry.insert(path);
                 changed = true;
             }
         }
@@ -828,20 +841,54 @@ mod tests {
             created_at: DateTime::from_timestamp(1_700_000_000, 123).unwrap(),
             urls: Vec::new(),
             media_urls: vec!["attachment".into()],
+            media_paths: [(
+                "attachment".into(),
+                "data/direct_messages_media/message-photo.jpg".into(),
+            )]
+            .into(),
         };
         let mut sparse = original.clone();
         sparse.text.clear();
         sparse.recipient_id = "group".into();
         sparse.media_urls.clear();
+        sparse.media_paths.clear();
         assert!(sparse.merge_archived_record(original.clone()));
         assert_eq!(sparse.text, original.text);
         assert_eq!(sparse.recipient_id, original.recipient_id);
         assert_eq!(sparse.media_urls, original.media_urls);
+        assert_eq!(sparse.media_paths, original.media_paths);
+
+        let mut current = original.clone();
+        current.media_paths.insert(
+            "attachment".into(),
+            "data/direct_messages_media/message-new.jpg".into(),
+        );
+        let mut previous = original.clone();
+        previous.media_paths.insert(
+            "unrelated-url".into(),
+            "data/direct_messages_media/unrelated.jpg".into(),
+        );
+        assert!(!current.merge_archived_record(previous));
+        assert_eq!(
+            current.media_paths["attachment"],
+            "data/direct_messages_media/message-new.jpg"
+        );
+        assert!(!current.media_paths.contains_key("unrelated-url"));
+
+        let mut legacy = serde_json::to_value(&original).unwrap();
+        legacy.as_object_mut().unwrap().remove("media_paths");
+        assert!(
+            serde_json::from_value::<DirectMessage>(legacy)
+                .unwrap()
+                .media_paths
+                .is_empty()
+        );
 
         for conflict in 0..7 {
             let mut incoming = original.clone();
             incoming.text.clear();
             incoming.media_urls.clear();
+            incoming.media_paths.clear();
             match conflict {
                 0 => incoming.id = "another-message".into(),
                 1 => incoming.conversation_id = "another-room".into(),

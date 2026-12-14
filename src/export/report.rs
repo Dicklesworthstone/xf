@@ -94,6 +94,29 @@ fn write_record(
         if !reference && key == "referenced_tweets" && val.is_array() {
             continue;
         }
+        if key == "media_paths" && fields.get("media_urls").is_some_and(Value::is_array) {
+            continue;
+        }
+        if key == "media_urls"
+            && let Some(urls) = val.as_array()
+        {
+            for url in urls.iter().filter_map(Value::as_str) {
+                let location = fields
+                    .get("media_paths")
+                    .and_then(|paths| paths.get(url))
+                    .and_then(Value::as_str)
+                    .unwrap_or(url);
+                match format {
+                    ReportFormat::Html => {
+                        writeln!(out, "<dt>Attachment</dt><dd>{}</dd>", html(location))?;
+                    }
+                    ReportFormat::Markdown => {
+                        writeln!(out, "- **Attachment** {}", markdown(location))?;
+                    }
+                }
+            }
+            continue;
+        }
         let label = key.replace('_', " ");
         let text = match val {
             Value::String(s) => s.clone(),
@@ -192,6 +215,43 @@ pub(super) fn write(export: &Export<'_>, out: &mut impl Write, format: ReportFor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dm_attachments_prefer_literal_archive_paths_with_remote_fallback() -> Result<()> {
+        let row = serde_json::json!({
+            "id": "message", "conversation_id": "room", "text": "Archived photo",
+            "media_urls": ["https://media.example/photo.jpg", "https://media.example/missing.mp4"],
+            "media_paths": {"https://media.example/photo.jpg": "data/direct_messages_media/42-<photo>[1].jpg"}
+        });
+        for format in [ReportFormat::Html, ReportFormat::Markdown] {
+            let mut bytes = Vec::new();
+            record(&mut bytes, format, &row)?;
+            let rendered = String::from_utf8(bytes)?;
+            assert!(!rendered.contains("https://media.example/photo.jpg"));
+            assert!(!rendered.contains("media paths"));
+            assert!(!rendered.contains("<photo>"));
+            match format {
+                ReportFormat::Html => {
+                    assert!(rendered.contains("<dt>Attachment</dt><dd>data/direct_messages_media/42-&lt;photo&gt;[1].jpg</dd>"));
+                    assert!(
+                        rendered.contains(
+                            "<dt>Attachment</dt><dd>https://media.example/missing.mp4</dd>"
+                        )
+                    );
+                }
+                ReportFormat::Markdown => {
+                    assert!(rendered.contains(
+                        r"- **Attachment** data\/direct\_messages\_media\/42\-\<photo\>\[1\]\.jpg"
+                    ));
+                    assert!(
+                        rendered
+                            .contains(r"- **Attachment** https\:\/\/media\.example\/missing\.mp4")
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn referenced_posts_have_literal_bodies_and_distinct_headings() -> Result<()> {

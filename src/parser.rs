@@ -57,12 +57,15 @@ const TWEET_MEDIA_DIRS: &[&str] = &[
     "twitter_circle_tweet_media",
     "deleted_tweets_media",
 ];
+const DM_MEDIA_DIRS: &[&str] = &["direct_messages_media", "direct_messages_group_media"];
 
-/// Names of photo and video files actually present in the archive. ZIP indexing only
-/// needs its central directory to build this list, regardless of attachment size.
+/// Names of tweet and DM media files actually present in the archive. ZIP indexing
+/// only needs its central directory to build this list, regardless of attachment size.
 #[derive(Default)]
 pub struct TweetMediaFiles {
     by_tweet: HashMap<String, Vec<String>>,
+    by_dm: HashMap<String, Vec<String>>,
+    by_group_dm: HashMap<String, Vec<String>>,
 }
 
 impl TweetMediaFiles {
@@ -71,9 +74,15 @@ impl TweetMediaFiles {
         let Some(directory) = relative.parent().and_then(Path::to_str) else {
             return;
         };
-        if !TWEET_MEDIA_DIRS.contains(&directory) {
+        let inventory = if TWEET_MEDIA_DIRS.contains(&directory) {
+            &mut self.by_tweet
+        } else if directory == "direct_messages_media" {
+            &mut self.by_dm
+        } else if directory == "direct_messages_group_media" {
+            &mut self.by_group_dm
+        } else {
             return;
-        }
+        };
         let Some(filename) = relative.file_name().and_then(|s| s.to_str()) else {
             return;
         };
@@ -83,15 +92,23 @@ impl TweetMediaFiles {
         if id.is_empty() || name.is_empty() {
             return;
         }
-        self.by_tweet
+        inventory
             .entry(id.to_owned())
             .or_default()
             .push(format!("data/{directory}/{filename}"));
     }
 
     fn from_directory(archive: &Path) -> Result<Self> {
+        Self::from_directories(archive, TWEET_MEDIA_DIRS)
+    }
+
+    fn from_dm_directory(archive: &Path) -> Result<Self> {
+        Self::from_directories(archive, DM_MEDIA_DIRS)
+    }
+
+    fn from_directories(archive: &Path, directories: &[&str]) -> Result<Self> {
         let mut files = Self::default();
-        for dir in TWEET_MEDIA_DIRS {
+        for dir in directories {
             let folder = archive.join("data").join(dir);
             let entries = match std::fs::read_dir(&folder) {
                 Ok(entries) => entries,
@@ -108,6 +125,35 @@ impl TweetMediaFiles {
             }
         }
         Ok(files)
+    }
+
+    fn resolve_dm(&self, message: &mut DirectMessage) {
+        let inventory = if message.recipient_id == "group" {
+            &self.by_group_dm
+        } else {
+            &self.by_dm
+        };
+        let Some(files) = inventory.get(&message.id) else {
+            return;
+        };
+        for url in &message.media_urls {
+            let Some(name) = url
+                .split(['?', '#'])
+                .next()
+                .and_then(|url| url.rsplit('/').next())
+            else {
+                continue;
+            };
+            let expected = format!("{}-{name}", message.id);
+            let mut matches = files
+                .iter()
+                .filter(|file| file.rsplit('/').next() == Some(&expected));
+            if let Some(path) = matches.next()
+                && matches.next().is_none()
+            {
+                message.media_paths.insert(url.clone(), path.clone());
+            }
+        }
     }
 
     fn resolve(&self, tweet: &mut Tweet) {
@@ -1183,6 +1229,17 @@ impl ArchiveParser {
             }
         }
 
+        let directory_media;
+        let media = if let Some(files) = &self.zip_media {
+            files
+        } else {
+            directory_media = TweetMediaFiles::from_dm_directory(&self.archive_path)?;
+            &directory_media
+        };
+        for message in &mut parsed {
+            media.resolve_dm(message);
+        }
+
         // Membership or rename events can be the only records for a room.
         let mut conversations: HashMap<_, Vec<_>> =
             groups.keys().cloned().map(|id| (id, Vec::new())).collect();
@@ -1273,6 +1330,7 @@ impl ArchiveParser {
                 .iter()
                 .filter_map(|url| url.as_str().map(String::from))
                 .collect(),
+            media_paths: std::collections::BTreeMap::new(),
         })
     }
 
@@ -3461,6 +3519,130 @@ mod tests {
             Some("Weekend plans")
         );
         assert!(details.participant_ids.contains("owner"));
+    }
+
+    #[test]
+    fn dm_media_paths_resolve_exact_files_in_the_matching_conversation_folder() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        for folder in [
+            "direct_messages_media",
+            "direct_messages_group_media",
+            "tweets_media",
+        ] {
+            std::fs::create_dir_all(data.join(folder)).unwrap();
+        }
+        for file in [
+            "direct_messages_media/100-photo.jpg",
+            "direct_messages_media/100-movie.mp4",
+            "direct_messages_media/200-group.gif",
+            "direct_messages_group_media/100-wrongkind.jpg",
+            "direct_messages_group_media/200-group.gif",
+            "tweets_media/100-missing.jpg",
+            "direct_messages_media/101-missing.jpg",
+        ] {
+            std::fs::write(data.join(file), b"media").unwrap();
+        }
+        std::fs::create_dir(data.join("direct_messages_media/100-directory.jpg")).unwrap();
+        let direct_urls = [
+            "https://ton.twitter.com/dm/photo.jpg?name=orig#preview",
+            "https://video.twimg.com/dm_video/movie.mp4?tag=1",
+            "https://ton.twitter.com/dm/missing.jpg",
+            "https://ton.twitter.com/dm/wrongkind.jpg",
+            "https://ton.twitter.com/dm/directory.jpg",
+        ];
+        write_part(
+            &data,
+            "direct-messages.js",
+            &serde_json::json!([{"dmConversation": {
+                "conversationId": "owner-friend", "messages": [{"messageCreate": {
+                    "id": "100", "senderId": "owner", "recipientId": "friend", "text": "",
+                    "createdAt": "2026-01-02T03:04:05Z", "mediaUrls": direct_urls
+                }}]
+            }}]),
+        );
+        let group_url = "https://video.twimg.com/dm_gif/group.gif#play";
+        write_part(
+            &data,
+            "direct-messages-group-part1.js",
+            &serde_json::json!([{"dmConversation": {
+                "conversationId": "group-room", "messages": [{"messageCreate": {
+                    "id": "200", "senderId": "friend", "recipientId": "0", "text": "Shared clip",
+                    "createdAt": "2026-01-02T03:04:06Z", "mediaUrls": [group_url]
+                }}]
+            }}]),
+        );
+
+        let archive = ArchiveParser::new(dir.path()).parse_dm_archive().unwrap();
+        let messages: HashMap<_, _> = archive
+            .conversations
+            .iter()
+            .flat_map(|room| &room.messages)
+            .map(|message| (message.id.as_str(), message))
+            .collect();
+        let direct = messages["100"];
+        assert!(direct.text.is_empty());
+        assert_eq!(direct.media_urls, direct_urls);
+        assert_eq!(direct.media_paths.len(), 2);
+        assert_eq!(
+            direct.media_paths[direct_urls[0]],
+            "data/direct_messages_media/100-photo.jpg"
+        );
+        assert_eq!(
+            direct.media_paths[direct_urls[1]],
+            "data/direct_messages_media/100-movie.mp4"
+        );
+        let group = messages["200"];
+        assert_eq!(group.recipient_id, "group");
+        assert_eq!(
+            group.media_paths[group_url],
+            "data/direct_messages_group_media/200-group.gif"
+        );
+    }
+
+    #[test]
+    fn dm_zip_inventory_never_guesses_ambiguous_or_unsafe_media_paths() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let urls = [
+            "https://ton.twitter.com/dm/photo.jpg?download=1",
+            "https://video.twimg.com/dm_video/ambiguous.mp4",
+            "https://ton.twitter.com/dm/unsafe.jpg",
+        ];
+        write_part(
+            &data,
+            "direct-messages.js",
+            &serde_json::json!([{"dmConversation": {
+                "conversationId": "owner-friend", "messages": [{"messageCreate": {
+                    "id": "100", "senderId": "owner", "recipientId": "friend", "text": "Photo",
+                    "createdAt": "2026-01-02T03:04:05Z", "mediaUrls": urls
+                }}]
+            }}]),
+        );
+        let mut inventory = TweetMediaFiles::default();
+        for file in [
+            "direct_messages_media/100-photo.jpg",
+            "direct_messages_media/100-ambiguous.mp4",
+            "direct_messages_media/100-ambiguous.mp4",
+            "direct_messages_media/nested/100-unsafe.jpg",
+            "../direct_messages_media/100-unsafe.jpg",
+            "direct_messages_group_media/100-unsafe.jpg",
+        ] {
+            inventory.register(Path::new(file));
+        }
+        let archive = ArchiveParser::new(dir.path())
+            .with_zip_media(inventory)
+            .parse_dm_archive()
+            .unwrap();
+        let message = &archive.conversations[0].messages[0];
+        assert_eq!(message.media_urls, urls);
+        assert_eq!(message.media_paths.len(), 1);
+        assert_eq!(
+            message.media_paths[urls[0]],
+            "data/direct_messages_media/100-photo.jpg"
+        );
+        assert!(!data.join("direct_messages_media").exists());
     }
 
     #[test]

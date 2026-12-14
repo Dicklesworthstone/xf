@@ -954,6 +954,7 @@ mod search_inference {
                 created_at: time.parse()?,
                 urls: vec![],
                 media_urls: vec![],
+                media_paths: Default::default(),
             });
         }
         let conversations = [xf::model::DmConversation {
