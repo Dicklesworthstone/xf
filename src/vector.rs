@@ -300,6 +300,40 @@ pub fn vector_index_filename(model_id: &str) -> Result<&'static str> {
     }
 }
 
+/// Inspect a reusable canonical cache during indexing. Treat missing, stale,
+/// and unreadable files as cache misses so a new write can repair them.
+#[must_use]
+pub fn current_vector_index_stats(
+    index_path: &std::path::Path,
+    storage: &Storage,
+    model_id: &str,
+) -> Option<WriteVectorIndexStats> {
+    use std::io::Read;
+
+    let filename = vector_index_filename(model_id).ok()?;
+    let path = index_path.join(filename);
+    let metadata = path.symlink_metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    // Most fresh builds replace a stale file. Discard it from its header
+    // before walking offsets or counting vectors.
+    let mut bytes = [0; VECTOR_INDEX_HEADER_LEN];
+    std::fs::File::open(path).ok()?.read_exact(&mut bytes).ok()?;
+    let header = parse_vector_index_header(&bytes).ok()?;
+    if header.generation != embedding_generation_tag(storage, model_id).ok()? {
+        return None;
+    }
+    let index = VectorIndex::load_current_named(index_path, storage, filename, model_id).ok()??;
+    if storage.sample_embedding(model_id).ok()??.len() != index.dimension() {
+        return None;
+    }
+    Some(WriteVectorIndexStats {
+        record_count: index.len(),
+        file_size: metadata.len(),
+    })
+}
+
 /// Write the selected primary vector index from one embedding storage slot.
 ///
 /// This creates a compact binary file that can be memory-mapped for fast

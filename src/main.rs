@@ -1030,11 +1030,16 @@ fn generate_embeddings_sync(
             if result.is_err() {
                 continue;
             }
-            match write_vector_index_named(index_path, storage, filename, Some(slot)) {
+            let cached = xf::vector::current_vector_index_stats(index_path, storage, slot);
+            let action = if cached.is_some() { "reused" } else { "written" };
+            match cached.map_or_else(
+                || write_vector_index_named(index_path, storage, filename, Some(slot)),
+                Ok,
+            ) {
                 Ok(stats) => {
                     if !quiet && stats.record_count > 0 {
                         output.print(&format!(
-                            "  [green]✓[/] {label} vector index written ({} records, {})",
+                            "  [green]✓[/] {label} vector index {action} ({} records, {})",
                             format_number_usize(stats.record_count),
                             format_bytes(stats.file_size)
                         ));
@@ -1066,7 +1071,7 @@ fn generate_embeddings_sync(
                     .into());
             } else if !quiet && stats.record_count > 0 {
                 output.print(&format!(
-                    "  [green]✓[/] Vector index written ({} records, {})",
+                    "  [green]✓[/] Primary vector index: {slot} ({} records, {})",
                     format_number_usize(stats.record_count),
                     format_bytes(stats.file_size)
                 ));
@@ -1076,10 +1081,17 @@ fn generate_embeddings_sync(
     }
 
     xf::generate_embeddings_with_config(storage, embed_config)?;
-    let vector_stats = write_primary_vector_index(index_path, storage, "default")?;
+    let (vector_stats, action) = if let Some(stats) =
+        xf::vector::current_vector_index_stats(index_path, storage, "default")
+    {
+        storage.set_primary_embedding_model_id("default")?;
+        (stats, "reused")
+    } else {
+        (write_primary_vector_index(index_path, storage, "default")?, "written")
+    };
     if !quiet && vector_stats.record_count > 0 {
         output.print(&format!(
-            "  [green]✓[/] Vector index written ({} records, {})",
+            "  [green]✓[/] Vector index {action} ({} records, {})",
             format_number_usize(vector_stats.record_count),
             format_bytes(vector_stats.file_size)
         ));

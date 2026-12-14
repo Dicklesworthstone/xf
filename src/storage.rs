@@ -320,6 +320,19 @@ pub struct EmbeddingSubmission {
 #[error("Archive changed during embedding generation; retry embedding generation")]
 pub(crate) struct EmbeddingSourceChanged;
 
+/// Only a finished scan can establish that a slot covers the entire archive.
+/// Counts alone cannot distinguish missing records from additional chunks.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct CompleteEmbeddingSlot {
+    source: String,
+    generation: String,
+    model: String,
+    dimensions: usize,
+    pipeline: String,
+    inputs: [u8; 32],
+    vectors: i64,
+}
+
 /// Private, disk-backed work area for one embedding generation.
 /// Dropping it without publication leaves the source slot untouched.
 pub(crate) struct EmbeddingStage<'a> {
@@ -329,6 +342,7 @@ pub(crate) struct EmbeddingStage<'a> {
     source_generation: String,
     slot_generation: Option<String>,
     has_reusable_vectors: bool,
+    completed_scan: Option<(usize, [u8; 32])>,
 }
 
 impl EmbeddingStage<'_> {
@@ -375,9 +389,24 @@ impl EmbeddingStage<'_> {
         Ok(())
     }
 
+    /// Only a full pass, including an empty archive, can enable future reuse.
+    pub(crate) fn finish_scan(
+        mut self,
+        mut documents: EmbeddingDocuments<'_>,
+        dimensions: usize,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            std::ptr::eq(self.source, documents.storage) && documents.next_batch()?.is_none(),
+            EmbeddingSourceChanged
+        );
+        self.prune_unseen_embeddings()?;
+        self.completed_scan = Some((dimensions, documents.fingerprint()));
+        Ok(self)
+    }
+
     /// Remove copied vectors which this completed scan did not produce or reuse.
     /// Run before building the daemon's vector file so it gets the same rows as SQLite.
-    pub(crate) fn prune_unseen_embeddings(&self) -> Result<()> {
+    fn prune_unseen_embeddings(&self) -> Result<()> {
         if !self.has_reusable_vectors {
             return Ok(());
         }
@@ -406,9 +435,16 @@ pub(crate) struct EmbeddingDocuments<'a> {
     storage: &'a Storage,
     source: usize,
     next_rowid: i64,
+    digest: ring::digest::Context,
 }
 
 impl EmbeddingDocuments<'_> {
+    fn fingerprint(self) -> [u8; 32] {
+        let mut fingerprint = [0; 32];
+        fingerprint.copy_from_slice(self.digest.finish().as_ref());
+        fingerprint
+    }
+
     pub(crate) fn next_batch(&mut self) -> Result<Option<Vec<EmbeddingDocument>>> {
         const BATCH_SIZE: usize = 1000;
         // Scan rowids directly so later pages never walk earlier rows again.
@@ -466,6 +502,12 @@ impl EmbeddingDocuments<'_> {
                 } else {
                     row.get(2)?
                 };
+                // Length-prefix all fields so arbitrary UTF-8 (including NUL)
+                // and cross-type ID collisions cannot alias another record.
+                for field in [kind, id.as_str(), text.as_str()] {
+                    self.digest.update(&u64::try_from(field.len())?.to_le_bytes());
+                    self.digest.update(field.as_bytes());
+                }
                 page.push((id, text, kind));
             }
             if page.len() == BATCH_SIZE && last < i64::MAX {
@@ -915,6 +957,10 @@ impl Storage {
         format!("embedding_pipeline.{model_id}")
     }
 
+    fn complete_slot_key(model_id: &str) -> String {
+        format!("embedding_complete.{model_id}")
+    }
+
     /// Record which embedder model produced the embeddings stored under
     /// `model_id` (e.g. "default", "fast", "quality").
     ///
@@ -1034,6 +1080,69 @@ impl Storage {
         Ok(())
     }
 
+    /// Verify that the recorded full pass still describes this source and slot.
+    /// The caller holds a read snapshot or the publication lock.
+    fn complete_slot_is_current(
+        &self,
+        slot: &str,
+        complete: &CompleteEmbeddingSlot,
+    ) -> Result<bool> {
+        Ok(complete.pipeline == EMBEDDING_PIPELINE_REVISION
+            && self.get_embedding_pipeline_revision(slot)?.as_deref()
+                == Some(EMBEDDING_PIPELINE_REVISION)
+            && self.get_embedding_model(slot)?.as_deref() == Some(complete.model.as_str())
+            && self.get_embedding_generation(slot)?.as_deref()
+                == Some(complete.generation.as_str())
+            && self.lexical_generation()?.as_deref().map(Self::embedding_source_id)
+                == Some(complete.source.as_str())
+            && self.embedding_count_for_model(slot)? == complete.vectors)
+    }
+
+    /// Test for a complete pass before copying vectors or loading a model.
+    /// An older importer may have edited rows without advancing generations.
+    /// Recheck the exact typed inputs, streaming the same pages as inference.
+    pub(crate) fn reusable_embedding_slot(
+        &self,
+        slot: &str,
+        model: &str,
+        dimensions: usize,
+        job_id: Option<i64>,
+    ) -> Result<Option<CompleteEmbeddingSlot>> {
+        let snapshot = self.conn.unchecked_transaction()?;
+        let Some(complete) = self
+            .get_meta(&Self::complete_slot_key(slot))?
+            .and_then(|value| serde_json::from_str::<CompleteEmbeddingSlot>(&value).ok())
+        else {
+            return Ok(None);
+        };
+        if complete.model != model
+            || complete.dimensions != dimensions
+            || !self.complete_slot_is_current(slot, &complete)?
+        {
+            return Ok(None);
+        }
+        snapshot.commit()?;
+
+        let mut documents = self.embedding_documents();
+        while documents.next_batch()?.is_some() {
+            if let Some(id) = job_id
+                && !self.embedding_job_is_running(id)?
+            {
+                return Ok(None);
+            }
+        }
+        if documents.fingerprint() != complete.inputs {
+            return Ok(None);
+        }
+        let snapshot = self.conn.unchecked_transaction()?;
+        anyhow::ensure!(
+            self.complete_slot_is_current(slot, &complete)?,
+            EmbeddingSourceChanged
+        );
+        snapshot.commit()?;
+        Ok(Some(complete))
+    }
+
     /// Start a private generation before reading the source documents.
     /// Existing vectors can be copied for reuse without exposing partial writes.
     pub(crate) fn stage_embedding_slot(
@@ -1087,6 +1196,7 @@ impl Storage {
             source_generation,
             slot_generation,
             has_reusable_vectors,
+            completed_scan: None,
         })
     }
 
@@ -1116,6 +1226,38 @@ impl Storage {
         self.publish_staged_slot(stage, model_id, model_name, Some(job_id), publish)
     }
 
+    fn owns_embedding_job(&self, id: i64, model_id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM embedding_jobs
+              WHERE id = ? AND model_id = ? AND status = 'in_progress')",
+            params![id, model_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Complete a cache hit with the same cancellation and publication
+    /// guarantees as a fresh generation. Keep file work outside the lock.
+    pub(crate) fn complete_reused_embedding_job(
+        &self,
+        slot: &str,
+        job_id: i64,
+        complete: &CompleteEmbeddingSlot,
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if !self.owns_embedding_job(job_id, slot)? {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.complete_slot_is_current(slot, complete)?,
+            EmbeddingSourceChanged
+        );
+        self.complete_embedding_job(job_id)?;
+        publish()?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn publish_staged_slot(
         &self,
         stage: EmbeddingStage<'_>,
@@ -1128,19 +1270,16 @@ impl Storage {
             std::ptr::eq(self, stage.source) && stage.model_id == model_id,
             "Embedding stage belongs to a different storage connection or slot"
         );
-        stage.storage.validate_embedding_slot(model_id)?;
+        let vectors = stage.storage.validate_embedding_slot(
+            model_id,
+            stage.completed_scan.map(|(dimensions, _)| dimensions),
+        )?;
         let generation = stage.storage.ensure_embedding_generation(model_id)?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        if let Some(id) = job_id {
-            let running: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM embedding_jobs
-                  WHERE id = ? AND model_id = ? AND status = 'in_progress')",
-                params![id, model_id],
-                |row| row.get(0),
-            )?;
-            if !running {
-                return Ok(false);
-            }
+        if let Some(id) = job_id
+            && !self.owns_embedding_job(id, model_id)?
+        {
+            return Ok(false);
         }
         anyhow::ensure!(
             self.lexical_generation()?.as_deref().map(Self::embedding_source_id)
@@ -1159,6 +1298,21 @@ impl Storage {
             &Self::embedding_pipeline_meta_key(model_id),
             EMBEDDING_PIPELINE_REVISION,
         )?;
+        if let Some((dimensions, inputs)) = stage.completed_scan {
+            let complete = CompleteEmbeddingSlot {
+                source: stage.source_generation,
+                generation,
+                model: model_name.to_owned(),
+                dimensions,
+                pipeline: EMBEDDING_PIPELINE_REVISION.to_owned(),
+                inputs,
+                vectors,
+            };
+            self.set_meta(
+                &Self::complete_slot_key(model_id),
+                &serde_json::to_string(&complete)?,
+            )?;
+        }
         if let Some(id) = job_id {
             self.complete_embedding_job(id)?;
         }
@@ -1195,13 +1349,15 @@ impl Storage {
         Ok(())
     }
 
-    fn validate_embedding_slot(&self, model_id: &str) -> Result<()> {
+    fn validate_embedding_slot(&self, model_id: &str, dimensions: Option<usize>) -> Result<i64> {
         let mut stmt = self
             .conn
             .prepare("SELECT embedding FROM embeddings WHERE model_id = ?")?;
         let mut rows = stmt.query(params![model_id])?;
-        let mut byte_length = None;
+        let mut byte_length = dimensions.map(|width| width.saturating_mul(2));
+        let mut count = 0;
         while let Some(row) = rows.next()? {
+            count += 1;
             let bytes: Vec<u8> = row.get(0)?;
             anyhow::ensure!(
                 !bytes.is_empty() && bytes.len().is_multiple_of(2),
@@ -1222,7 +1378,7 @@ impl Storage {
                 "Non-finite embedding in slot {model_id}"
             );
         }
-        Ok(())
+        Ok(count)
     }
 
     /// Record which embedding slot the primary vector index represents.
@@ -3183,11 +3339,12 @@ impl Storage {
         Ok(self.conn.query_row(query, [], |row| row.get(0))?)
     }
 
-    pub(crate) const fn embedding_documents(&self) -> EmbeddingDocuments<'_> {
+    pub(crate) fn embedding_documents(&self) -> EmbeddingDocuments<'_> {
         EmbeddingDocuments {
             storage: self,
             source: 0,
             next_rowid: i64::MIN,
+            digest: ring::digest::Context::new(&ring::digest::SHA256),
         }
     }
 

@@ -4494,6 +4494,50 @@ fn test_issue_14_reindex_idempotent_and_doctor_clean() {
 }
 
 #[test]
+fn incremental_index_reuses_semantic_generation_and_repairs_cache_after_metadata_edit() {
+    let (_source, archive) = create_minimal_archive();
+    let output = TempDir::new().unwrap();
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let cache = index.join(xf::vector::VECTOR_INDEX_FILENAME);
+    let run = || {
+        xf_cmd_with_isolated_models(&db, &index)
+            .arg("index")
+            .arg(&archive)
+            .args(["--sync-embeddings", "--model", "hash", "--quiet"])
+            .assert()
+            .success();
+    };
+    run();
+    let storage = Storage::open(&db).unwrap();
+    let initial = storage.get_embedding_generation("default").unwrap().unwrap();
+    let lexical = storage.lexical_generation().unwrap();
+    let bytes = fs::read(&cache).unwrap();
+    run();
+    assert_eq!(storage.lexical_generation().unwrap(), lexical);
+    assert_eq!(storage.get_embedding_generation("default").unwrap().unwrap(), initial);
+
+    let tweets = archive.join("data/tweets.js");
+    let edit = SAMPLE_TWEETS.replace(r#""favorite_count": "42""#, r#""favorite_count": "43""#);
+    fs::write(&tweets, &edit).unwrap();
+    fs::write(&cache, b"truncated").unwrap();
+    run();
+    assert_ne!(storage.lexical_generation().unwrap(), lexical);
+    assert_eq!(storage.get_embedding_generation("default").unwrap().unwrap(), initial);
+    assert_eq!(fs::read(&cache).unwrap(), bytes);
+    let engine = SearchEngine::open(&index).unwrap();
+    let results = engine.search("Hello", Some(&[DocType::Tweet]), 1).unwrap();
+    assert_eq!(results[0].metadata["favorite_count"], 43);
+
+    fs::write(&tweets, edit.replace("Hello world", "Changed body")).unwrap();
+    run();
+    assert_ne!(storage.get_embedding_generation("default").unwrap().unwrap(), initial);
+    assert!(VectorIndex::load_current_named(
+        &index, &storage, xf::vector::VECTOR_INDEX_FILENAME, "default",
+    ).unwrap().is_some());
+}
+
+#[test]
 fn test_index_account_isolation_and_handle_changes() {
     let (archive, path) = create_minimal_archive();
     let outputs = TempDir::new().unwrap();

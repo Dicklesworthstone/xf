@@ -549,6 +549,10 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
     config.validate()?;
 
     let embed_start = Instant::now();
+    let target = target_embedding_model_name(config);
+    if reuse_indexed_embeddings(storage, "default", &target, config)? {
+        return Ok(());
+    }
 
     // Create the appropriate embedder based on config
     let embedder_box = indexing_embedder(config)?;
@@ -576,7 +580,8 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
         .map_err(|_| anyhow::anyhow!("Invalid embeddable document count"))?;
     if document_count == 0 {
         staged_storage.clear_embeddings()?;
-        storage.publish_embedding_slot(stage, "default", &target_embedding_model_name(config))?;
+        let stage = stage.finish_scan(storage.embedding_documents(), embedder.dimension())?;
+        storage.publish_embedding_slot(stage, "default", &target)?;
         if config.show_progress {
             crate::output::Output::write_stdout_line(&format!(
                 "  {} No documents to embed",
@@ -666,12 +671,12 @@ pub fn generate_embeddings_with_config(storage: &Storage, config: &EmbeddingConf
         stored_count += page.store(staged_storage, "default", store_batch_size)?;
     }
 
-    stage.prune_unseen_embeddings()?;
+    let stage = stage.finish_scan(documents, embedder.dimension())?;
     if let Some(pb) = pb {
         pb.finish_and_clear();
     }
 
-    storage.publish_embedding_slot(stage, "default", &target_embedding_model_name(config))?;
+    storage.publish_embedding_slot(stage, "default", &target)?;
 
     let embed_elapsed = format_duration(embed_start.elapsed());
     let generated_count = stored_count.saturating_sub(reused_count);
@@ -725,6 +730,35 @@ pub(crate) fn target_embedding_model_name(config: &EmbeddingConfig) -> String {
                 .map_or_else(|| model.clone(), std::string::ToString::to_string)
         },
     )
+}
+
+/// Resolve the exact target width without initializing inference or downloading weights.
+fn indexing_dimensions(model: &str, requested: Option<usize>) -> Result<usize> {
+    if let Some(dimensions) = requested {
+        return Ok(dimensions);
+    }
+    crate::model_registry::ModelRegistry::new()
+        .model_info(model)
+        .map(|info| info.native_dims)
+        .ok_or_else(|| anyhow::anyhow!("Missing metadata for '{model}'").into())
+}
+
+fn reuse_indexed_embeddings(
+    storage: &Storage,
+    slot: &str,
+    model: &str,
+    config: &EmbeddingConfig,
+) -> Result<bool> {
+    let width = indexing_dimensions(model, config.dimensions)?;
+    let current = storage
+        .reusable_embedding_slot(slot, model, width, None)?
+        .is_some();
+    if current && config.show_progress {
+        crate::output::Output::write_stdout_line(&format!(
+            "  Reusing complete {slot} embeddings ({model}, {width} dimensions)"
+        ));
+    }
+    Ok(current)
 }
 
 /// Resolve the model and dimensions identically for implicit and named models.
@@ -1021,6 +1055,10 @@ fn generate_embeddings_for_model(
     use std::time::Instant;
 
     let embed_start = Instant::now();
+    let target = target_embedding_model_name(config);
+    if reuse_indexed_embeddings(storage, model_id, &target, config)? {
+        return Ok(());
+    }
 
     let embedder_box = indexing_embedder(config)?;
     let embedder: &dyn Embedder = embedder_box.as_ref();
@@ -1033,7 +1071,8 @@ fn generate_embeddings_for_model(
         .map_err(|_| anyhow::anyhow!("Invalid embeddable document count"))?;
     if document_count == 0 {
         staged_storage.clear_embeddings()?;
-        storage.publish_embedding_slot(stage, model_id, &target_embedding_model_name(config))?;
+        let stage = stage.finish_scan(storage.embedding_documents(), embedder.dimension())?;
+        storage.publish_embedding_slot(stage, model_id, &target)?;
         if config.show_progress {
             crate::output::Output::write_stdout_line(&format!(
                 "    {} No documents to embed",
@@ -1116,12 +1155,12 @@ fn generate_embeddings_for_model(
         stored_count += page.store(staged_storage, model_id, store_batch_size)?;
     }
 
-    stage.prune_unseen_embeddings()?;
+    let stage = stage.finish_scan(documents, embedder.dimension())?;
     if let Some(pb) = pb {
         pb.finish_and_clear();
     }
 
-    storage.publish_embedding_slot(stage, model_id, &target_embedding_model_name(config))?;
+    storage.publish_embedding_slot(stage, model_id, &target)?;
 
     let embed_elapsed_secs = embed_start.elapsed().as_secs_f64();
     let embed_elapsed = format_duration(embed_start.elapsed());
@@ -1360,6 +1399,99 @@ mod tests {
             let error = config.resolve(&SemanticConfig::default()).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
+    }
+
+    #[test]
+    fn complete_pass_reuse_tracks_typed_inputs_and_each_slot_independently() -> Result<()> {
+        use crate::{EmbeddingConfig, generate_embeddings_with_config};
+
+        let mut storage = Storage::open_memory()?;
+        let mut like = Like {
+            tweet_id: "same".into(),
+            full_text: Some("orbital telescope".repeat(100)),
+            expanded_url: None,
+        };
+        storage.store_likes(std::slice::from_ref(&like))?;
+        let config = EmbeddingConfig {
+            show_progress: false,
+            two_tier: true,
+            fast_model: Some("hash".into()),
+            quality_model: Some("fnv1a".into()),
+            dimensions: Some(128),
+            ..EmbeddingConfig::default()
+        };
+        let generate = |storage: &Storage| generate_embeddings_with_config(storage, &config);
+        generate(&storage)?;
+        let fast = storage.get_embedding_generation("fast")?;
+        let quality = storage.get_embedding_generation("quality")?;
+        assert!(fast.is_some() && quality.is_some());
+        assert!(storage.embedding_count_for_model("fast")? > 1);
+        like.expanded_url = Some("https://example.org".into());
+        storage.store_likes(std::slice::from_ref(&like))?;
+        generate(&storage)?;
+        assert_eq!(storage.get_embedding_generation("fast")?, fast);
+        assert_eq!(storage.get_embedding_generation("quality")?, quality);
+
+        // A direct vector write retires only the affected slot. The next
+        // generation must prune the orphan without touching the other tier.
+        storage.store_embedding_with_model("extra", "like", &[0.0; 128], None, "fast")?;
+        let mutated = storage.get_embedding_generation("fast")?;
+        generate(&storage)?;
+        let repaired = storage.get_embedding_generation("fast")?;
+        assert_ne!(repaired, mutated);
+        assert_eq!(storage.get_embedding_generation("quality")?, quality);
+        assert_eq!(
+            storage.embedding_count_for_model("fast")?,
+            storage.embedding_count_for_model("quality")?
+        );
+
+        // Legacy writers may keep all counts, IDs and generation metadata
+        // unchanged. A same-length edit must still invalidate both scans.
+        storage.connection().execute(
+            "UPDATE likes SET full_text = replace(full_text, 'orbital', 'optical')",
+            [],
+        )?;
+        generate(&storage)?;
+        assert_ne!(storage.get_embedding_generation("fast")?, repaired);
+        assert_ne!(storage.get_embedding_generation("quality")?, quality);
+        Ok(())
+    }
+
+    #[test]
+    fn complete_pass_requires_current_model_pipeline_and_full_scan() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        storage.store_likes(&[Like {
+            tweet_id: "one".into(),
+            full_text: Some("a single document".into()),
+            expanded_url: None,
+        }])?;
+        let slot = "default";
+        let name = crate::model_registry::EMBEDDER_HASH_FNV1A_384;
+        let width = crate::hash_embedder::DEFAULT_DIMENSION;
+        let reusable = |model: &str, dims| {
+            storage
+                .reusable_embedding_slot(slot, model, dims, None)
+                .map(|complete| complete.is_some())
+        };
+        generate_embeddings(&storage, false)?;
+        let generation = storage.get_embedding_generation(slot)?;
+        assert!(reusable(name, width)?);
+        assert!(!reusable("all-MiniLM-L6-v2", width)?);
+        assert!(!reusable(name, 128)?);
+        generate_embeddings(&storage, false)?;
+        assert_eq!(storage.get_embedding_generation(slot)?, generation);
+
+        storage.set_meta("embedding_pipeline.default", "previous-revision")?;
+        assert!(!reusable(name, width)?);
+        generate_embeddings(&storage, false)?;
+        assert_ne!(storage.get_embedding_generation(slot)?, generation);
+        assert!(reusable(name, width)?);
+
+        // A manually published stage need not have visited every document.
+        let stage = storage.stage_embedding_slot(slot, true)?;
+        storage.publish_embedding_slot(stage, slot, name)?;
+        assert!(!reusable(name, width)?);
+        Ok(())
     }
 
     #[test]

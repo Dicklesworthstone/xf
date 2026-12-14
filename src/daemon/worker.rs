@@ -362,10 +362,20 @@ impl EmbeddingPass<'_> {
             job_id,
             ..
         } = *self;
+        let model_name = ModelRegistry::canonical_name(model_name).unwrap_or(model_name);
+        let width = crate::indexing_dimensions(model_name, dimensions)?;
+        if let Some(complete) =
+            storage.reusable_embedding_slot(model_id, model_name, width, Some(job_id))?
+        {
+            return self.reuse_index(&complete);
+        }
+        if !storage.embedding_job_is_running(job_id)? {
+            return Ok(());
+        }
         let stage = storage.stage_embedding_slot(model_id, true)?;
         if storage.embeddable_document_count()? == 0 {
             stage.storage().clear_embeddings()?;
-            let model_name = ModelRegistry::canonical_name(model_name).unwrap_or(model_name);
+            let stage = stage.finish_scan(storage.embedding_documents(), width)?;
             return self.publish_index(stage, model_name);
         }
 
@@ -456,8 +466,61 @@ impl EmbeddingPass<'_> {
             }
         }
 
-        stage.prune_unseen_embeddings()?;
+        let stage = stage.finish_scan(documents, embedder.dimension())?;
         self.publish_index(stage, &target_model_name)
+    }
+
+    /// Reuse a complete slot even if the file was lost. Build a replacement
+    /// privately and let the job transaction authorize its installation.
+    fn reuse_index(&self, complete: &crate::storage::CompleteEmbeddingSlot) -> anyhow::Result<()> {
+        let index_path = &self.config.index_path;
+        let existing =
+            crate::vector::current_vector_index_stats(index_path, self.storage, self.model_id);
+        let (temporary, stats) = if let Some(stats) = existing {
+            (None, stats)
+        } else {
+            std::fs::create_dir_all(index_path)?;
+            let directory = tempfile::tempdir_in(index_path)?;
+            let stats = crate::vector::write_vector_index_named(
+                directory.path(),
+                self.storage,
+                crate::vector::vector_index_filename(self.model_id)?,
+                Some(self.model_id),
+            )?;
+            (Some(directory), stats)
+        };
+        self.storage
+            .complete_reused_embedding_job(self.model_id, self.job_id, complete, || {
+                self.install_cache(temporary.as_ref(), stats.record_count)
+            })
+    }
+
+    fn install_cache(
+        &self,
+        directory: Option<&tempfile::TempDir>,
+        count: usize,
+    ) -> anyhow::Result<()> {
+        let current_archive_id = Storage::embedding_db_id_at(&self.config.db_path)?;
+        anyhow::ensure!(
+            current_archive_id.as_deref() == Some(self.archive_id),
+            "Archive database was replaced while generating embeddings"
+        );
+        let primary = if self.fast_ready && count == 0 {
+            "fast"
+        } else {
+            self.model_id
+        };
+        self.storage.set_primary_embedding_model_id(primary)?;
+        if let Some(directory) = directory
+            && count > 0
+        {
+            let filename = crate::vector::vector_index_filename(self.model_id)?;
+            std::fs::rename(
+                directory.path().join(filename),
+                self.config.index_path.join(filename),
+            )?;
+        }
+        Ok(())
     }
 
     /// Build the cache privately, then install the finished file and select
@@ -467,7 +530,6 @@ impl EmbeddingPass<'_> {
             storage,
             model_id,
             job_id,
-            fast_ready,
             ..
         } = *self;
         let index_path = &self.config.index_path;
@@ -484,21 +546,7 @@ impl EmbeddingPass<'_> {
             Some(model_id),
         )?;
         storage.publish_embedding_job_slot(stage, model_id, model_name, job_id, || {
-            let current_archive_id = Storage::embedding_db_id_at(&self.config.db_path)?;
-            anyhow::ensure!(
-                current_archive_id.as_deref() == Some(self.archive_id),
-                "Archive database was replaced while generating embeddings"
-            );
-            let primary = if fast_ready && stats.record_count == 0 {
-                "fast"
-            } else {
-                model_id
-            };
-            storage.set_primary_embedding_model_id(primary)?;
-            if stats.record_count > 0 {
-                std::fs::rename(temporary.path().join(filename), index_path.join(filename))?;
-            }
-            Ok(())
+            self.install_cache(Some(&temporary), stats.record_count)
         })?;
         Ok(())
     }
@@ -559,6 +607,93 @@ mod tests {
             index.search_top_k(&query, 1, Some(&["like"]))[0].doc_id,
             "current"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn complete_worker_pass_repairs_cache_without_republishing_vectors() -> anyhow::Result<()> {
+        use crate::storage::EmbeddingJobStatus;
+        use crate::vector::{VECTOR_INDEX_FILENAME, current_vector_index_stats};
+
+        let dir = tempfile::tempdir()?;
+        let config = EmbeddingJobConfig {
+            db_path: dir.path().join("archive.db"),
+            index_path: dir.path().join("index"),
+            two_tier: false,
+            fast_model: Some("fnv1a".into()),
+            quality_model: None,
+        };
+        let mut storage = Storage::open(&config.db_path)?;
+        storage.store_likes(&[crate::Like {
+            tweet_id: "document".into(),
+            full_text: Some("an existing document".into()),
+            expanded_url: None,
+        }])?;
+        crate::generate_embeddings(&storage, false)?;
+        let generation = storage.get_embedding_generation("default")?;
+        storage.connection().execute_batch(
+            "CREATE TRIGGER reject_replacement BEFORE DELETE ON embeddings
+             BEGIN SELECT RAISE(ABORT, 'unexpected vector replacement'); END;",
+        )?;
+        let path = config.index_path.join(VECTOR_INDEX_FILENAME);
+        for attempt in 0..3 {
+            if attempt == 1 {
+                std::fs::write(&path, b"broken")?;
+            }
+            assert_eq!(
+                current_vector_index_stats(&config.index_path, &storage, "default").is_some(),
+                attempt == 2
+            );
+            let submission = storage.submit_embedding_jobs(
+                &config.db_path.to_string_lossy(),
+                &["default"],
+                1,
+            )?;
+            EmbeddingWorker::process_job(&config, &submission, None)?;
+            let job = storage.get_embedding_job(submission.job_ids[0])?.unwrap();
+            assert_eq!(job.status, EmbeddingJobStatus::Completed);
+            assert_eq!(job.completed_docs, 1);
+            assert_eq!(storage.primary_embedding_model_id()?, "default");
+            assert_eq!(storage.get_embedding_generation("default")?, generation);
+            let stats =
+                current_vector_index_stats(&config.index_path, &storage, "default").unwrap();
+            assert_eq!(stats.record_count, 1);
+            assert_eq!(stats.file_size, path.metadata()?.len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reused_worker_pass_rechecks_ownership_and_input_before_install() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("archive.db");
+        let mut storage = Storage::open(&path)?;
+        crate::generate_embeddings(&storage, false)?;
+        let slot = "default";
+        let proof = storage
+            .reusable_embedding_slot(
+                slot,
+                crate::model_registry::EMBEDDER_HASH_FNV1A_384,
+                crate::hash_embedder::DEFAULT_DIMENSION,
+                None,
+            )?
+            .unwrap();
+        let job = storage.submit_embedding_jobs(&path.to_string_lossy(), &[slot], 0)?;
+        let id = job.job_ids[0];
+        assert!(storage.claim_embedding_job(id, 0, &job.archive_id)?);
+        storage.store_likes(&[crate::Like {
+            tweet_id: "new record".into(),
+            full_text: Some("a concurrent import".into()),
+            expanded_url: None,
+        }])?;
+        let result = storage
+            .complete_reused_embedding_job(slot, id, &proof, || panic!("obsolete cache installed"));
+        assert!(result.unwrap_err().is::<EmbeddingSourceChanged>());
+        assert!(storage.embedding_job_is_running(id)?);
+        storage.cancel_embedding_jobs(&path.to_string_lossy(), Some(slot))?;
+        storage.complete_reused_embedding_job(slot, id, &proof, || {
+            panic!("cancelled job published")
+        })?;
         Ok(())
     }
 

@@ -596,6 +596,13 @@ nonzero. Generation or database publication failures preserve that tier's previo
 vectors. If only a vector-file write fails, the completed SQLite embeddings remain
 available for recovery, and an older cache is rejected by its generation check.
 
+After a successful full embedding pass, later imports can reuse that pass
+without loading the model or replacing its vectors. Each tier checks its model,
+width, pipeline revision, and database generations, then verifies a streaming
+digest of the searchable inputs. Changing engagement counts alone needs no new
+embeddings. A missing or stale vector file can be recreated from SQLite. The
+first run against an older database establishes the digest.
+
 For automation, `xf index ~/Downloads/x-archive --no-embeddings --format json`
 returns one completion report with `operation: "index"`, the source and storage
 paths, account identity, total indexed documents, stored archive statistics, and
