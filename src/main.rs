@@ -3327,6 +3327,7 @@ fn print_context_text(
                 media_paths,
                 ..
             } = &message.content
+                && !output.is_quiet()
             {
                 for url in media_urls {
                     let location = media_paths.get(url).unwrap_or(url);
@@ -3335,6 +3336,28 @@ fn print_context_text(
             }
             output.print("");
         }
+    }
+}
+
+fn print_dm_result_attachments(result: &SearchResult, output: &Output) {
+    if result.result_type != SearchResultType::DirectMessage || output.is_quiet() {
+        return;
+    }
+    let Some(urls) = result
+        .metadata
+        .get("media_urls")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return;
+    };
+    for url in urls.iter().filter_map(serde_json::Value::as_str) {
+        let location = result
+            .metadata
+            .get("media_paths")
+            .and_then(|paths| paths.get(url))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(url);
+        output.print_data(&format!("   Attachment: {location}"));
     }
 }
 
@@ -3359,6 +3382,7 @@ fn print_result(num: usize, result: &SearchResult, query_terms: &[String], outpu
             card = card.timestamp(result.created_at);
         }
         card.render(output);
+        print_dm_result_attachments(result, output);
         return;
     }
 
@@ -3393,6 +3417,7 @@ fn print_result(num: usize, result: &SearchResult, query_terms: &[String], outpu
     for line in wrapped {
         output.print(&format!("   {line}"));
     }
+    print_dm_result_attachments(result, output);
 
     if result.created_at.timestamp() > 0 {
         output.print(&format!(
@@ -4582,6 +4607,12 @@ fn cmd_list(cli: &Cli, args: &cli::ListArgs, output: &Output) -> Result<()> {
                     format_short_id(&dm.recipient_id),
                     text
                 ));
+                if !output.is_quiet() {
+                    for url in &dm.media_urls {
+                        let location = dm.media_paths.get(url).unwrap_or(url);
+                        output.print_data(&format!("  Attachment: {location}"));
+                    }
+                }
             }
         }
         ListTarget::Conversations => {

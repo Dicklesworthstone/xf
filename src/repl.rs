@@ -2398,6 +2398,10 @@ impl ReplSession {
                         format_relative_date(dm.created_at).dimmed(),
                         text
                     );
+                    for url in &dm.media_urls {
+                        let location = dm.media_paths.get(url).unwrap_or(url);
+                        println!("    Attachment: {location}");
+                    }
                 }
                 if dms.len() > self.page_size {
                     println!(
@@ -2704,6 +2708,7 @@ impl ReplSession {
         println!("{}: {:.2}", "Score".dimmed(), result.score);
         println!();
         println!("{}", result.text);
+        print_dm_result_attachments(result);
         println!("{}", "─".repeat(CONTENT_DIVIDER_WIDTH));
         Ok(())
     }
@@ -3078,6 +3083,28 @@ fn parse_list_target(s: &str) -> Result<ListTarget> {
     }
 }
 
+fn print_dm_result_attachments(result: &SearchResult) {
+    if result.result_type != crate::SearchResultType::DirectMessage {
+        return;
+    }
+    let Some(urls) = result
+        .metadata
+        .get("media_urls")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return;
+    };
+    for url in urls.iter().filter_map(serde_json::Value::as_str) {
+        let location = result
+            .metadata
+            .get("media_paths")
+            .and_then(|paths| paths.get(url))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(url);
+        println!("     Attachment: {location}");
+    }
+}
+
 fn print_results(results: &[SearchResult], offset: usize, page_size: usize) {
     for (idx, result) in results.iter().skip(offset).take(page_size).enumerate() {
         let text = truncate_text(&result.text, 80);
@@ -3089,6 +3116,7 @@ fn print_results(results: &[SearchResult], offset: usize, page_size: usize) {
             crate::SearchResultType::Bookmark => result.result_type.to_string().yellow(),
         };
         println!("{:>3}. [{}] {}", offset + idx + 1, type_badge, text);
+        print_dm_result_attachments(result);
     }
     let remaining = results
         .len()

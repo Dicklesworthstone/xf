@@ -5679,14 +5679,14 @@ fn dm_only_import_preserves_offline_attachments_in_search_context_and_exports() 
     let direct = serde_json::json!([{"dmConversation": {
         "conversationId": "100-200", "messages": [{"messageCreate": {
             "id": "501", "senderId": "100", "recipientId": "200",
-            "createdAt": "2025-01-02T12:00:00Z", "text": "offlineattachment direct",
+            "createdAt": "2025-01-02T12:00:00Z", "text": "",
             "mediaUrls": [remote, missing]
         }}]
     }}]);
     let group = serde_json::json!([{"dmConversation": {
         "conversationId": "group-room", "messages": [{"messageCreate": {
             "id": "502", "senderId": "100",
-            "createdAt": "2025-01-03T12:00:00Z", "text": "offlineattachment group",
+            "createdAt": "2025-01-03T12:00:00Z", "text": "",
             "mediaUrls": [group_remote]
         }}]
     }}]);
@@ -5760,7 +5760,7 @@ fn dm_only_import_preserves_offline_attachments_in_search_context_and_exports() 
             let output = xf_cmd_with_isolated_models(&db, &index)
                 .args([
                     "search",
-                    "offlineattachment",
+                    "type:dm",
                     "--mode",
                     "lexical",
                     "--conversation",
@@ -5772,11 +5772,15 @@ fn dm_only_import_preserves_offline_attachments_in_search_context_and_exports() 
                 .unwrap();
             let hits = parse_search_results(&output);
             assert_eq!(hits.len(), 1);
+            assert!(
+                hits[0].text.is_empty(),
+                "Attachments must not replace the archived body"
+            );
             assert_eq!(hits[0].metadata["media_paths"][url], local);
             let output = xf_cmd_with_isolated_models(&db, &index)
                 .args([
                     "search",
-                    "offlineattachment",
+                    "type:dm",
                     "--mode",
                     "lexical",
                     "--conversation",
@@ -5795,7 +5799,7 @@ fn dm_only_import_preserves_offline_attachments_in_search_context_and_exports() 
             xf_cmd_with_isolated_models(&db, &index)
                 .args([
                     "search",
-                    "offlineattachment",
+                    "type:dm",
                     "--mode",
                     "lexical",
                     "--conversation",
@@ -5830,7 +5834,7 @@ fn dm_only_import_preserves_offline_attachments_in_search_context_and_exports() 
         xf_cmd_with_isolated_models(&db, &index)
             .args([
                 "search",
-                "offlineattachment",
+                "type:dm",
                 "--mode",
                 "lexical",
                 "--conversation",
@@ -5840,6 +5844,80 @@ fn dm_only_import_preserves_offline_attachments_in_search_context_and_exports() 
             .assert()
             .success()
             .stdout(predicate::str::contains(format!("Attachment: {missing}")));
+
+        let assert_attachments = |bytes: &[u8], copies: usize| {
+            let text = String::from_utf8_lossy(bytes);
+            for location in [paths[0], paths[1], missing] {
+                assert_eq!(
+                    text.matches(&format!("Attachment: {location}")).count(),
+                    copies,
+                    "Expected {copies} visible copies of {location}: {text}"
+                );
+            }
+            for remote_url in [remote, group_remote] {
+                assert!(
+                    !text.contains(&format!("Attachment: {remote_url}")),
+                    "Resolved attachments should display their local path: {text}"
+                );
+            }
+        };
+        let fallback_index = destination.path().join(format!("{name}-missing-index"));
+        for search_index in [&index, &fallback_index] {
+            let output = xf_cmd_with_isolated_models(&db, search_index)
+                .args(["search", "type:dm", "--mode", "lexical"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            assert_attachments(&output, 1);
+            xf_cmd_with_isolated_models(&db, search_index)
+                .args(["search", "type:dm", "--mode", "lexical", "--quiet"])
+                .assert()
+                .success()
+                .stdout(predicate::str::is_empty());
+            xf_cmd_with_isolated_models(&db, search_index)
+                .args([
+                    "search",
+                    "type:dm",
+                    "--mode",
+                    "lexical",
+                    "--conversation",
+                    "100-200",
+                    "--context",
+                    "--quiet",
+                ])
+                .assert()
+                .success()
+                .stdout(predicate::str::is_empty());
+            let output = xf_cmd_with_isolated_models(&db, search_index)
+                .args(["list", "dms"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            assert_attachments(&output, 1);
+            xf_cmd_with_isolated_models(&db, search_index)
+                .args(["list", "dms", "--quiet"])
+                .assert()
+                .success()
+                .stdout(predicate::str::is_empty());
+
+            // Each attachment appears once in the list, once across the two
+            // result pages, and once in its selected result's detail view.
+            let output = xf_cmd_with_isolated_models(&db, search_index)
+                .args(["shell", "--no-history", "--page-size", "2"])
+                .write_stdin(
+                    "list dms\nmode lexical\nlimit 1\nsearch type:dm\nmore\nshow 1\nshow 2\nquit\n",
+                )
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            assert_attachments(&output, 3);
+        }
     }
 }
 

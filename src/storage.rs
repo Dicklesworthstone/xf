@@ -23,7 +23,7 @@ use std::path::Path;
 use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf};
 use tracing::info;
 
-const SCHEMA_VERSION: i32 = 19;
+const SCHEMA_VERSION: i32 = 20;
 
 /// Input preparation and vector geometry used by newly published embeddings.
 pub const EMBEDDING_PIPELINE_REVISION: &str = "retrieval-v3";
@@ -819,6 +819,9 @@ impl Storage {
             }
             if current_version < 19 {
                 self.migrate_v19_dm_media_paths()?;
+            }
+            if current_version < 20 {
+                self.migrate_v20_dm_search_metadata()?;
             }
             self.set_schema_version(SCHEMA_VERSION)?;
         }
@@ -1842,6 +1845,20 @@ impl Storage {
             self.conn.execute(
                 "ALTER TABLE direct_messages ADD COLUMN media_paths_json TEXT NOT NULL DEFAULT '{}'", [],
             )?;
+        }
+        Ok(())
+    }
+
+    /// Legacy lexical documents omit attachment metadata even when their body is
+    /// unchanged. Rebuild their presentation metadata without invalidating vectors.
+    fn migrate_v20_dm_search_metadata(&self) -> Result<()> {
+        let has_messages: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM direct_messages)",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_messages {
+            Self::invalidate_lexical_generation(&self.conn, 1, false)?;
         }
         Ok(())
     }
@@ -12482,42 +12499,129 @@ mod tests {
     }
 
     #[test]
-    fn dm_media_schema_upgrade_is_atomic_and_keeps_existing_search_and_vectors() -> Result<()> {
-        let mut storage = Storage::open_memory()?;
-        let mut original = create_test_dm("legacy", "Retained message");
-        original
-            .media_urls
-            .push("https://ton.twitter.com/dm/photo.jpg".into());
-        storage.store_dm_archive(&dm_archive_for_test(vec![original.clone()]))?;
-        storage.store_embedding_with_model("legacy", "dm", &[1.0, 0.0], None, "default")?;
+    #[allow(clippy::too_many_lines)]
+    fn dm_media_schema_upgrade_is_atomic_and_refreshes_legacy_search_metadata() -> Result<()> {
+        use crate::search::{DocType, SearchEngine};
+
+        for previous_version in [18, 19] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("archive.db");
+            let mut storage = Storage::open(&path)?;
+            let url = "https://ton.twitter.com/dm/photo.jpg";
+            let mut original = create_test_dm("legacy", "Retained message");
+            original.media_urls.push(url.into());
+            storage.store_dm_archive(&dm_archive_for_test(vec![original.clone()]))?;
+            let slots = ["default", "fast", "quality"];
+            for slot in slots {
+                storage.store_embedding_with_model("legacy", "dm", &[1.0, 0.0], None, slot)?;
+            }
+            let lexical = storage.ensure_lexical_generation()?;
+            let vectors = slots
+                .iter()
+                .map(|slot| storage.get_embedding_generation(slot))
+                .collect::<Result<Vec<_>>>()?;
+
+            // Model an attachment-blind index whose source generation is current.
+            let engine = SearchEngine::open_memory()?;
+            let mut writer = engine.writer(15_000_000)?;
+            let mut indexed = original.clone();
+            indexed.media_urls.clear();
+            engine.index_stored_dms(&mut writer, &[indexed])?;
+            engine.commit_for_storage(&mut writer, &storage)?;
+            assert!(engine.is_current_for_storage(&storage)?);
+            assert_eq!(
+                engine.search("Retained", Some(&[DocType::DirectMessage]), 10)?[0].metadata["media_urls"],
+                serde_json::json!([])
+            );
+
+            if previous_version == 18 {
+                storage.conn.execute(
+                    "ALTER TABLE direct_messages DROP COLUMN media_paths_json",
+                    [],
+                )?;
+            }
+            storage.set_schema_version(previous_version)?;
+            storage.conn.execute_batch(
+                "CREATE TRIGGER fail_upgrade BEFORE INSERT ON meta
+                 WHEN NEW.key = 'schema_version' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )?;
+            assert!(storage.migrate().is_err());
+            assert_eq!(storage.get_schema_version()?, previous_version);
+            assert_eq!(storage.ensure_lexical_generation()?, lexical);
+            assert!(engine.is_current_for_storage(&storage)?);
+            assert_eq!(
+                storage
+                    .conn
+                    .prepare("SELECT media_paths_json FROM direct_messages")
+                    .is_ok(),
+                previous_version == 19
+            );
+            for (slot, generation) in slots.iter().zip(&vectors) {
+                assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+                assert_eq!(storage.embedding_count_for_model(slot)?, 1);
+            }
+            storage.conn.execute_batch("DROP TRIGGER fail_upgrade")?;
+            drop(storage);
+
+            // Reopening upgrades both databases which lack the column and those
+            // already stamped v19 while retaining an older lexical index.
+            let mut storage = Storage::open(&path)?;
+            assert_eq!(storage.get_schema_version()?, SCHEMA_VERSION);
+            assert_eq!(storage.get_all_dms(None)?, [original.clone()]);
+            assert_eq!(storage.search_dms("Retained", 10)?, [original.clone()]);
+            let updated = storage.ensure_lexical_generation()?;
+            assert_ne!(updated, lexical);
+            assert_eq!(
+                Storage::embedding_source_id(&updated),
+                Storage::embedding_source_id(&lexical)
+            );
+            assert!(!engine.is_current_for_storage(&storage)?);
+            for (slot, generation) in slots.iter().zip(&vectors) {
+                assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+                assert_eq!(storage.embedding_count_for_model(slot)?, 1);
+            }
+            let fallback = storage.search_fts("Retained", Some(&[DocType::DirectMessage]), 10)?;
+            assert_eq!(fallback.len(), 1);
+            assert_eq!(fallback[0].metadata["media_urls"], serde_json::json!([url]));
+            assert_eq!(fallback[0].metadata["media_paths"], serde_json::json!({}));
+
+            // An unchanged reimport must not re-certify old index metadata.
+            let mut unchanged = dm_archive_for_test(vec![original]);
+            assert_eq!(storage.store_changed_dm_archive(&mut unchanged)?, 0);
+            assert!(unchanged.conversations.is_empty());
+            assert_eq!(storage.ensure_lexical_generation()?, updated);
+            assert!(!engine.is_current_for_storage(&storage)?);
+            storage.with_archive_transaction(|storage| {
+                writer.delete_all_documents()?;
+                engine.index_stored_dms(&mut writer, &storage.get_all_dms(None)?)?;
+                engine.commit_for_storage(&mut writer, storage)
+            })?;
+            assert!(engine.is_current_for_storage(&storage)?);
+            let rebuilt = engine.search("Retained", Some(&[DocType::DirectMessage]), 10)?;
+            assert_eq!(rebuilt.len(), 1);
+            assert_eq!(rebuilt[0].metadata, fallback[0].metadata);
+            assert_eq!(rebuilt[0].metadata["media_urls"], serde_json::json!([url]));
+            drop(storage);
+
+            let storage = Storage::open(&path)?;
+            assert_eq!(storage.ensure_lexical_generation()?, updated);
+            assert!(engine.is_current_for_storage(&storage)?);
+            for (slot, generation) in slots.iter().zip(&vectors) {
+                assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+                assert_eq!(storage.embedding_count_for_model(slot)?, 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dm_media_metadata_upgrade_keeps_generation_without_messages() -> Result<()> {
+        let storage = Storage::open_memory()?;
         let lexical = storage.ensure_lexical_generation()?;
-        let vectors = storage.get_embedding_generation("default")?;
-        storage.conn.execute(
-            "ALTER TABLE direct_messages DROP COLUMN media_paths_json",
-            [],
-        )?;
-        storage.set_schema_version(18)?;
-        storage.conn.execute_batch(
-            "CREATE TRIGGER fail_upgrade BEFORE INSERT ON meta
-             WHEN NEW.key = 'schema_version' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
-        )?;
-        assert!(storage.migrate().is_err());
-        assert_eq!(storage.get_schema_version()?, 18);
-        assert!(
-            storage
-                .conn
-                .prepare("SELECT media_paths_json FROM direct_messages")
-                .is_err()
-        );
-        storage.conn.execute_batch("DROP TRIGGER fail_upgrade")?;
+        storage.set_schema_version(19)?;
         storage.migrate()?;
         assert_eq!(storage.get_schema_version()?, SCHEMA_VERSION);
-        assert_eq!(storage.get_all_dms(None)?, [original.clone()]);
-        assert_eq!(storage.search_dms("Retained", 10)?, [original]);
         assert_eq!(storage.ensure_lexical_generation()?, lexical);
-        assert_eq!(storage.get_embedding_generation("default")?, vectors);
-        assert_eq!(storage.embedding_count_for_model("default")?, 1);
-        storage.migrate()?;
         Ok(())
     }
 
