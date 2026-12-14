@@ -9,7 +9,8 @@ pub use grailbird::is_grailbird_data_file;
 use crate::model::{
     Account, ArchiveInfo, Block, Bookmark, DirectMessage, DmArchive, DmConversation,
     DmGroupDetails, Follower, Following, GrokMessage, Like, Mute, NoteTweet, Profile, Tweet, TweetArchive,
-    TweetMedia, TweetUrl, UserMention, VideoVariant,
+    TweetMedia, TweetReference, TweetReferenceAuthor, TweetReferenceKind, TweetUrl, UserMention,
+    VideoVariant, merge_media, merge_urls,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -110,19 +111,26 @@ impl TweetMediaFiles {
     }
 
     fn resolve(&self, tweet: &mut Tweet) {
-        let Some(files) = self.by_tweet.get(&tweet.id) else {
+        self.resolve_media(&tweet.id, &mut tweet.media);
+        for reference in &mut tweet.referenced_tweets {
+            self.resolve_media(&reference.id, &mut reference.media);
+        }
+    }
+
+    fn resolve_media(&self, tweet_id: &str, media: &mut [TweetMedia]) {
+        let Some(files) = self.by_tweet.get(tweet_id) else {
             return;
         };
         let match_url = |url: &str| {
             let name = url.split(['?', '#']).next()?.rsplit('/').next()?;
-            let expected = format!("{}-{name}", tweet.id);
+            let expected = format!("{tweet_id}-{name}");
             let mut matches = files
                 .iter()
                 .filter(|file| file.rsplit('/').next() == Some(&expected));
             let path = matches.next()?;
             matches.next().is_none().then_some(path)
         };
-        for media in &mut tweet.media {
+        for media in &mut *media {
             let path = if matches!(media.media_type.as_str(), "video" | "animated_gif") {
                 media
                     .video_variants
@@ -147,8 +155,7 @@ impl TweetMediaFiles {
         if mp4s.next().is_some() {
             return;
         }
-        let mut videos = tweet
-            .media
+        let mut videos = media
             .iter_mut()
             .filter(|m| matches!(m.media_type.as_str(), "video" | "animated_gif"));
         if let Some(media) = videos.next()
@@ -352,7 +359,10 @@ impl ArchiveParser {
             ..TweetArchive::default()
         };
         self.restore_note_tweet_text(&mut archive)?;
-        if archive.tweets.iter().any(|tweet| !tweet.media.is_empty()) {
+        if archive.tweets.iter().any(|tweet| {
+            !tweet.media.is_empty()
+                || tweet.referenced_tweets.iter().any(|reference| !reference.media.is_empty())
+        }) {
             let directory_media;
             let files = match &self.zip_media {
                 Some(files) => files,
@@ -760,7 +770,97 @@ impl ArchiveParser {
                 user_mentions: Self::parse_user_mentions(&tweet["entities"]["user_mentions"]),
                 urls: Self::parse_status_urls(tweet),
                 media: Self::parse_tweet_media(tweet),
+                referenced_tweets: Self::parse_tweet_references(tweet),
             })
+        })
+    }
+
+    /// Retain the two relevant identities without recursively parsing status
+    /// trees. A retweet can carry the quoted post inside its original status.
+    fn parse_tweet_references(tweet: &Value) -> Vec<TweetReference> {
+        let mut references = Vec::with_capacity(2);
+        let own_id = Self::status_id(tweet, "id_str", "id");
+        let retweeted = &tweet["retweeted_status"];
+        if let Some(reference) = Self::parse_tweet_reference(
+            TweetReferenceKind::Retweet,
+            retweeted,
+            Self::status_id(tweet, "retweeted_status_id_str", "retweeted_status_id"),
+        ).filter(|reference| Some(&reference.id) != own_id.as_ref()) {
+            references.push(reference);
+        }
+        let mut quoted = Self::parse_tweet_reference(
+            TweetReferenceKind::Quote,
+            &tweet["quoted_status"],
+            Self::status_id(tweet, "quoted_status_id_str", "quoted_status_id"),
+        );
+        // Some exports put the quote's pointer on the outer retweet and its
+        // complete body on the original status. Merge only agreeing identities
+        // and revisions, keeping explicit top-level fields authoritative.
+        if references.first().is_some_and(|reference| {
+            Self::status_id(retweeted, "id_str", "id").as_deref() == Some(reference.id.as_str())
+        }) && let Some(nested) = Self::parse_tweet_reference(
+                TweetReferenceKind::Quote,
+                &retweeted["quoted_status"],
+                Self::status_id(retweeted, "quoted_status_id_str", "quoted_status_id"),
+            )
+        {
+            if let Some(known) = &mut quoted {
+                known.merge_archived_metadata(nested);
+            } else {
+                quoted = Some(nested);
+            }
+        }
+        if let Some(reference) = quoted {
+            references.push(reference);
+        }
+        if let Some(own_id) = own_id {
+            references.retain(|reference| reference.id != own_id);
+        }
+        references
+    }
+
+    fn parse_tweet_reference(
+        kind: TweetReferenceKind,
+        status: &Value,
+        declared_id: Option<String>,
+    ) -> Option<TweetReference> {
+        let nested_id = Self::status_id(status, "id_str", "id")
+            .filter(|id| !id.trim().is_empty());
+        let declared_id = declared_id.filter(|id| !id.trim().is_empty());
+        let conflicting_id = declared_id.as_ref().zip(nested_id.as_ref())
+            .is_some_and(|(declared, nested)| declared != nested);
+        let id = declared_id.or(nested_id)?;
+        // Preserve an explicit target even if the expanded object disagrees or
+        // is unavailable. Never attach the other status's body to that target.
+        let status = if conflicting_id { &Value::Null } else { status };
+        let content = if status["extended_tweet"]["full_text"].is_string() {
+            &status["extended_tweet"]
+        } else {
+            status
+        };
+        let user = &status["user"];
+        let author = TweetReferenceAuthor {
+            id: Self::status_id(user, "id_str", "id").filter(|id| !id.trim().is_empty()),
+            screen_name: user["screen_name"].as_str().filter(|value| !value.is_empty()).map(str::to_owned),
+            name: user["name"].as_str().filter(|value| !value.is_empty()).map(str::to_owned),
+        };
+        let mut urls = Self::parse_status_urls(content);
+        let mut media = Self::parse_tweet_media(content);
+        if !std::ptr::eq(content, status) {
+            merge_urls(&mut urls, Self::parse_status_urls(status));
+            merge_media(&mut media, Self::parse_tweet_media(status));
+        }
+        Some(TweetReference {
+            kind,
+            id,
+            full_text: content["full_text"].as_str().or_else(|| content["text"].as_str()).map(str::to_owned),
+            created_at: status["created_at"].as_str().and_then(|value| {
+                grailbird::parse_date(value).or_else(|| Self::parse_iso_date(value))
+            }),
+            author: (author.id.is_some() || author.screen_name.is_some() || author.name.is_some())
+                .then_some(author),
+            urls,
+            media,
         })
     }
 
@@ -768,10 +868,16 @@ impl ArchiveParser {
         // `retweeted` is the viewing account's action, not the status type.
         // Prefer structural status objects; modern exports may instead flatten
         // a retweet to "RT @handle: ...". Null/scalar fields are not status objects.
-        if tweet["retweeted_status"].is_object() {
+        if tweet["retweeted_status"].is_object()
+            || Self::status_id(tweet, "retweeted_status_id_str", "retweeted_status_id")
+                .is_some_and(|id| !id.trim().is_empty())
+        {
             return true;
         }
-        if tweet["quoted_status"].is_object() {
+        if tweet["quoted_status"].is_object()
+            || Self::status_id(tweet, "quoted_status_id_str", "quoted_status_id")
+                .is_some_and(|id| !id.trim().is_empty())
+        {
             return false;
         }
         let Some((handle, body)) = text
@@ -4225,6 +4331,136 @@ mod tests {
 
         assert_eq!(tweets.len(), 1);
         assert!(tweets[0].is_retweet);
+    }
+
+    #[test]
+    fn archived_references_keep_complete_bodies_metadata_and_only_two_levels() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("tweets_media"))?;
+        std::fs::write(data.join("tweets_media/original-image.jpg"), b"photo")?;
+        write_part(&data, "tweets.js", &serde_json::json!([{"tweet": {
+            "id_str":"outer", "created_at":"Wed May 24 20:17:19 +0000 2017",
+            "full_text":"RT @source: truncated preview…",
+            "retweeted_status": {
+                "id_str":"original", "created_at":"2017-05-23T19:00:00Z", "text":"short",
+                "user":{"id":9_007_199_254_740_993_u64,"screen_name":"source","name":"原著者"},
+                "entities":{"media":[{
+                    "id_str":"attachment", "type":"photo",
+                    "media_url_https":"https://pbs.example/image.jpg", "ext_alt_text":"referenceaurora"
+                }]},
+                "extended_tweet":{
+                    "full_text":"Complete retweeted body with originaltailmarker 🐦",
+                    "entities":{"urls":[{"url":"https://t.co/q","expanded_url":"https://source.example/originaldestination"}]}
+                },
+                "quoted_status":{
+                    "id_str":"quote", "full_text":"Quoted text with quotetailmarker",
+                    "quoted_status":{"id_str":"too-deep","full_text":"unsearchablegrandchild"},
+                    "retweeted_status":{"id_str":"also-deep","text":"unsearchablegreatgrandchild"}
+                }
+            }
+        }}]));
+        let tweets = ArchiveParser::new(dir.path()).parse_tweets()?;
+        assert_eq!(tweets.len(), 1);
+        let tweet = &tweets[0];
+        assert_eq!(tweet.id, "outer");
+        assert_eq!(tweet.full_text, "RT @source: truncated preview…");
+        assert_eq!(tweet.referenced_tweets.len(), 2);
+        let original = &tweet.referenced_tweets[0];
+        assert_eq!(original.kind, TweetReferenceKind::Retweet);
+        assert_eq!(original.id, "original");
+        assert_eq!(original.author.as_ref().unwrap().id.as_deref(), Some("9007199254740993"));
+        assert_eq!(original.author.as_ref().unwrap().name.as_deref(), Some("原著者"));
+        assert_eq!(original.created_at.unwrap().to_rfc3339(), "2017-05-23T19:00:00+00:00");
+        assert_eq!(original.media[0].local_path.as_deref(), Some("data/tweets_media/original-image.jpg"));
+        assert_eq!(tweet.referenced_tweets[1].kind, TweetReferenceKind::Quote);
+        let text = tweet.searchable_text();
+        for expected in ["originaltailmarker", "quotetailmarker", "referenceaurora", "originaldestination"] {
+            assert!(text.contains(expected), "{expected}");
+        }
+        assert!(!text.contains("unsearchable"));
+        Ok(())
+    }
+
+    #[test]
+    fn archived_reference_targets_disagree_without_borrowing_nested_bodies() {
+        let tweet = serde_json::json!({
+            "id_str":"outer",
+            "retweeted_status_id_str":"expected-retweet",
+            "retweeted_status":{
+                "id_str":"wrong-retweet", "full_text":"wrongbody",
+                "quoted_status":{"id_str":"unrelated-quote","full_text":"wrongquote"}
+            }
+        });
+        let references = ArchiveParser::parse_tweet_references(&tweet);
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0].id, "expected-retweet");
+        assert!(references[0].full_text.is_none() && references[0].author.is_none());
+        for quoted in [serde_json::Value::Null, serde_json::json!({"id_str":"wrong", "text":"wrongbody"})] {
+            let references = ArchiveParser::parse_tweet_references(&serde_json::json!({
+                "id_str":"outer", "quoted_status_id":9_007_199_254_740_995_u64, "quoted_status":quoted
+            }));
+            assert_eq!(references.len(), 1);
+            assert_eq!(references[0].id, "9007199254740995");
+            assert!(references[0].full_text.is_none());
+        }
+        for invalid in [serde_json::json!({}), serde_json::json!([]), serde_json::json!(true), serde_json::json!({"id_str":"outer","text":"self"})] {
+            assert_eq!(
+                ArchiveParser::parse_tweet_references(&serde_json::json!({
+                    "id_str":"outer", "quoted_status":invalid
+                })),
+                Vec::<TweetReference>::new()
+            );
+        }
+    }
+
+    #[test]
+    fn archived_quote_pointer_recovers_body_from_matching_retweet_only() {
+        let nested = serde_json::json!({
+            "id_str":"retweet",
+            "quoted_status":{
+                "id_str":"quote", "full_text":"retained tail",
+                "user":{"id_str":"author", "screen_name":"quoted_author"},
+                "entities":{"urls":[{
+                    "url":"https://t.co/link", "expanded_url":"https://example.org/retained"
+                }]}
+            }
+        });
+        for top in [Value::Null, serde_json::json!({}), serde_json::json!({"id_str":"quote"})] {
+            let references = ArchiveParser::parse_tweet_references(&serde_json::json!({
+                "id_str":"outer", "quoted_status_id_str":"quote",
+                "quoted_status":top, "retweeted_status":nested
+            }));
+            assert_eq!(references.len(), 2);
+            assert_eq!(references[1].id, "quote");
+            assert_eq!(references[1].full_text.as_deref(), Some("retained tail"));
+            assert_eq!(references[1].author.as_ref().unwrap().id.as_deref(), Some("author"));
+            assert_eq!(references[1].urls[0].expanded_url.as_deref(), Some("https://example.org/retained"));
+        }
+        // An empty object carries no quote identity and must not mask the
+        // expanded quote belonging to a verified retweet.
+        let references = ArchiveParser::parse_tweet_references(&serde_json::json!({
+            "id_str":"outer", "quoted_status":{}, "retweeted_status":nested
+        }));
+        assert_eq!(references.len(), 2);
+        assert_eq!(references[1].full_text.as_deref(), Some("retained tail"));
+
+        for (retweet_id, quote_id, top) in [
+            ("wrong-retweet", "quote", Value::Null),
+            ("retweet", "another-quote", Value::Null),
+            ("retweet", "quote", serde_json::json!({"id_str":"quote", "full_text":"new revision"})),
+            ("retweet", "quote", serde_json::json!({"id_str":"quote", "user":{"id_str":"different-author"}})),
+        ] {
+            let references = ArchiveParser::parse_tweet_references(&serde_json::json!({
+                "id_str":"outer", "retweeted_status_id_str":retweet_id,
+                "quoted_status_id_str":quote_id, "quoted_status":top,
+                "retweeted_status":nested
+            }));
+            assert_eq!(references.len(), 2);
+            assert_eq!(references[1].id, quote_id);
+            assert_eq!(references[1].full_text.as_deref(), top["full_text"].as_str());
+            assert_eq!(references[1].urls, Vec::<TweetUrl>::new());
+        }
     }
 
     #[test]

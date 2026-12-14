@@ -144,7 +144,7 @@ pub(super) fn reconcile(tx: &Connection, archive: &TweetArchive) -> Result<Recon
     let mut retained = tx.prepare(
         "SELECT t.id, t.created_at, t.full_text, t.source, t.favorite_count, t.retweet_count,
                 t.lang, t.in_reply_to_status_id, t.in_reply_to_user_id, t.in_reply_to_screen_name,
-                t.is_retweet, t.hashtags_json, t.mentions_json, t.urls_json, t.media_json,
+                t.is_retweet, t.hashtags_json, t.mentions_json, t.urls_json, t.media_json, t.referenced_tweets_json,
                 s.preview, c.tweet_id IS NOT NULL, s.urls_json
          FROM tweets t LEFT JOIN archive_note_sources s ON s.tweet_id = t.id
          LEFT JOIN confirmed_note_tweets c ON c.tweet_id = t.id
@@ -164,9 +164,9 @@ pub(super) fn reconcile(tx: &Connection, archive: &TweetArchive) -> Result<Recon
         let rows = retained.query_map(params![start.to_rfc3339(), end.to_rfc3339()], |r| {
             Ok((
                 Tweet::read(r)?,
-                r.get::<_, Option<String>>(15)?,
-                r.get::<_, bool>(16)?,
-                r.get::<_, Option<String>>(17)?,
+                r.get::<_, Option<String>>(16)?,
+                r.get::<_, bool>(17)?,
+                r.get::<_, Option<String>>(18)?,
             ))
         })?;
         let mut legacy_bodies = HashSet::new();

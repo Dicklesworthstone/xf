@@ -10,7 +10,7 @@ use crate::doctor::{CheckCategory, CheckStatus, HealthCheck, TableStat};
 use crate::model::{
     Account, ArchiveInfo, ArchiveStats, Block, Bookmark, DirectMessage, DmArchive, DmConversation,
     DmConversationSummary, DmGroupDetails, Follower, Following, GrokMessage, Like, Mute, Profile,
-    Tweet, TweetArchive, TweetMedia, TweetUrl, dm_searchable_text, tweet_searchable_text,
+    Tweet, TweetArchive, TweetMedia, TweetReference, TweetUrl, dm_searchable_text, tweet_searchable_text,
 };
 use crate::{format_bytes_i64, format_number};
 use anyhow::{Context, Result};
@@ -23,7 +23,7 @@ use std::path::Path;
 use tantivy::query_grammar::{Delimiter, Occur, UserInputAst, UserInputLeaf};
 use tracing::info;
 
-const SCHEMA_VERSION: i32 = 17;
+const SCHEMA_VERSION: i32 = 18;
 
 /// Input preparation and vector geometry used by newly published embeddings.
 pub const EMBEDDING_PIPELINE_REVISION: &str = "retrieval-v2";
@@ -62,14 +62,22 @@ fn stored_urls(urls_json: Option<&str>) -> Vec<TweetUrl> {
         .unwrap_or_default()
 }
 
+fn stored_tweet_references(references_json: Option<&str>) -> Vec<TweetReference> {
+    references_json
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default()
+}
+
 fn stored_tweet_searchable_text(
     body: String,
     media_json: Option<&str>,
     urls_json: Option<&str>,
+    references_json: Option<&str>,
 ) -> String {
     let media = stored_tweet_media(media_json);
     let urls = stored_urls(urls_json);
-    match tweet_searchable_text(&body, &media, &urls) {
+    let references = stored_tweet_references(references_json);
+    match tweet_searchable_text(&body, &media, &urls, &references) {
         std::borrow::Cow::Borrowed(_) => body,
         std::borrow::Cow::Owned(text) => text,
     }
@@ -451,7 +459,7 @@ impl EmbeddingDocuments<'_> {
         const SOURCES: &[(&str, &str)] = &[
             (
                 "tweet",
-                "SELECT rowid, id, full_text, media_json, urls_json FROM tweets
+                "SELECT rowid, id, full_text, media_json, urls_json, referenced_tweets_json FROM tweets
                        WHERE rowid >= ?1 ORDER BY rowid LIMIT ?2",
             ),
             (
@@ -493,6 +501,7 @@ impl EmbeddingDocuments<'_> {
                         row.get(2)?,
                         row.get::<_, Option<String>>(3)?.as_deref(),
                         row.get::<_, Option<String>>(4)?.as_deref(),
+                        row.get::<_, Option<String>>(5)?.as_deref(),
                     )
                 } else if kind == "dm" {
                     stored_dm_searchable_text(
@@ -780,6 +789,9 @@ impl Storage {
             }
             if current_version < 17 {
                 self.migrate_v17_note_urls()?;
+            }
+            if current_version < 18 {
+                self.migrate_v18_tweet_references()?;
             }
             self.set_schema_version(SCHEMA_VERSION)?;
         }
@@ -1683,6 +1695,7 @@ impl Storage {
                     body.clone(),
                     row.get::<_, Option<String>>(2)?.as_deref(),
                     None,
+                    None,
                 );
                 if text == body {
                     continue;
@@ -1737,8 +1750,8 @@ impl Storage {
                 let body: String = row.get(1)?;
                 let media = stored_tweet_media(row.get::<_, Option<String>>(2)?.as_deref());
                 let urls = stored_urls(row.get::<_, Option<String>>(3)?.as_deref());
-                let previous = tweet_searchable_text(&body, &media, &[]);
-                let text = tweet_searchable_text(&body, &media, &urls);
+                let previous = tweet_searchable_text(&body, &media, &[], &[]);
+                let text = tweet_searchable_text(&body, &media, &urls, &[]);
                 if text == previous {
                     continue;
                 }
@@ -1780,6 +1793,17 @@ impl Storage {
         Ok(())
     }
 
+    /// Prior archives have no retained reference bodies. Keep their current
+    /// indexes and vectors valid until reimport recovers the missing content.
+    fn migrate_v18_tweet_references(&self) -> Result<()> {
+        if self.conn.prepare("SELECT referenced_tweets_json FROM tweets LIMIT 0").is_err() {
+            self.conn.execute(
+                "ALTER TABLE tweets ADD COLUMN referenced_tweets_json TEXT NOT NULL DEFAULT '[]'", [],
+            )?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn create_schema(&self) -> Result<()> {
         self.conn.execute_batch(
@@ -1818,7 +1842,8 @@ impl Storage {
                 hashtags_json TEXT,
                 mentions_json TEXT,
                 urls_json TEXT,
-                media_json TEXT
+                media_json TEXT,
+                referenced_tweets_json TEXT NOT NULL DEFAULT '[]'
             );
             CREATE INDEX IF NOT EXISTS idx_tweets_created_at ON tweets(created_at);
             CREATE INDEX IF NOT EXISTS idx_tweets_in_reply_to ON tweets(in_reply_to_status_id);
@@ -2218,12 +2243,12 @@ impl Storage {
             let sql = format!(
                 "SELECT t.id, t.created_at, t.full_text, t.source, t.favorite_count, t.retweet_count,
                         t.lang, t.in_reply_to_status_id, t.in_reply_to_user_id, t.in_reply_to_screen_name,
-                        t.is_retweet, t.hashtags_json, t.mentions_json, t.urls_json, t.media_json,
+                        t.is_retweet, t.hashtags_json, t.mentions_json, t.urls_json, t.media_json, t.referenced_tweets_json,
                         s.preview, s.urls_json
                  FROM tweets t LEFT JOIN archive_note_sources s ON s.tweet_id = t.id
                  WHERE t.id IN ({placeholders}) AND (
                      length(t.hashtags_json) > 2 OR length(t.mentions_json) > 2 OR
-                     length(t.urls_json) > 2 OR length(t.media_json) > 2 OR
+                     length(t.urls_json) > 2 OR length(t.media_json) > 2 OR length(t.referenced_tweets_json) > 2 OR
                      length(t.in_reply_to_status_id) > 0 OR length(t.in_reply_to_user_id) > 0 OR
                      length(t.in_reply_to_screen_name) > 0 OR length(t.lang) > 0)"
             );
@@ -2237,8 +2262,8 @@ impl Storage {
             while let Some(row) = rows.next()? {
                 let mut other = Tweet::read(row)?;
                 let index = positions[other.id.as_str()];
-                let existing_preview: Option<String> = row.get(15)?;
-                if let Some(urls) = row.get::<_, Option<String>>(16)? {
+                let existing_preview: Option<String> = row.get(16)?;
+                if let Some(urls) = row.get::<_, Option<String>>(17)? {
                     other.urls = serde_json::from_str(&urls).context("Invalid stored Note source URLs")?;
                 }
                 let preview = archive.original_previews.get(&index).map(String::as_str);
@@ -2377,16 +2402,16 @@ impl Storage {
                 INSERT INTO tweets
                 (id, created_at, full_text, source, favorite_count, retweet_count, lang,
                  in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
-                 is_retweet, hashtags_json, mentions_json, urls_json, media_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 is_retweet, hashtags_json, mentions_json, urls_json, media_json, referenced_tweets_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     (created_at, full_text, source, favorite_count, retweet_count, lang,
                      in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
-                     is_retweet, hashtags_json, mentions_json, urls_json, media_json) =
+                     is_retweet, hashtags_json, mentions_json, urls_json, media_json, referenced_tweets_json) =
                     (excluded.created_at, excluded.full_text, excluded.source, excluded.favorite_count,
                      excluded.retweet_count, excluded.lang, excluded.in_reply_to_status_id,
                      excluded.in_reply_to_user_id, excluded.in_reply_to_screen_name, excluded.is_retweet,
-                     excluded.hashtags_json, excluded.mentions_json, excluded.urls_json, excluded.media_json)
+                     excluded.hashtags_json, excluded.mentions_json, excluded.urls_json, excluded.media_json, excluded.referenced_tweets_json)
                 ",
             )?;
             let mut fts_stmt =
@@ -2394,7 +2419,7 @@ impl Storage {
             let mut previous = tx.prepare(
                 "SELECT id, created_at, full_text, source, favorite_count, retweet_count, lang,
                         in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
-                        is_retweet, hashtags_json, mentions_json, urls_json, media_json
+                        is_retweet, hashtags_json, mentions_json, urls_json, media_json, referenced_tweets_json
                  FROM tweets WHERE id = ?",
             )?;
             let mut invalidate = tx.prepare(
@@ -2420,7 +2445,7 @@ impl Storage {
                     }
                 }
                 let urls = restored_urls.get(&index).map_or(tweet.urls.as_slice(), Vec::as_slice);
-                let text = tweet_searchable_text(body, &tweet.media, urls);
+                let text = tweet_searchable_text(body, &tweet.media, urls, &tweet.referenced_tweets);
                 let unchanged = old.as_ref().is_some_and(|saved| saved.searchable_text() == text);
                 inputs_changed |= !unchanged;
                 if !unchanged || text.is_empty() {
@@ -2446,6 +2471,7 @@ impl Storage {
                     serde_json::to_string(&tweet.user_mentions)?,
                     serde_json::to_string(urls)?,
                     serde_json::to_string(&tweet.media)?,
+                    serde_json::to_string(&tweet.referenced_tweets)?,
                 ])?;
                 if !unchanged || changes.is_none() {
                     replace.push((tweet.id.as_str(), text));
@@ -3412,7 +3438,7 @@ impl Storage {
         tx.execute("DELETE FROM fts_tweets", [])?;
         let mut tweets = 0;
         {
-            let mut source = tx.prepare("SELECT id, full_text, media_json, urls_json FROM tweets")?;
+            let mut source = tx.prepare("SELECT id, full_text, media_json, urls_json, referenced_tweets_json FROM tweets")?;
             let mut rows = source.query([])?;
             let mut insert =
                 tx.prepare("INSERT INTO fts_tweets (tweet_id, full_text) VALUES (?, ?)")?;
@@ -3422,6 +3448,7 @@ impl Storage {
                     row.get(1)?,
                     row.get::<_, Option<String>>(2)?.as_deref(),
                     row.get::<_, Option<String>>(3)?.as_deref(),
+                    row.get::<_, Option<String>>(4)?.as_deref(),
                 );
                 tweets += insert.execute(params![id, text])?;
             }
@@ -3849,7 +3876,7 @@ impl Storage {
             r"
             SELECT t.id, t.created_at, t.full_text, t.source, t.favorite_count, t.retweet_count,
                    t.lang, t.in_reply_to_status_id, t.in_reply_to_user_id, t.in_reply_to_screen_name,
-                   t.is_retweet, t.hashtags_json, t.mentions_json, t.urls_json, t.media_json
+                   t.is_retweet, t.hashtags_json, t.mentions_json, t.urls_json, t.media_json, t.referenced_tweets_json
             FROM tweets t
             JOIN fts_tweets fts ON t.id = fts.tweet_id
             WHERE fts.full_text MATCH ?
@@ -4213,7 +4240,7 @@ impl Storage {
                 FtsQuery::Text { expression, excluded: true } => self.collect_query(
                     "SELECT id, created_at, full_text, source, favorite_count, retweet_count,
                             lang, in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
-                            is_retweet, hashtags_json, mentions_json, urls_json, media_json
+                            is_retweet, hashtags_json, mentions_json, urls_json, media_json, referenced_tweets_json
                      FROM tweets
                      WHERE id NOT IN (
                          SELECT tweet_id FROM fts_tweets WHERE full_text MATCH ?1 AND tweet_id IS NOT NULL
@@ -4231,6 +4258,20 @@ impl Storage {
                     .or(tweet.in_reply_to_user_id.as_deref());
                 #[allow(clippy::cast_precision_loss)]
                 let score = 1.0 / (1.0 + rank as f32);
+                let mut metadata = serde_json::json!({
+                    "favorite_count": tweet.favorite_count,
+                    "retweet_count": tweet.retweet_count,
+                    "in_reply_to": in_reply_to,
+                    "in_reply_to_status_id": tweet.in_reply_to_status_id,
+                    "in_reply_to_user_id": tweet.in_reply_to_user_id,
+                    "hashtags": tweet.hashtags,
+                    "source": tweet.source,
+                    "media": tweet.media,
+                    "urls": tweet.urls,
+                });
+                if !tweet.referenced_tweets.is_empty() {
+                    metadata["referenced_tweets"] = serde_json::to_value(&tweet.referenced_tweets)?;
+                }
                 results.push(SearchResult {
                     result_type: SearchResultType::Tweet,
                     id: tweet.id,
@@ -4238,17 +4279,7 @@ impl Storage {
                     created_at: tweet.created_at,
                     score,
                     highlights: Vec::new(),
-                    metadata: serde_json::json!({
-                        "favorite_count": tweet.favorite_count,
-                        "retweet_count": tweet.retweet_count,
-                        "in_reply_to": in_reply_to,
-                        "in_reply_to_status_id": tweet.in_reply_to_status_id,
-                        "in_reply_to_user_id": tweet.in_reply_to_user_id,
-                        "hashtags": tweet.hashtags,
-                        "source": tweet.source,
-                        "media": tweet.media,
-                        "urls": tweet.urls,
-                    }),
+                    metadata,
                     rerank_score: None,
                 });
             }
@@ -4448,7 +4479,7 @@ impl Storage {
                 json_object('favorite_count', favorite_count, 'retweet_count', retweet_count,
                     'in_reply_to', coalesce(in_reply_to_screen_name, in_reply_to_status_id, in_reply_to_user_id),
                     'in_reply_to_status_id', in_reply_to_status_id, 'in_reply_to_user_id', in_reply_to_user_id,
-                    'hashtags', json(coalesce(hashtags_json, '[]')), 'source', source), media_json, urls_json
+                    'hashtags', json(coalesce(hashtags_json, '[]')), 'source', source), media_json, urls_json, referenced_tweets_json
                 FROM tweets WHERE id IN (SELECT value FROM json_each(?))"),
             (DocType::Like, SearchResultType::Like, "SELECT tweet_id, full_text, NULL,
                 json_object('expanded_url', expanded_url) FROM likes
@@ -4496,9 +4527,13 @@ impl Storage {
                         let body: String = row.get(1)?;
                         let media = stored_tweet_media(row.get::<_, Option<String>>(4)?.as_deref());
                         let urls = stored_urls(row.get::<_, Option<String>>(5)?.as_deref());
-                        let text = tweet_searchable_text(&body, &media, &urls).into_owned();
+                        let references = stored_tweet_references(row.get::<_, Option<String>>(6)?.as_deref());
+                        let text = tweet_searchable_text(&body, &media, &urls, &references).into_owned();
                         metadata["media"] = serde_json::to_value(media)?;
                         metadata["urls"] = serde_json::to_value(urls)?;
+                        if !references.is_empty() {
+                            metadata["referenced_tweets"] = serde_json::to_value(references)?;
+                        }
                         text
                     } else if kind == DocType::DirectMessage {
                         let body: String = row.get(1)?;
@@ -4532,7 +4567,7 @@ impl Storage {
             r"
             SELECT id, created_at, full_text, source, favorite_count, retweet_count,
                    lang, in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
-                   is_retweet, hashtags_json, mentions_json, urls_json, media_json
+                   is_retweet, hashtags_json, mentions_json, urls_json, media_json, referenced_tweets_json
             FROM tweets WHERE id = ?
             ",
             params![id],
@@ -4566,7 +4601,7 @@ impl Storage {
             r"
             SELECT id, created_at, full_text, source, favorite_count, retweet_count,
                    lang, in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
-                   is_retweet, hashtags_json, mentions_json, urls_json, media_json
+                   is_retweet, hashtags_json, mentions_json, urls_json, media_json, referenced_tweets_json
             FROM tweets
             WHERE in_reply_to_status_id = ?1 OR id = ?2
             ORDER BY id = ?2 DESC, created_at ASC, id ASC
@@ -4618,7 +4653,7 @@ impl Storage {
                    t.favorite_count, t.retweet_count, t.lang,
                    t.in_reply_to_status_id, t.in_reply_to_user_id,
                    t.in_reply_to_screen_name, t.is_retweet,
-                   t.hashtags_json, t.mentions_json, t.urls_json, t.media_json
+                   t.hashtags_json, t.mentions_json, t.urls_json, t.media_json, t.referenced_tweets_json
             FROM tweets t
             WHERE t.id IN (SELECT id FROM thread_ids)
             ORDER BY t.created_at ASC, t.id ASC
@@ -6184,6 +6219,7 @@ mod tests {
             user_mentions: vec![],
             urls: vec![],
             media: vec![],
+            referenced_tweets: vec![],
         }
     }
 
@@ -6982,6 +7018,123 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn complete_embedding_certificates_require_full_scans_and_unchanged_inputs() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let mut tweet = create_test_tweet("shared", "Original outer body");
+        tweet.referenced_tweets.push(TweetReference {
+            kind: crate::model::TweetReferenceKind::Quote,
+            id: "quoted".into(),
+            full_text: Some("orbital telescope".into()),
+            created_at: None,
+            author: None,
+            urls: Vec::new(),
+            media: Vec::new(),
+        });
+        storage.store_tweets(std::slice::from_ref(&tweet))?;
+        storage.store_likes(&[create_test_like("shared", Some("A separate liked status"))])?;
+        let slot = "fast";
+        let model = "certificate-test-model";
+        let dimensions = 2;
+
+        // Visiting the tweet page leaves the like page unread. The unfinished
+        // pass cannot create a certificate or publish any of its private rows.
+        let stage = storage.stage_embedding_slot(slot, false)?;
+        let mut documents = storage.embedding_documents();
+        let first = documents.next_batch()?.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].2, "tweet");
+        stage.storage().store_embedding_with_model("shared", "tweet", &[1.0, 0.0], None, slot)?;
+        assert!(stage.finish_scan(documents, dimensions).is_err());
+        assert_eq!(storage.embedding_count_for_model(slot)?, 0);
+        assert!(storage.reusable_embedding_slot(slot, model, dimensions, None)?.is_none());
+
+        // Legacy publication without a completed scan remains usable as vector
+        // data, but does not attest that every source document was processed.
+        let stage = storage.stage_embedding_slot(slot, false)?;
+        stage.storage().store_embedding_with_model("shared", "tweet", &[1.0, 0.0], None, slot)?;
+        storage.publish_embedding_slot(stage, slot, model)?;
+        assert!(storage.reusable_embedding_slot(slot, model, dimensions, None)?.is_none());
+
+        let stage = storage.stage_embedding_slot(slot, true)?;
+        let mut documents = storage.embedding_documents();
+        while let Some(batch) = documents.next_batch()? {
+            for (id, _, kind) in batch {
+                stage.storage().store_embedding_with_model(&id, kind, &[1.0, 0.0], None, slot)?;
+                stage.record_documents(&[(&id, kind, false)])?;
+            }
+        }
+        let stage = stage.finish_scan(documents, dimensions)?;
+        storage.publish_embedding_slot(stage, slot, model)?;
+        let complete = storage.reusable_embedding_slot(slot, model, dimensions, None)?.unwrap();
+        assert_eq!(complete.vectors, 2, "tweet and like retain their typed identities");
+        let generation = storage.get_embedding_generation(slot)?;
+        assert!(storage.reusable_embedding_slot(slot, "different-model", dimensions, None)?.is_none());
+        assert!(storage.reusable_embedding_slot(slot, model, dimensions + 1, None)?.is_none());
+
+        let source = storage.lexical_generation()?;
+        tweet.favorite_count += 1;
+        storage.store_tweets(std::slice::from_ref(&tweet))?;
+        assert_ne!(storage.lexical_generation()?, source);
+        let refreshed = storage.reusable_embedding_slot(slot, model, dimensions, None)?.unwrap();
+        assert_eq!(refreshed.inputs, complete.inputs);
+        assert_eq!(refreshed.source, complete.source);
+        assert_eq!(storage.get_embedding_generation(slot)?, generation);
+
+        // Completing a reused job installs its cache once. Cancellation prevents
+        // both completion and installation even when the pass is still current.
+        let submission = storage.submit_embedding_jobs("archive", &[slot], 2)?;
+        let id = submission.job_ids[0];
+        assert!(storage.claim_embedding_job(id, 2, &submission.archive_id)?);
+        let proof = storage.reusable_embedding_slot(slot, model, dimensions, Some(id))?.unwrap();
+        let mut installed = false;
+        storage.complete_reused_embedding_job(slot, id, &proof, || {
+            installed = true;
+            Ok(())
+        })?;
+        assert!(installed);
+        let job = storage.get_embedding_job(id)?.unwrap();
+        assert_eq!(job.status, EmbeddingJobStatus::Completed);
+        assert_eq!((job.completed_docs, job.total_docs), (2, 2));
+        storage.complete_reused_embedding_job(slot, id, &proof, || {
+            panic!("completed job installed its cache twice")
+        })?;
+        let cancelled = storage.submit_embedding_jobs("archive", &[slot], 2)?;
+        let id = cancelled.job_ids[0];
+        assert!(storage.claim_embedding_job(id, 2, &cancelled.archive_id)?);
+        assert_eq!(storage.cancel_archive_embedding_jobs(Some(slot))?, 1);
+        assert!(storage.reusable_embedding_slot(slot, model, dimensions, Some(id))?.is_none());
+        storage.complete_reused_embedding_job(slot, id, &proof, || {
+            panic!("cancelled job installed its cache")
+        })?;
+        assert_eq!(storage.get_embedding_job(id)?.unwrap().status, EmbeddingJobStatus::Failed);
+        assert_eq!(storage.get_embedding_generation(slot)?, generation);
+
+        // Legacy/raw writers can preserve every generation token and byte count.
+        // The full reference body still participates in the input fingerprint.
+        let source = storage.lexical_generation()?;
+        let reference_bytes: i64 = storage.conn.query_row(
+            "SELECT length(referenced_tweets_json) FROM tweets WHERE id = 'shared'",
+            [], |row| row.get(0),
+        )?;
+        storage.conn.execute(
+            "UPDATE tweets SET referenced_tweets_json = replace(referenced_tweets_json, 'orbital', 'optical')
+             WHERE id = 'shared'", [],
+        )?;
+        let edited_bytes: i64 = storage.conn.query_row(
+            "SELECT length(referenced_tweets_json) FROM tweets WHERE id = 'shared'",
+            [], |row| row.get(0),
+        )?;
+        assert_eq!(edited_bytes, reference_bytes);
+        assert_eq!(storage.lexical_generation()?, source);
+        assert_eq!(storage.get_embedding_generation(slot)?, generation);
+        assert_eq!(storage.embedding_count_for_model(slot)?, 2);
+        assert!(storage.get_tweet("shared")?.unwrap().searchable_text().contains("optical"));
+        assert!(storage.reusable_embedding_slot(slot, model, dimensions, None)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn lexical_generation_ignores_empty_batches_and_embedding_work() -> Result<()> {
         let mut storage = Storage::open_memory()?;
         let generation = storage.ensure_lexical_generation()?;
@@ -7201,6 +7354,7 @@ mod tests {
             user_mentions: vec![],
             urls: vec![],
             media: vec![],
+            referenced_tweets: vec![],
         };
         let reply = Tweet {
             id: "2".to_string(),
@@ -7218,6 +7372,7 @@ mod tests {
             user_mentions: vec![],
             urls: vec![],
             media: vec![],
+            referenced_tweets: vec![],
         };
         let reply2 = Tweet {
             id: "3".to_string(),
@@ -7235,6 +7390,7 @@ mod tests {
             user_mentions: vec![],
             urls: vec![],
             media: vec![],
+            referenced_tweets: vec![],
         };
         let branch = Tweet {
             id: "4".to_string(),
@@ -7252,6 +7408,7 @@ mod tests {
             user_mentions: vec![],
             urls: vec![],
             media: vec![],
+            referenced_tweets: vec![],
         };
 
         storage
@@ -9034,6 +9191,7 @@ mod tests {
                 user_mentions: vec![],
                 urls: vec![],
                 media: vec![],
+                referenced_tweets: vec![],
             },
             Tweet {
                 id: "2".to_string(),
@@ -9051,6 +9209,7 @@ mod tests {
                 user_mentions: vec![],
                 urls: vec![],
                 media: vec![],
+                referenced_tweets: vec![],
             },
         ];
         storage.store_tweets(&tweets).unwrap();
@@ -9248,6 +9407,7 @@ mod tests {
             user_mentions: vec![],
             urls: vec![],
             media: vec![],
+            referenced_tweets: vec![],
         };
         storage.store_tweets(&[updated]).unwrap();
 
@@ -9304,6 +9464,7 @@ mod tests {
                 user_mentions: vec![],
                 urls: vec![],
                 media: vec![],
+                referenced_tweets: vec![],
             },
             Tweet {
                 id: "2".to_string(),
@@ -9321,6 +9482,7 @@ mod tests {
                 user_mentions: vec![],
                 urls: vec![],
                 media: vec![],
+                referenced_tweets: vec![],
             },
         ];
 
@@ -12214,6 +12376,125 @@ mod tests {
         assert_eq!(storage.store_changed_grok_archive(&mut chats)?, 0);
         assert_eq!(storage.ensure_lexical_generation()?, before);
         assert_eq!(storage.embedding_count_for_model("fast")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn referenced_tweet_imports_invalidate_only_changed_content_and_roll_back() -> Result<()> {
+        use crate::model::{TweetReferenceAuthor, TweetReferenceKind};
+
+        let mut storage = Storage::open_memory()?;
+        let mut original = create_test_tweet("outer", "Authored commentary");
+        original.referenced_tweets.push(TweetReference {
+            kind: TweetReferenceKind::Quote,
+            id: "quoted".into(),
+            full_text: Some("oldquoteneedle".into()),
+            created_at: Some(epoch_utc()),
+            author: Some(TweetReferenceAuthor {
+                id: Some("author-id".into()),
+                screen_name: Some("old_handle".into()),
+                name: None,
+            }),
+            urls: vec![shared_url("https://source.example/quoteddestination")],
+            media: Vec::new(),
+        });
+        let archive = |tweet: Tweet| TweetArchive { tweets: vec![tweet], ..TweetArchive::default() };
+        assert_eq!(storage.store_changed_tweet_archive(archive(original.clone()))?.len(), 1);
+        storage.store_likes(&[create_test_like("outer", Some("Independent like"))])?;
+        let slots = ["default", "fast", "quality"];
+        for slot in slots {
+            storage.store_embedding_with_model("outer", "tweet", &[1.0, 0.0], None, slot)?;
+            storage.store_embedding_with_model("outer", "like", &[0.0, 1.0], None, slot)?;
+        }
+        let before = storage.ensure_lexical_generation()?;
+        let generations = slots.iter().map(|slot| storage.get_embedding_generation(slot))
+            .collect::<Result<Vec<_>>>()?;
+        let mut sparse = original.clone();
+        sparse.referenced_tweets.clear();
+        assert!(storage.store_changed_tweet_archive(archive(sparse))?.is_empty());
+        assert_eq!(storage.ensure_lexical_generation()?, before);
+        assert_eq!(storage.get_tweet("outer")?, Some(original.clone()));
+
+        let mut metadata = original.clone();
+        metadata.referenced_tweets[0].author.as_mut().unwrap().screen_name = Some("new_handle".into());
+        assert_eq!(storage.store_changed_tweet_archive(archive(metadata.clone()))?.len(), 1);
+        let named = storage.ensure_lexical_generation()?;
+        assert_ne!(named, before);
+        assert_eq!(Storage::embedding_source_id(&named), Storage::embedding_source_id(&before));
+
+        let mut revised = metadata.clone();
+        revised.referenced_tweets[0].full_text = Some("newquoteneedle".into());
+        revised.referenced_tweets[0].urls.clear();
+        let failure = storage.with_archive_transaction(|storage| -> Result<()> {
+            storage.store_changed_tweet_archive(archive(revised.clone()))?;
+            anyhow::bail!("injected import failure")
+        });
+        assert!(failure.unwrap_err().to_string().contains("injected import failure"));
+        assert_eq!(storage.get_tweet("outer")?, Some(metadata));
+        assert_eq!(storage.ensure_lexical_generation()?, named);
+        assert_eq!(storage.search_tweets("oldquoteneedle", 5)?.len(), 1);
+        assert!(storage.search_tweets("newquoteneedle", 5)?.is_empty());
+        for (slot, generation) in slots.iter().zip(&generations) {
+            assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+            assert_eq!(storage.embedding_count_for_model(slot)?, 2);
+        }
+
+        assert_eq!(storage.store_changed_tweet_archive(archive(revised.clone()))?.len(), 1);
+        assert!(storage.search_tweets("oldquoteneedle", 5)?.is_empty());
+        assert_eq!(storage.search_tweets("newquoteneedle", 5)?, [revised.clone()]);
+        assert_eq!(storage.get_tweet_thread("outer")?, [revised.clone()]);
+        assert_eq!(storage.get_tweet_with_replies("outer")?, [revised]);
+        let fts = storage.search_fts("newquoteneedle", Some(&[crate::search::DocType::Tweet]), 5)?;
+        let hydrated = storage.get_search_results_by_ids(&[crate::search::DocLookup { id: "outer", doc_type: Some("tweet") }])?;
+        assert_eq!(fts[0].text, hydrated[0].as_ref().unwrap().text);
+        assert_eq!(fts[0].metadata, hydrated[0].as_ref().unwrap().metadata);
+        storage.rebuild_fts_tables()?;
+        assert_eq!(storage.search_tweets("newquoteneedle", 5)?.len(), 1);
+        for (slot, generation) in slots.iter().zip(&generations) {
+            assert_ne!(&storage.get_embedding_generation(slot)?, generation);
+            assert_eq!(storage.load_all_embeddings_filtered(Some(slot))?, [("outer".into(), "like".into(), vec![0.0, 1.0])]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn referenced_tweet_schema_upgrade_preserves_legacy_indexes_and_vectors() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        let original = create_test_tweet("existing", "retained archive");
+        storage.store_tweets(std::slice::from_ref(&original))?;
+        storage.store_embedding_with_model("existing", "tweet", &[1.0, 0.0], None, "default")?;
+        let lexical = storage.ensure_lexical_generation()?;
+        let vector = storage.get_embedding_generation("default")?;
+        storage.conn.execute("ALTER TABLE tweets DROP COLUMN referenced_tweets_json", [])?;
+        storage.set_schema_version(17)?;
+        storage.migrate()?;
+        assert_eq!(storage.get_schema_version()?, SCHEMA_VERSION);
+        assert_eq!(storage.get_tweet("existing")?, Some(original));
+        assert_eq!(storage.ensure_lexical_generation()?, lexical);
+        assert_eq!(storage.get_embedding_generation("default")?, vector);
+        assert_eq!(storage.search_tweets("retained", 5)?.len(), 1);
+        storage.migrate()?;
+        assert_eq!(storage.embedding_count_for_model("default")?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_reference_json_matches_legacy_optional_metadata_behavior() -> Result<()> {
+        let mut storage = Storage::open_memory()?;
+        storage.store_tweets(&[create_test_tweet("legacy", "original body")])?;
+        for json in ["", "malformed", "null", "{}", "[{}]"] {
+            storage.conn.execute("UPDATE tweets SET referenced_tweets_json=?1 WHERE id='legacy'", [json])?;
+            assert!(storage.get_tweet("legacy")?.unwrap().referenced_tweets.is_empty());
+            storage.rebuild_fts_tables()?;
+            assert_eq!(storage.search_tweets("body", 5)?.len(), 1);
+            let hydrated = storage.get_search_results_by_ids(&[crate::search::DocLookup { id: "legacy", doc_type: Some("tweet") }])?;
+            assert_eq!(hydrated[0].as_ref().unwrap().text, "original body");
+            assert!(hydrated[0].as_ref().unwrap().metadata.get("referenced_tweets").is_none());
+        }
+        storage.conn.execute("UPDATE tweets SET referenced_tweets_json=X'00' WHERE id='legacy'", [])?;
+        assert!(storage.get_tweet("legacy").is_err());
+        assert!(storage.get_search_results_by_ids(&[crate::search::DocLookup { id: "legacy", doc_type: Some("tweet") }]).is_err());
+        assert!(storage.rebuild_fts_tables().is_err());
         Ok(())
     }
 

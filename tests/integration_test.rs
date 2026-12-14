@@ -414,6 +414,212 @@ fn long_form_note_tail_reaches_lexical_and_chunked_vector_search() -> anyhow::Re
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn archived_quote_and_retweet_tails_reach_every_retrieval_path() -> anyhow::Result<()> {
+    use xf::canonicalize::canonicalize_for_embedding;
+    use xf::embedder::{Embedder, dot_product};
+    use xf::hash_embedder::HashEmbedder;
+    use xf::search::DocLookup;
+    use xf::vector::InMemoryVectorIndex;
+
+    let dir = TempDir::new()?;
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data)?;
+    let cases = [
+        (
+            "9007199254740993123",
+            "quoted_status",
+            "9007199254740993001",
+            "My archived commentary https://t.co/quote",
+            "quasar violet ephemeris",
+            "ephemeris",
+            "https://observatory.example/quotearchivepath",
+            "A spectroheliograph mounted beside the observatory.",
+            "spectroheliograph",
+        ),
+        (
+            "9007199254740993124",
+            "retweeted_status",
+            "9007199254740993002",
+            "RT @researcher: An archived report…",
+            "coral lagoon bioluminescence",
+            "bioluminescence",
+            "https://marine.example/retweetarchivepath",
+            "A reef illuminated by noctilucent organisms.",
+            "noctilucent",
+        ),
+    ];
+    let mut posts = serde_json::Value::Array(Vec::new());
+    for (id, key, reference_id, body, query, _, destination, description, _) in cases {
+        let mut record = serde_json::json!({"tweet":{
+            "id_str":id, "created_at":"Fri Jan 09 15:12:21 +0000 2026",
+            "full_text":body, "favorite_count":"42", "retweet_count":"7"
+        }});
+        record["tweet"][key] = serde_json::json!({
+            "id_str":reference_id, "created_at":"Thu Jan 08 15:12:21 +0000 2026",
+            "full_text":format!("{}{}", "Archived research background with repeatable observations. ".repeat(150), format!("{query}. ").repeat(12)),
+            "user":{"id_str":"9007199254740993000", "screen_name":"researcher", "name":"Archived Researcher"},
+            "entities":{"urls":[{"url":"https://t.co/research", "expanded_url":destination}]},
+            "extended_entities":{"media":[{
+                "id_str":format!("{reference_id}-photo"), "type":"photo",
+                "media_url_https":"https://example.org/research.jpg", "ext_alt_text":description
+            }]}
+        });
+        posts.as_array_mut().unwrap().push(record);
+    }
+    let write_posts = |posts: &serde_json::Value| -> anyhow::Result<()> {
+        std::fs::write(
+            data.join("tweets.js"),
+            format!("window.YTD.tweets.part0 = {posts};"),
+        )?;
+        Ok(())
+    };
+    write_posts(&posts)?;
+    let parsed = ArchiveParser::new(dir.path()).parse_tweet_archive()?;
+    assert_eq!(parsed.tweets.len(), 2);
+    let mut storage = Storage::open_memory()?;
+    let tweets = storage.store_changed_tweet_archive(parsed)?;
+    assert_eq!(tweets.len(), 2);
+    assert_eq!(storage.indexable_document_count()?, 2);
+    let search = SearchEngine::open_memory()?;
+    let mut writer = search.writer(15_000_000)?;
+    search.index_tweets(&mut writer, &tweets)?;
+    search.commit_for_storage(&mut writer, &storage)?;
+    assert_eq!(search.doc_count(), 2);
+
+    for (id, key, reference_id, body, _, term, destination, _, description_term) in cases {
+        let stored = storage.get_tweet(id)?.unwrap();
+        assert_eq!(stored.full_text, body);
+        assert_eq!(stored.favorite_count, 42);
+        assert_eq!(stored.retweet_count, 7);
+        assert_eq!(stored.is_retweet, key == "retweeted_status");
+        assert_eq!(stored.referenced_tweets.len(), 1);
+        assert_eq!(stored.referenced_tweets[0].id, reference_id);
+        assert_eq!(
+            stored.referenced_tweets[0]
+                .author.as_ref().unwrap().screen_name.as_deref(),
+            Some("researcher")
+        );
+        assert!(storage.get_tweet(reference_id)?.is_none());
+        let exported = serde_json::to_value(&stored)?;
+        assert_eq!(exported["id"], id);
+        assert_eq!(exported["full_text"], body);
+        assert!(exported["referenced_tweets"][0]["full_text"].as_str().unwrap().contains(term));
+        let lookup = [DocLookup::with_type(id, "tweet")];
+        let hydrated = storage.get_search_results_by_ids(&lookup)?;
+        let hydrated = hydrated[0].as_ref().unwrap();
+        for query in [term, destination.rsplit('/').next().unwrap(), description_term] {
+            let raw = storage.search_tweets(query, 10)?;
+            assert_eq!(raw.len(), 1, "raw FTS: {query}");
+            assert_eq!(raw[0].id, id);
+            assert_eq!(raw[0].full_text, body);
+            for hits in [storage.search_fts(query, None, 10)?, search.search(query, None, 10)?] {
+                assert_eq!(hits.len(), 1, "{query}");
+                assert_eq!(hits[0].id, id);
+                assert_eq!(hits[0].text, stored.searchable_text().as_ref());
+                assert_eq!(hits[0].text, hydrated.text);
+                assert_eq!(hits[0].metadata["referenced_tweets"], exported["referenced_tweets"]);
+                assert_eq!(hits[0].metadata["referenced_tweets"], hydrated.metadata["referenced_tweets"]);
+            }
+        }
+    }
+
+    let generate_all = |storage: &Storage| -> anyhow::Result<()> {
+        xf::generate_embeddings_with_config(storage, &xf::EmbeddingConfig {
+            show_progress: false, model: Some("hash-fnv1a-384".into()),
+            ..xf::EmbeddingConfig::default()
+        })?;
+        xf::generate_embeddings_with_config(storage, &xf::EmbeddingConfig {
+            show_progress: false, two_tier: true,
+            fast_model: Some("hash".into()), quality_model: Some("hash".into()),
+            ..xf::EmbeddingConfig::default()
+        })?;
+        Ok(())
+    };
+    generate_all(&storage)?;
+    let embedder = HashEmbedder::default();
+    let source_generation = storage.lexical_generation()?;
+    let mut generations = Vec::new();
+    for slot in ["default", "fast", "quality"] {
+        generations.push((slot, storage.get_embedding_generation(slot)?));
+        let vectors = InMemoryVectorIndex::load_from_storage_for_model(&storage, slot)?;
+        for (id, _, _, body, query, _, _, _, _) in cases {
+            let stored = storage.get_tweet(id)?.unwrap();
+            let (count, end): (i64, i64) = storage.connection().query_row(
+                "SELECT count(*), max(chunk_end) FROM embeddings
+                 WHERE doc_id = ?1 AND doc_type = 'tweet' AND model_id = ?2",
+                rusqlite::params![id, slot],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert!(count > 1, "referenced body must be chunked in {slot}");
+            assert_eq!(usize::try_from(end)?, stored.searchable_text().len());
+            let query = embedder.embed(query)?;
+            let hits = vectors.search_top_k(&query, 10, Some(&["tweet"]));
+            assert_eq!(hits.len(), 2, "chunks collapse to the two outer statuses");
+            assert_eq!(hits[0].doc_id, id, "nested-only tail must rank its outer status in {slot}");
+            let original = embedder.embed(&canonicalize_for_embedding(body))?;
+            assert!(hits[0].score > dot_product(&query, &original));
+        }
+    }
+
+    // A sparse export is the same revision: keep nested evidence and avoid
+    // invalidating either the lexical index or any completed embedding slot.
+    let mut sparse = posts.clone();
+    for record in sparse.as_array_mut().unwrap() {
+        let tweet = record["tweet"].as_object_mut().unwrap();
+        tweet.remove("quoted_status");
+        tweet.remove("retweeted_status");
+    }
+    write_posts(&sparse)?;
+    assert!(storage.store_changed_tweet_archive(
+        ArchiveParser::new(dir.path()).parse_tweet_archive()?
+    )?.is_empty());
+    generate_all(&storage)?;
+    assert_eq!(storage.lexical_generation()?, source_generation);
+    for (slot, generation) in &generations {
+        assert_eq!(&storage.get_embedding_generation(slot)?, generation);
+    }
+    assert_eq!(storage.search_tweets("ephemeris", 10)?.len(), 1);
+    assert_eq!(storage.search_tweets("bioluminescence", 10)?.len(), 1);
+
+    // A supplied new body for the same reference is authoritative. Old tail
+    // terms and vectors must disappear even though the outer body is unchanged.
+    let replacement = "replacement magnetar astrometry";
+    posts[0]["tweet"]["quoted_status"]["full_text"] = serde_json::json!(replacement);
+    write_posts(&posts)?;
+    let changed = storage.store_changed_tweet_archive(
+        ArchiveParser::new(dir.path()).parse_tweet_archive()?
+    )?;
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].id, cases[0].0);
+    assert_eq!(changed[0].full_text, cases[0].3);
+    search.index_tweets(&mut writer, &changed)?;
+    search.commit_for_storage(&mut writer, &storage)?;
+    assert!(storage.search_tweets("ephemeris", 10)?.is_empty());
+    assert!(search.search("ephemeris", None, 10)?.is_empty());
+    assert_eq!(storage.search_tweets("magnetar", 10)?[0].id, cases[0].0);
+    assert_eq!(search.search("magnetar", None, 10)?[0].id, cases[0].0);
+    for (slot, generation) in generations {
+        let stale: i64 = storage.connection().query_row(
+            "SELECT count(*) FROM embeddings WHERE doc_id = ?1 AND doc_type = 'tweet' AND model_id = ?2",
+            rusqlite::params![cases[0].0, slot], |row| row.get(0),
+        )?;
+        assert_eq!(stale, 0, "changed reference invalidates its vectors in {slot}");
+        assert_ne!(storage.get_embedding_generation(slot)?, generation);
+    }
+    generate_all(&storage)?;
+    let query = embedder.embed(replacement)?;
+    for slot in ["default", "fast", "quality"] {
+        let vectors = InMemoryVectorIndex::load_from_storage_for_model(&storage, slot)?;
+        let hits = vectors.search_top_k(&query, 10, Some(&["tweet"]));
+        assert_eq!(hits[0].doc_id, cases[0].0);
+    }
+    assert_eq!(storage.indexable_document_count()?, 2);
+    assert_eq!(search.doc_count(), 2);
+    Ok(())
+}
+
+#[test]
 fn viewer_retweet_changes_preserve_note_bodies_reply_targets_and_media() -> anyhow::Result<()> {
     let id = "9007199254740993123";
     let preview = "An archived astronomy report…";
@@ -1092,6 +1298,7 @@ fn test_search_ranking() {
     let tweets = vec![
         Tweet {
             id: "1".to_string(),
+            referenced_tweets: Vec::new(),
             created_at: Utc::now(),
             full_text: "Rust is a great programming language".to_string(),
             source: None,
@@ -1109,6 +1316,7 @@ fn test_search_ranking() {
         },
         Tweet {
             id: "2".to_string(),
+            referenced_tweets: Vec::new(),
             created_at: Utc::now(),
             full_text: "Rust Rust Rust programming with Rust is all about Rust".to_string(),
             source: None,
@@ -1167,6 +1375,7 @@ fn test_unicode_content() {
     let tweets = vec![
         Tweet {
             id: "unicode1".to_string(),
+            referenced_tweets: Vec::new(),
             created_at: Utc::now(),
             full_text: "Testing unicode: emoji and symbols".to_string(),
             source: None,
@@ -1184,6 +1393,7 @@ fn test_unicode_content() {
         },
         Tweet {
             id: "unicode2".to_string(),
+            referenced_tweets: Vec::new(),
             created_at: Utc::now(),
             full_text: "Japanese text".to_string(),
             source: None,

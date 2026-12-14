@@ -384,7 +384,7 @@ impl ArchiveRecord for Tweet {
 
     const LIST_QUERY: &'static str = r"SELECT id, created_at, full_text, source, favorite_count, retweet_count,
                    lang, in_reply_to_status_id, in_reply_to_user_id, in_reply_to_screen_name,
-                   is_retweet, hashtags_json, mentions_json, urls_json, media_json
+                   is_retweet, hashtags_json, mentions_json, urls_json, media_json, referenced_tweets_json
                 FROM tweets ORDER BY created_at DESC LIMIT ?";
 
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
@@ -404,6 +404,7 @@ impl ArchiveRecord for Tweet {
             user_mentions: read_array(row, 12)?,
             urls: read_array(row, 13)?,
             media: read_array(row, 14)?,
+            referenced_tweets: read_array(row, 15)?,
         })
     }
 }

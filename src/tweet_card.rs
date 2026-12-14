@@ -22,7 +22,7 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-use crate::model::Tweet;
+use crate::model::{Tweet, TweetReference, TweetReferenceKind};
 use crate::output::Output;
 use crate::theme::Theme;
 
@@ -131,6 +131,7 @@ impl<'a> TweetCard<'a> {
         // Tweet content with styling
         let content = self.render_content(&theme);
         output.print(&format!("  {content}"));
+        self.render_references(output);
 
         // Engagement metrics
         if self.show_engagement && self.has_engagement() {
@@ -210,6 +211,17 @@ impl<'a> TweetCard<'a> {
         text
     }
 
+    /// Show embedded archive records separately from the outer authored body.
+    /// Archived text is literal, including text that resembles terminal markup.
+    pub fn render_references(&self, output: &Output) {
+        if output.is_quiet() {
+            return;
+        }
+        for reference in &self.tweet.referenced_tweets {
+            output.print_data(&reference_text(reference, self.show_media));
+        }
+    }
+
     /// Render engagement metrics.
     fn render_engagement(&self, theme: &Theme) -> String {
         let mut parts = Vec::new();
@@ -281,6 +293,7 @@ impl<'a> TweetCard<'a> {
 
         // Content
         output.print(&format!("  {}", self.tweet.full_text));
+        self.render_references(output);
 
         // Engagement
         if self.show_engagement && self.has_engagement() {
@@ -308,6 +321,64 @@ impl<'a> TweetCard<'a> {
 
         output.print("---");
     }
+}
+
+pub(crate) fn reference_text(reference: &TweetReference, show_media: bool) -> String {
+    use std::fmt::Write;
+
+    let label = match reference.kind {
+        TweetReferenceKind::Quote => "Quoted post",
+        TweetReferenceKind::Retweet => "Retweeted post",
+    };
+    let mut text = format!("  {label} {}", reference.id);
+    if let Some(author) = &reference.author {
+        if let Some(name) = author
+            .screen_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+        {
+            let _ = write!(text, " by @{name}");
+        } else if let Some(name) = author.name.as_deref().filter(|name| !name.is_empty()) {
+            let _ = write!(text, " by {name}");
+        } else if let Some(id) = &author.id {
+            let _ = write!(text, " by account {id}");
+        }
+    }
+    if let Some(body) = &reference.full_text {
+        for line in body.lines() {
+            let _ = write!(text, "\n    {line}");
+        }
+    } else {
+        text.push_str("\n    Text not included in archive.");
+    }
+    for destination in reference
+        .urls
+        .iter()
+        .filter_map(|url| url.expanded_url.as_deref())
+    {
+        if !destination.is_empty()
+            && !reference
+                .full_text
+                .as_deref()
+                .is_some_and(|body| body.contains(destination))
+        {
+            let _ = write!(text, "\n    Link: {destination}");
+        }
+    }
+    if show_media {
+        for attachment in &reference.media {
+            let location = attachment
+                .local_path
+                .as_deref()
+                .or_else(|| attachment.playback_url())
+                .unwrap_or(&attachment.url);
+            let _ = write!(text, "\n    Media: {location}");
+            if let Some(alt) = &attachment.alt_text {
+                let _ = write!(text, "\n      Alt: {alt}");
+            }
+        }
+    }
+    text
 }
 
 /// Display a conversation thread with tree structure.
@@ -391,7 +462,38 @@ mod tests {
             user_mentions: vec![],
             urls: vec![],
             media: vec![],
+            referenced_tweets: vec![],
         }
+    }
+
+    #[test]
+    fn reference_content_keeps_authorship_and_literal_markup() {
+        let reference: TweetReference = serde_json::from_value(serde_json::json!({
+            "kind": "quote", "id": "456",
+            "full_text": "The complete [red]quoted[/] body\nSecond line",
+            "author": {"id": "7", "screen_name": "archivist", "name": "Archivist"},
+            "urls": [{"url": "https://t.co/ref", "expanded_url": "https://example.org/reference"}],
+            "media": [{"id": "image", "media_type": "photo", "url": "https://example.org/image",
+                       "alt_text": "A handwritten observation", "video_variants": []}]
+        }))
+        .unwrap();
+        let text = reference_text(&reference, true);
+        assert!(text.starts_with("  Quoted post 456 by @archivist\n"));
+        assert!(text.contains("[red]quoted[/]"));
+        assert!(text.contains("\n    Second line"));
+        assert!(text.contains("Link: https://example.org/reference"));
+        assert!(text.contains("Alt: A handwritten observation"));
+        assert!(!reference_text(&reference, false).contains("Media:"));
+        assert!(!reference_text(&reference, false).contains("Alt:"));
+
+        let pointer: TweetReference = serde_json::from_value(serde_json::json!({
+            "kind": "retweet", "id": "789"
+        }))
+        .unwrap();
+        assert_eq!(
+            reference_text(&pointer, true),
+            "  Retweeted post 789\n    Text not included in archive."
+        );
     }
 
     #[test]

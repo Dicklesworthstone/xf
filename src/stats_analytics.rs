@@ -1124,6 +1124,7 @@ mod tests {
             .with_timezone(&Utc);
         Tweet {
             id: id.to_string(),
+            referenced_tweets: Vec::new(),
             created_at,
             full_text: text.to_string(),
             source: None,
@@ -1529,6 +1530,7 @@ mod tests {
             .store_tweets(&[
                 Tweet {
                     id: "fa_1".to_string(),
+                    referenced_tweets: Vec::new(),
                     created_at: t1,
                     full_text: "Building #rust tools with @alice".to_string(),
                     source: None,
@@ -1551,6 +1553,7 @@ mod tests {
                 },
                 Tweet {
                     id: "fa_2".to_string(),
+                    referenced_tweets: Vec::new(),
                     created_at: t2,
                     full_text: "Shipping #rust search analytics with @alice and @bob".to_string(),
                     source: None,

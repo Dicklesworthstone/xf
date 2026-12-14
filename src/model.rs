@@ -25,6 +25,10 @@ pub struct Tweet {
     pub user_mentions: Vec<UserMention>,
     pub urls: Vec<TweetUrl>,
     pub media: Vec<TweetMedia>,
+    /// Direct quoted and retweeted statuses included in the archive. Their
+    /// authors and bodies remain distinct from the outer account's own post.
+    #[serde(default)]
+    pub referenced_tweets: Vec<TweetReference>,
 }
 
 impl Tweet {
@@ -32,7 +36,12 @@ impl Tweet {
     /// The archived body remains unchanged in `full_text` and exports.
     #[must_use]
     pub fn searchable_text(&self) -> Cow<'_, str> {
-        tweet_searchable_text(&self.full_text, &self.media, &self.urls)
+        tweet_searchable_text(
+            &self.full_text,
+            &self.media,
+            &self.urls,
+            &self.referenced_tweets,
+        )
     }
 
     /// Enrich metadata only when both exports describe the same revision. A
@@ -112,47 +121,204 @@ impl Tweet {
                 changed = true;
             }
         }
-        for media in other.media {
-            if let Some(known) = self.media.iter_mut().find(|m| m.id == media.id) {
-                // Basic tweet entities represent a video's poster as a photo.
-                let old_video = matches!(media.media_type.as_str(), "video" | "animated_gif");
-                let new_video = matches!(known.media_type.as_str(), "video" | "animated_gif");
-                if known.media_type == "photo" && old_video {
-                    known.media_type = media.media_type;
-                    // A matched JPEG is a poster, never a playable local video.
-                    known.local_path = media.local_path;
-                    changed = true;
-                } else if old_video == new_video {
-                    changed |= fill_missing(&mut known.local_path, media.local_path);
-                }
-                changed |= fill_missing(&mut known.alt_text, media.alt_text);
-                for variant in media.video_variants {
-                    if let Some(existing) = known
-                        .video_variants
-                        .iter_mut()
-                        .find(|v| v.url == variant.url)
-                    {
-                        if existing.bitrate.is_none() && variant.bitrate.is_some() {
-                            existing.bitrate = variant.bitrate;
-                            changed = true;
-                        }
-                    } else {
-                        known.video_variants.push(variant);
-                        changed = true;
-                    }
-                }
-            } else {
-                self.media.push(media);
+        changed |= merge_media(&mut self.media, other.media);
+        let retweet_changed = self
+            .referenced_tweets
+            .iter()
+            .find(|reference| reference.kind == TweetReferenceKind::Retweet)
+            .zip(
+                other
+                    .referenced_tweets
+                    .iter()
+                    .find(|reference| reference.kind == TweetReferenceKind::Retweet),
+            )
+            .is_some_and(|(incoming, previous)| !incoming.has_compatible_revision(previous));
+        for reference in other.referenced_tweets {
+            if let Some(known) = self
+                .referenced_tweets
+                .iter_mut()
+                .find(|known| known.kind == reference.kind)
+            {
+                changed |= known.merge_archived_metadata(reference);
+            } else if !(retweet_changed && reference.kind == TweetReferenceKind::Quote) {
+                self.referenced_tweets.push(reference);
                 changed = true;
             }
+        }
+        if !self
+            .referenced_tweets
+            .is_sorted_by(|a, b| (&a.kind, &a.id) <= (&b.kind, &b.id))
+        {
+            self.referenced_tweets
+                .sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.id.cmp(&b.id)));
+            changed = true;
+        }
+        if !self.is_retweet && self.referenced_tweets.iter().any(|r| r.kind == TweetReferenceKind::Retweet) {
+            self.is_retweet = true;
+            changed = true;
         }
         changed
     }
 }
 
+/// A retweet, a quote, or the direct quote inside an archived retweet. The
+/// payload has no further references, so archive objects cannot expand recursively.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TweetReference {
+    pub kind: TweetReferenceKind,
+    pub id: String,
+    pub full_text: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub author: Option<TweetReferenceAuthor>,
+    #[serde(default)]
+    pub urls: Vec<TweetUrl>,
+    #[serde(default)]
+    pub media: Vec<TweetMedia>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TweetReferenceKind {
+    Retweet,
+    Quote,
+}
+
+/// Only identity and display fields recorded with the referenced status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TweetReferenceAuthor {
+    pub id: Option<String>,
+    pub screen_name: Option<String>,
+    pub name: Option<String>,
+}
+
+impl TweetReference {
+    fn has_compatible_revision(&self, other: &Self) -> bool {
+        // A nonempty replacement body is a new revision. Do not attach older
+        // links, media, or author evidence to a conflicting identity or revision.
+        !(self.kind != other.kind
+            || self.id != other.id
+            || self
+                .created_at
+                .zip(other.created_at)
+                .is_some_and(|(a, b)| a != b)
+            || self
+                .full_text
+                .as_deref()
+                .filter(|body| !body.is_empty())
+                .zip(other.full_text.as_deref().filter(|body| !body.is_empty()))
+                .is_some_and(|(a, b)| a != b)
+            || self
+                .author
+                .as_ref()
+                .and_then(|author| author.id.as_deref())
+                .filter(|id| !id.is_empty())
+                .zip(
+                    other
+                        .author
+                        .as_ref()
+                        .and_then(|author| author.id.as_deref())
+                        .filter(|id| !id.is_empty()),
+                )
+                .is_some_and(|(a, b)| a != b))
+    }
+
+    pub(crate) fn merge_archived_metadata(&mut self, other: Self) -> bool {
+        if !self.has_compatible_revision(&other) {
+            return false;
+        }
+        let mut changed = if self.created_at.is_none() && other.created_at.is_some() {
+            self.created_at = other.created_at;
+            true
+        } else {
+            false
+        };
+        changed |= fill_missing(&mut self.full_text, other.full_text);
+        if let Some(author) = other.author {
+            if let Some(known) = &mut self.author {
+                changed |= fill_missing(&mut known.id, author.id);
+                changed |= fill_missing(&mut known.screen_name, author.screen_name);
+                changed |= fill_missing(&mut known.name, author.name);
+            } else {
+                self.author = Some(author);
+                changed = true;
+            }
+        }
+        changed |= merge_urls(&mut self.urls, other.urls);
+        changed |= merge_media(&mut self.media, other.media);
+        changed
+    }
+}
+
+pub(crate) fn merge_media(media: &mut Vec<TweetMedia>, previous: Vec<TweetMedia>) -> bool {
+    let mut changed = false;
+    for attachment in previous {
+        if let Some(known) = media.iter_mut().find(|m| m.id == attachment.id) {
+            // Basic tweet entities represent a video's poster as a photo.
+            let old_video = matches!(attachment.media_type.as_str(), "video" | "animated_gif");
+            let new_video = matches!(known.media_type.as_str(), "video" | "animated_gif");
+            if known.media_type == "photo" && old_video {
+                known.media_type = attachment.media_type;
+                // A matched JPEG is a poster, never a playable local video.
+                known.local_path = attachment.local_path;
+                changed = true;
+            } else if old_video == new_video {
+                changed |= fill_missing(&mut known.local_path, attachment.local_path);
+            }
+            changed |= fill_missing(&mut known.alt_text, attachment.alt_text);
+            for variant in attachment.video_variants {
+                if let Some(existing) = known
+                    .video_variants
+                    .iter_mut()
+                    .find(|v| v.url == variant.url)
+                {
+                    if existing.bitrate.is_none() && variant.bitrate.is_some() {
+                        existing.bitrate = variant.bitrate;
+                        changed = true;
+                    }
+                } else {
+                    known.video_variants.push(variant);
+                    changed = true;
+                }
+            }
+        } else {
+            media.push(attachment);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Preserve authored descriptions in attachment order and shared destinations.
 /// Machine-generated attachment URLs, filenames, and playback metadata stay out.
 pub(crate) fn tweet_searchable_text<'a>(
+    body: &'a str,
+    media: &[TweetMedia],
+    urls: &[TweetUrl],
+    references: &[TweetReference],
+) -> Cow<'a, str> {
+    let mut text = tweet_content_text(body, media, urls);
+    // Stable type order keeps keyword and semantic inputs independent of JSON
+    // property order. The archive parser retains at most one of each kind.
+    for kind in [TweetReferenceKind::Retweet, TweetReferenceKind::Quote] {
+        for reference in references.iter().filter(|reference| reference.kind == kind) {
+            let content = tweet_content_text(
+                reference.full_text.as_deref().unwrap_or_default(),
+                &reference.media,
+                &reference.urls,
+            );
+            if !content.is_empty() {
+                let text = text.to_mut();
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&content);
+            }
+        }
+    }
+    text
+}
+
+fn tweet_content_text<'a>(
     body: &'a str,
     media: &[TweetMedia],
     urls: &[TweetUrl],
@@ -206,7 +372,7 @@ fn fill_missing(field: &mut Option<String>, value: Option<String>) -> bool {
     }
 }
 
-fn merge_urls(urls: &mut Vec<TweetUrl>, other: Vec<TweetUrl>) -> bool {
+pub(crate) fn merge_urls(urls: &mut Vec<TweetUrl>, other: Vec<TweetUrl>) -> bool {
     let mut changed = false;
     for url in other {
         if let Some(known) = urls.iter_mut().find(|known| known.url == url.url) {
@@ -741,7 +907,116 @@ mod tests {
             user_mentions: Vec::new(),
             urls: Vec::new(),
             media: Vec::new(),
+            referenced_tweets: Vec::new(),
         }
+    }
+
+    fn archived_reference(kind: TweetReferenceKind, id: &str, body: &str) -> TweetReference {
+        TweetReference {
+            kind,
+            id: id.into(),
+            full_text: Some(body.into()),
+            created_at: Some(DateTime::from_timestamp(1_600_000_000, 0).unwrap()),
+            author: Some(TweetReferenceAuthor {
+                id: Some("another-account".into()),
+                screen_name: Some("original_author".into()),
+                name: Some("Original Author".into()),
+            }),
+            urls: vec![TweetUrl {
+                url: "https://t.co/short".into(),
+                expanded_url: Some("https://example.org/archiveddestination".into()),
+                display_url: None,
+            }],
+            media: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn referenced_tweet_search_content_is_ordered_without_rewriting_authored_text() {
+        let mut tweet = archived_reply();
+        let original = tweet.full_text.clone();
+        let quote = archived_reference(TweetReferenceKind::Quote, "quoted", "Quoted 雲");
+        let mut retweet = archived_reference(TweetReferenceKind::Retweet, "retweeted", "Retweeted 🐦");
+        retweet.urls.clear();
+        tweet.referenced_tweets = vec![quote, retweet];
+        let expected = format!("{original}\nRetweeted 🐦\nQuoted 雲\nhttps://example.org/archiveddestination");
+        assert_eq!(tweet.searchable_text(), expected);
+        tweet.referenced_tweets.reverse();
+        assert_eq!(tweet.searchable_text(), expected);
+        assert_eq!(tweet.full_text, original);
+        assert!(!tweet.searchable_text().contains("original_author"));
+        let mut without_content = tweet.clone();
+        for reference in &mut without_content.referenced_tweets {
+            reference.full_text = None;
+            reference.urls.clear();
+        }
+        assert!(matches!(without_content.searchable_text(), Cow::Borrowed(_)));
+        assert_eq!(serde_json::to_value(archived_reply()).unwrap()["referenced_tweets"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn referenced_tweet_sparse_merges_require_agreeing_targets_and_revisions() {
+        let mut original = archived_reply();
+        original.is_retweet = true;
+        original.referenced_tweets = vec![
+            archived_reference(TweetReferenceKind::Retweet, "retweeted", "Original retweet"),
+            archived_reference(TweetReferenceKind::Quote, "quoted", "Original quote"),
+        ];
+        let mut omitted = original.clone();
+        omitted.is_retweet = false;
+        omitted.referenced_tweets.clear();
+        assert!(omitted.merge_archived_metadata(original.clone(), None, None));
+        assert_eq!(omitted, original);
+
+        let mut sparse = original.clone();
+        for reference in &mut sparse.referenced_tweets {
+            reference.full_text = None;
+            reference.author = None;
+            reference.created_at = None;
+            reference.urls.clear();
+        }
+        assert!(sparse.merge_archived_metadata(original.clone(), None, None));
+        assert_eq!(sparse, original);
+        assert!(!sparse.merge_archived_metadata(original.clone(), None, None));
+
+        // A changed retweet identity or revision cannot inherit its old quote.
+        for conflict in 0..4 {
+            let mut changed = original.clone();
+            changed.referenced_tweets.truncate(1);
+            let retweet = &mut changed.referenced_tweets[0];
+            retweet.full_text = None;
+            retweet.urls.clear();
+            match conflict {
+                0 => retweet.id = "replacement".into(),
+                1 => retweet.full_text = Some("Edited retweet".into()),
+                2 => retweet.created_at = DateTime::from_timestamp(1_600_000_001, 0),
+                _ => retweet.author.as_mut().unwrap().id = Some("conflicting-author".into()),
+            }
+            let expected = changed.clone();
+            assert!(!changed.merge_archived_metadata(original.clone(), None, None));
+            assert_eq!(changed, expected);
+        }
+
+        for conflict in 0..3 {
+            let mut changed = original.clone();
+            let quote = &mut changed.referenced_tweets[1];
+            quote.full_text = None;
+            quote.urls.clear();
+            match conflict {
+                0 => quote.id = "another-quote".into(),
+                1 => quote.full_text = Some("Edited quote".into()),
+                _ => quote.author.as_mut().unwrap().id = Some("conflicting-author".into()),
+            }
+            let expected = changed.clone();
+            assert!(!changed.merge_archived_metadata(original.clone(), None, None));
+            assert_eq!(changed, expected);
+        }
+
+        let mut reordered = original.clone();
+        reordered.referenced_tweets.reverse();
+        assert!(reordered.merge_archived_metadata(original.clone(), None, None));
+        assert_eq!(reordered, original);
+        assert!(!reordered.merge_archived_metadata(original, None, None));
     }
 
     #[test]
@@ -929,17 +1204,17 @@ mod tests {
             video_variants: Vec::new(),
         };
         let body = "Original\r\n原文 🦀";
-        assert!(matches!(tweet_searchable_text(body, &[], &[]), Cow::Borrowed(_)));
+        assert!(matches!(tweet_searchable_text(body, &[], &[], &[]), Cow::Borrowed(_)));
         assert!(matches!(
-            tweet_searchable_text(body, std::slice::from_ref(&media), &[]),
+            tweet_searchable_text(body, std::slice::from_ref(&media), &[], &[]),
             Cow::Borrowed(_)
         ));
         media.alt_text = Some(" 雲 aurora 🪐 ".into());
         assert_eq!(
-            tweet_searchable_text(body, std::slice::from_ref(&media), &[]),
+            tweet_searchable_text(body, std::slice::from_ref(&media), &[], &[]),
             "Original\r\n原文 🦀\n 雲 aurora 🪐 "
         );
-        assert_eq!(tweet_searchable_text("", &[media], &[]), " 雲 aurora 🪐 ");
+        assert_eq!(tweet_searchable_text("", &[media], &[], &[]), " 雲 aurora 🪐 ");
     }
 
     #[test]
@@ -960,7 +1235,7 @@ mod tests {
         ];
         let expected = format!("{body}\nhttps://alpha.test/report\nhttps://zebra.test/記事");
         assert_eq!(dm_searchable_text(body, &urls), expected);
-        assert_eq!(tweet_searchable_text(body, &[], &urls), expected);
+        assert_eq!(tweet_searchable_text(body, &[], &urls, &[]), expected);
         urls.reverse();
         assert_eq!(dm_searchable_text(body, &urls), expected);
         assert_eq!(dm_searchable_text("", &urls),

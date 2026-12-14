@@ -1087,6 +1087,7 @@ mod tests {
     fn make_tweet(id: &str, text: &str, created_at: chrono::DateTime<Utc>) -> crate::Tweet {
         crate::Tweet {
             id: id.into(),
+            referenced_tweets: Vec::new(),
             created_at,
             full_text: text.into(),
             source: None,

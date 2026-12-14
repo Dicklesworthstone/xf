@@ -641,7 +641,7 @@ impl SearchEngine {
                 .as_deref()
                 .or(tweet.in_reply_to_status_id.as_deref())
                 .or(tweet.in_reply_to_user_id.as_deref());
-            let metadata = serde_json::json!({
+            let mut metadata = serde_json::json!({
                 "favorite_count": tweet.favorite_count,
                 "retweet_count": tweet.retweet_count,
                 "in_reply_to": in_reply_to,
@@ -652,6 +652,9 @@ impl SearchEngine {
                 "media": tweet.media,
                 "urls": tweet.urls,
             });
+            if !tweet.referenced_tweets.is_empty() {
+                metadata["referenced_tweets"] = serde_json::to_value(&tweet.referenced_tweets)?;
+            }
 
             writer.add_document(doc!(
                 id_field => tweet.id.clone(),
@@ -1785,6 +1788,7 @@ mod tests {
     fn create_test_tweet(id: &str, text: &str) -> Tweet {
         Tweet {
             id: id.to_string(),
+            referenced_tweets: Vec::new(),
             created_at: Utc::now(),
             full_text: text.to_string(),
             source: Some("test".to_string()),
@@ -2796,6 +2800,7 @@ mod tests {
 
         let tweets = vec![Tweet {
             id: "123".to_string(),
+            referenced_tweets: Vec::new(),
             created_at: Utc::now(),
             full_text: "Hello world".to_string(),
             source: Some("Web".to_string()),

@@ -3293,6 +3293,9 @@ fn print_context_text(
                     output.print(&format!("  {line}"));
                 }
             }
+            if let ContextContent::Tweet { tweet } = &message.content {
+                xf::tweet_card::TweetCard::new(tweet).render_references(output);
+            }
             output.print("");
         }
     }
@@ -4294,6 +4297,7 @@ fn cmd_tweet(cli: &Cli, args: &cli::TweetArgs, output: &Output) -> Result<()> {
                 } else {
                     output.print(&format!("[dim]{}[/]", "─".repeat(CONTENT_DIVIDER_WIDTH)));
                     output.print(&t.full_text);
+                    xf::tweet_card::TweetCard::new(&t).render_references(output);
                 }
                 if !output.is_quiet() {
                     for attachment in &t.media {
@@ -5005,6 +5009,7 @@ fn cmd_tweet_context(
             format_short_id(&tweet.id),
             text
         ));
+        xf::tweet_card::TweetCard::new(tweet).render_references(output);
         if args.engagement {
             output.print(&format!(
                 "  [bold]{}[/] likes  [bold]{}[/] retweets",

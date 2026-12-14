@@ -419,6 +419,7 @@ mod tests {
     fn tweet(id: &str) -> Tweet {
         Tweet {
             id: id.into(),
+            referenced_tweets: Vec::new(),
             created_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
             full_text: "needle".into(),
             source: None,

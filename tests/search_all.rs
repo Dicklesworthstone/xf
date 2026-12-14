@@ -364,6 +364,7 @@ fn tweet_context_expands_archived_branches_after_paging_with_account_isolation()
             ("21", "", "irrelevant thread"),
         ].into_iter().enumerate().map(|(n, (id, parent, body))| Tweet {
             id: id.into(), full_text: format!("{name} {body}"),
+            referenced_tweets: Vec::new(),
             created_at: format!("2025-02-0{}T12:00:00Z", n + 1).parse().unwrap(),
             in_reply_to_status_id: (!parent.is_empty()).then(|| parent.to_owned()),
             source: None, favorite_count: 0, retweet_count: 0, lang: None,

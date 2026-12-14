@@ -888,6 +888,7 @@ mod search_inference {
             let mut storage = Storage::open(dir.path().join("archive.db"))?;
             storage.store_tweets(&[xf::model::Tweet {
                 id: "reply".into(),
+                referenced_tweets: Vec::new(),
                 created_at: "2025-02-01T12:00:00Z".parse()?,
                 full_text: "an archived response".into(),
                 source: None,

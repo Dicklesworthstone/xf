@@ -15,6 +15,7 @@ use xf::{SearchEngine, SearchResult, Storage};
 fn sample_tweet(id: &str, text: &str) -> Tweet {
     Tweet {
         id: id.into(),
+        referenced_tweets: Vec::new(),
         created_at: "2025-01-01T00:00:00Z".parse().unwrap(),
         full_text: text.into(),
         source: None,

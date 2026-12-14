@@ -112,6 +112,8 @@ Key responsibilities:
 
 A uniquely matched long-form Note supplies both its authored body and unambiguous archived URL destinations. The parser snapshots the status's original body and URL entities before enrichment. `storage::notes` reconciles those snapshots against persisted Note variants on every affected import, including imports containing only Notes. Restoring the baseline before matching prevents a previously derived link from becoming status-owned evidence. URL-only changes use the same stored search projection as body changes, updating lexical results and invalidating affected embedding slots transactionally. Schema v17 adds original URL provenance to `archive_note_sources`; migration preserves existing vectors until an import changes their searchable input.
 
+Embedded retweets and quotes are bounded `TweetReference` payloads, with at most one of each kind, including the direct quote inside a retweet. They retain their own identity, body, author, links, and attachments without introducing additional account-owned rows. Schema v18 persists them in `tweets.referenced_tweets_json`. The shared tweet search projection appends their archived content for Tantivy, SQLite FTS, embedding input fingerprints, vector chunks, and reranking. Sparse imports merge compatible reference identities; explicit target or body changes replace the relevant evidence. Existing rows gain an empty reference list during migration and recover embedded content on reimport. Archive record reads, search hydration, and exports share the same structured representation.
+
 ### search.rs - Tantivy Search Engine
 
 Schema design:

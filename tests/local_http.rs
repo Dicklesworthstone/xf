@@ -160,6 +160,7 @@ fn http_tweet_filters_match_cli_pages_and_refresh_after_archive_changes() -> any
     .map(
         |(position, (id, lang, hashtag, media, is_retweet))| xf::Tweet {
             id: id.into(),
+            referenced_tweets: Vec::new(),
             created_at: chrono::DateTime::from_timestamp(
                 1_700_000_000 + i64::try_from(position).unwrap(),
                 0,

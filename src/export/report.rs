@@ -13,7 +13,9 @@ const HTML_START: &str = r#"<!doctype html>
 </head><body><main><h1>X archive report</h1>"#;
 
 fn html(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn markdown(text: &str) -> String {
@@ -45,15 +47,36 @@ fn section_title(target: &ExportTarget) -> &'static str {
 }
 
 fn record(out: &mut impl Write, format: ReportFormat, row: &Value) -> Result<()> {
+    write_record(out, format, row, false)
+}
+
+fn write_record(
+    out: &mut impl Write,
+    format: ReportFormat,
+    row: &Value,
+    reference: bool,
+) -> Result<()> {
     let fields = row.as_object().context("Expected an archive record")?;
     let id_key = ["id", "tweet_id", "chat_id", "account_id", "conversation_id"]
-        .into_iter().find(|k| fields.get(*k).is_some_and(Value::is_string));
+        .into_iter()
+        .find(|k| fields.get(*k).is_some_and(Value::is_string));
     let id = id_key.and_then(|k| fields[k].as_str()).unwrap_or("Record");
     let body_key = ["full_text", "text", "message"]
-        .into_iter().find(|k| fields.get(*k).is_some_and(Value::is_string));
+        .into_iter()
+        .find(|k| fields.get(*k).is_some_and(Value::is_string));
+    let (element, level, title) = if reference {
+        let label = match fields.get("kind").and_then(Value::as_str) {
+            Some("quote") => "Quoted post",
+            Some("retweet") => "Retweeted post",
+            _ => "Referenced post",
+        };
+        ("aside", 4, format!("{label} {id}"))
+    } else {
+        ("article", 3, id.to_owned())
+    };
     match format {
-        ReportFormat::Html => writeln!(out, "<article><h3>{}</h3>", html(id))?,
-        ReportFormat::Markdown => writeln!(out, "### {}\n", markdown(id))?,
+        ReportFormat::Html => writeln!(out, "<{element}><h{level}>{}</h{level}>", html(&title))?,
+        ReportFormat::Markdown => writeln!(out, "{} {}\n", "#".repeat(level), markdown(&title))?,
     }
     if let Some(body) = body_key.and_then(|k| fields[k].as_str()) {
         match format {
@@ -68,6 +91,9 @@ fn record(out: &mut impl Write, format: ReportFormat, row: &Value) -> Result<()>
         if Some(key.as_str()) == id_key || Some(key.as_str()) == body_key || val.is_null() {
             continue;
         }
+        if !reference && key == "referenced_tweets" && val.is_array() {
+            continue;
+        }
         let label = key.replace('_', " ");
         let text = match val {
             Value::String(s) => s.clone(),
@@ -75,12 +101,26 @@ fn record(out: &mut impl Write, format: ReportFormat, row: &Value) -> Result<()>
             v => v.to_string(),
         };
         match format {
-            ReportFormat::Html => writeln!(out, "<dt>{}</dt><dd>{}</dd>", html(&label), html(&text))?,
-            ReportFormat::Markdown => writeln!(out, "- **{}** {}", markdown(&label), markdown(&text))?,
+            ReportFormat::Html => {
+                writeln!(out, "<dt>{}</dt><dd>{}</dd>", html(&label), html(&text))?;
+            }
+            ReportFormat::Markdown => {
+                writeln!(out, "- **{}** {}", markdown(&label), markdown(&text))?;
+            }
+        }
+    }
+    if format == ReportFormat::Html {
+        writeln!(out, "</dl>")?;
+    }
+    if !reference
+        && let Some(references) = fields.get("referenced_tweets").and_then(Value::as_array)
+    {
+        for nested in references {
+            write_record(out, format, nested, true)?;
         }
     }
     match format {
-        ReportFormat::Html => writeln!(out, "</dl></article>")?,
+        ReportFormat::Html => writeln!(out, "</{element}>")?,
         ReportFormat::Markdown => writeln!(out)?,
     }
     Ok(())
@@ -147,4 +187,44 @@ pub(super) fn write(export: &Export<'_>, out: &mut impl Write, format: ReportFor
         writeln!(out, "</main></body></html>")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn referenced_posts_have_literal_bodies_and_distinct_headings() -> Result<()> {
+        let row = serde_json::json!({
+            "id": "outer",
+            "full_text": "My own commentary",
+            "referenced_tweets": [
+                {"kind": "quote", "id": "quote<&", "full_text": "[a link](remote)\n<script>body</script>",
+                 "author": {"screen_name": "researcher"}},
+                {"kind": "retweet", "id": "retweet", "full_text": "Complete original tail"}
+            ]
+        });
+        for format in [ReportFormat::Html, ReportFormat::Markdown] {
+            let mut bytes = Vec::new();
+            record(&mut bytes, format, &row)?;
+            let rendered = String::from_utf8(bytes)?;
+            assert!(rendered.contains("My own commentary"));
+            assert!(rendered.contains("Quoted post") && rendered.contains("Retweeted post"));
+            assert!(rendered.contains("researcher") && rendered.contains("Complete original tail"));
+            assert!(!rendered.contains("<script>"));
+            assert!(!rendered.contains("referenced tweets"));
+            match format {
+                ReportFormat::Html => {
+                    assert!(rendered.contains("<aside><h4>Quoted post quote&lt;&amp;</h4>"));
+                    assert!(rendered.contains("&lt;script&gt;body&lt;/script&gt;"));
+                    assert_eq!(rendered.matches("<article>").count(), 1);
+                }
+                ReportFormat::Markdown => {
+                    assert!(rendered.contains("#### Quoted post"));
+                    assert!(rendered.contains(r"\[a link\]\(remote\)"));
+                }
+            }
+        }
+        Ok(())
+    }
 }

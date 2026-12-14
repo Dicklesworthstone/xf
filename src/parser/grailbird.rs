@@ -222,6 +222,10 @@ mod tests {
         assert_eq!(tweets[1].id, "9007199254740997");
         assert_eq!(tweets[1].full_text, "RT @other: archived status");
         assert!(tweets[1].is_retweet);
+        assert_eq!(tweets[1].referenced_tweets.len(), 1);
+        assert_eq!(tweets[1].referenced_tweets[0].id, "123");
+        assert_eq!(tweets[1].referenced_tweets[0].full_text.as_deref(), Some("original"));
+        assert!(tweets[1].searchable_text().ends_with("\noriginal"));
         assert_eq!(tweets[2].id, "9");
         assert!(parser.parse_likes().unwrap().is_empty());
     }

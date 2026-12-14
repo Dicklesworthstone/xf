@@ -1016,6 +1016,7 @@ fn hybrid_and_two_tier_pages_match_a_complete_ranking_in_both_lexical_engines() 
     };
     let make_tweet = |id: String, text: String, rank: usize| xf::model::Tweet {
         id,
+        referenced_tweets: Vec::new(),
         created_at: chrono::DateTime::from_timestamp(
             1_700_000_000,
             u32::try_from(rank).unwrap() * 1_000,
@@ -1177,6 +1178,7 @@ fn tweet_metadata_filters_scope_every_ranking_before_pagination() {
             let eligible = number >= 128;
             xf::model::Tweet {
                 id: format!("tweet-{number:03}"),
+                referenced_tweets: Vec::new(),
                 created_at: chrono::DateTime::from_timestamp(1_700_000_000, number * 1_000)
                     .unwrap(),
                 full_text: if eligible {
@@ -3792,6 +3794,115 @@ fn daemon_cancel_scopes_by_archive_and_slot_without_starting_a_daemon() {
         .assert()
         .failure();
     assert!(!missing.exists());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tweet_references_survive_details_and_reports() -> anyhow::Result<()> {
+    let outer_id = "9007199254740993123";
+    let retweet_id = "9007199254740993001";
+    let quote_id = "9007199254740993002";
+    let outer_body = "RT @researcher: An archived preview…";
+    let retweet_body = "Retainedbody, with [red]literal markup[/] and <script>archived</script>.";
+    let quote_body = "Quotedbody preserved beyond the original preview.";
+    let posts = serde_json::json!([
+        {"tweet":{
+            "id_str":outer_id, "created_at":"Fri Jan 09 15:12:21 +0000 2026",
+            "full_text":outer_body,
+            "retweeted_status":{
+                "id_str":retweet_id, "full_text":retweet_body,
+                "user":{"id_str":"9007199254740993000", "screen_name":"researcher"},
+                "entities":{"urls":[{"url":"https://t.co/nested", "expanded_url":"https://research.example/nestedarchivepath"}]},
+                "quoted_status":{
+                    "id_str":quote_id, "full_text":quote_body,
+                    "user":{"id_str":"9007199254740993003", "screen_name":"quoteauthor"}
+                }
+            }
+        }},
+        {"tweet":{
+            "id_str":"9007199254740993124", "created_at":"Sat Jan 10 15:12:21 +0000 2026",
+            "full_text":"An ordinary newer post"
+        }}
+    ]);
+    let tweets = format!("window.YTD.tweets.part0 = {posts};");
+    let (_archive, path) = create_test_archive(Some(&tweets), None, None, None, None);
+    let output = TempDir::new()?;
+    let db = output.path().join("archive.db");
+    let index = output.path().join("index");
+    let command = || xf_cmd_with_isolated_models(&db, &index);
+    command()
+        .args(["index", "--only", "tweet", "--no-embeddings"])
+        .arg(path)
+        .assert()
+        .success();
+    let run = |args: &[&str]| -> anyhow::Result<String> {
+        let result = command().args(args).output()?;
+        anyhow::ensure!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        Ok(String::from_utf8(result.stdout)?)
+    };
+
+    let detail: xf::Tweet = serde_json::from_str(&run(&["tweet", outer_id, "--format", "json"])?)?;
+    assert_eq!(detail.id, outer_id);
+    assert_eq!(detail.full_text, outer_body);
+    assert_eq!(detail.referenced_tweets.len(), 2);
+    assert_eq!(detail.referenced_tweets[0].id, retweet_id);
+    assert_eq!(detail.referenced_tweets[0].full_text.as_deref(), Some(retweet_body));
+    assert_eq!(detail.referenced_tweets[1].id, quote_id);
+    assert_eq!(detail.referenced_tweets[1].full_text.as_deref(), Some(quote_body));
+    let plain = run(&["tweet", outer_id, "--format", "text"])?;
+    for expected in [
+        outer_body, retweet_body, quote_body, "Retweeted post", "Quoted post",
+        retweet_id, quote_id, "@researcher", "@quoteauthor", "nestedarchivepath",
+    ] {
+        assert!(plain.contains(expected), "missing {expected:?} from {plain}");
+    }
+    for args in [
+        vec!["tweet", outer_id, "--thread", "--format", "text"],
+        vec!["search", "Quotedbody", "--mode", "lexical", "--context", "--format", "text"],
+    ] {
+        let context = run(&args)?;
+        assert!(context.contains(retweet_body) && context.contains(quote_body));
+        assert!(context.contains("@researcher") && context.contains("@quoteauthor"));
+    }
+
+    for verb in ["list", "export"] {
+        let rows: Vec<xf::Tweet> = serde_json::from_str(&run(&[verb, "tweets", "--format", "json"])?)?;
+        assert_eq!(rows.len(), 2, "nested statuses remain attached to outer records");
+        assert!(rows[0].referenced_tweets.is_empty(), "newest plain row comes first");
+        assert_eq!(rows[1], detail);
+        let csv = run(&[verb, "tweets", "--format", "csv"])?;
+        assert!(csv.lines().next().unwrap().split(',').any(|field| field == "referenced_tweets"));
+        assert!(csv.contains("Retainedbody") && csv.contains("Quotedbody"));
+        assert!(csv.contains(retweet_id) && csv.contains(quote_id));
+        assert_eq!(csv.lines().count(), 3, "one header and two outer records");
+    }
+
+    for format in ["html", "markdown"] {
+        let report = output.path().join(format!("references.{format}"));
+        command()
+            .args(["export", "tweets", "--report", format, "--output"])
+            .arg(&report)
+            .assert()
+            .success();
+        let content = fs::read_to_string(report)?;
+        for expected in [
+            "An archived preview", "Retainedbody", "Quotedbody", "Retweeted post",
+            "Quoted post", retweet_id, quote_id, "researcher", "quoteauthor", "nestedarchivepath",
+        ] {
+            assert!(content.contains(expected), "{format} omitted {expected:?}");
+        }
+        assert!(!content.contains("<script>"), "archive text must remain literal");
+        if format == "html" {
+            assert!(content.contains("&lt;script&gt;archived&lt;/script&gt;"));
+            assert_eq!(content.matches("<article>").count(), 2);
+            assert_eq!(content.matches("<aside>").count(), 2);
+        } else {
+            assert!(content.contains("#### Retweeted post"));
+            assert!(content.contains("#### Quoted post"));
+            assert!(content.contains(r"\[red\]literal markup\[\/\]"));
+        }
+    }
+    Ok(())
 }
 
 #[test]

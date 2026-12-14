@@ -2386,6 +2386,7 @@ mod tests {
     fn seed_storage(storage: &mut Storage, base: DateTime<Utc>) -> Result<()> {
         let tweet = Tweet {
             id: "t1".to_string(),
+            referenced_tweets: Vec::new(),
             created_at: base,
             full_text: "hello world".to_string(),
             source: None,

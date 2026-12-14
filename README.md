@@ -1111,6 +1111,8 @@ Long-form bodies in `note-tweet.js` and `deleted-note-tweet.js`, including numbe
 
 Confirmed Notes also contribute unambiguous archived link destinations, including links beyond the status preview. Those destinations appear in URL metadata and the shared input for keyword search, embeddings, and reranking; the restored `full_text` keeps the authored body. Original status URLs are recorded separately, so later conflicting matches or Note revisions can remove derived destinations without losing the status's own links. Reindex an existing archive to recover these Note-only destinations in previously imported tweets. Changes invalidate affected vectors through the normal incremental update path.
 
+Embedded quoted and retweeted posts are retained in `referenced_tweets`, including a quote inside an archived retweet. Their complete archived bodies, link destinations, and attachment descriptions participate in keyword and semantic search. Tweet details and HTML/Markdown reports show the referenced posts separately with their archived authors; JSON and CSV exports retain their structured metadata. The outer post keeps its own `full_text`, ID, date, engagement, and account tweet count. An ID-only reference remains a pointer when its body is absent from the archive. Sparse reimports preserve previously recovered references when their identities agree, while supplied reference revisions update search results and invalidate affected vectors. Reindex an older archive to recover content that previous versions omitted.
+
 | Field | Indexed | Stored | Notes |
 |-------|---------|--------|-------|
 | `id` | ✅ Term | ✅ | Tweet ID for lookup |

@@ -2810,6 +2810,9 @@ impl ReplSession {
                         tweet.id,
                         tweet.full_text
                     )?;
+                    for reference in &tweet.referenced_tweets {
+                        writeln!(out, "{}", crate::tweet_card::reference_text(reference, true))?;
+                    }
                 }
                 PromptContext::WithResults(self.last_results.len())
             }
@@ -5145,6 +5148,7 @@ mod tests {
         let mut storage = Storage::open_memory().unwrap();
         let tweet = crate::model::Tweet {
             id: "tw_cache_1".to_string(),
+            referenced_tweets: Vec::new(),
             created_at: Utc::now(),
             full_text: "Rust async programming and zero copy".to_string(),
             source: Some("web".to_string()),
@@ -7202,6 +7206,7 @@ mod tests {
         storage
             .store_tweets(&[crate::model::Tweet {
                 id: "tw_stats_1".to_string(),
+                referenced_tweets: Vec::new(),
                 created_at: Utc::now(),
                 full_text: "Testing #rustlang analytics with @alice".to_string(),
                 source: None,
@@ -7299,6 +7304,7 @@ mod tests {
             .with_timezone(&Utc);
         crate::model::Tweet {
             id: id.to_string(),
+            referenced_tweets: Vec::new(),
             created_at,
             full_text: text.to_string(),
             source: None,
